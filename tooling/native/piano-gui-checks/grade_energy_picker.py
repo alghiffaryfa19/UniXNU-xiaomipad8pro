@@ -23,10 +23,14 @@ def one(text, pattern):
     return value
 
 
-def power_preferences(text):
+def power_sections(text):
     sections = re.split(r"^([^\s][^\n]*):[ \t]*$", text, flags=re.MULTILINE)
+    return zip(sections[1::2], sections[2::2])
+
+
+def power_preferences(text):
     values = {}
-    for heading, body in zip(sections[1::2], sections[2::2]):
+    for heading, body in power_sections(text):
         source = SOURCES.get(heading)
         if source:
             if source in values:
@@ -35,6 +39,11 @@ def power_preferences(text):
     if values.keys() != set(SOURCES.values()):
         raise ValueError("missing per-source power preferences")
     return values
+
+
+def active_powermode(text):
+    body, = (body for heading, body in power_sections(text) if heading == "Currently in use")
+    return powermode(body)
 
 
 def powermode(text):
@@ -90,17 +99,17 @@ def parse_state(exchange):
         if r["source_after"] != r["source"]:
             raise Void("power source changed during readback")
         preferences = power_preferences(r["custom"])
-        mode = powermode(r["pmset"])
+        mode = active_powermode(r["pmset"])
         signals = tuple(int(one(r[f"{signal}pm"], rf"^com\.apple\.system\.{name}powermode[ \t]+([01])[ \t]*$"))
                         for signal, name in (("l", "low"), ("h", "high")))
         policy = tuple(int(one(r[key], r"^([01])[ \t]*$")) for key in ("policy_lpm", "policy_hpm"))
         thermal = int(one(r["cpu"], r"^perf=[0-9]+ profile=([0-3]) "))
         cpu_at = 1000 * int(one(r["cpu"], r"\buptime_ms=([0-9]+)\b"))
-        gpu = parse_fields(r["gpu"], r"(?:^|\s)(at_us|cap_mhz|ext|bind)=([^\s]+)")
-        gpu_at, cap, external = (int(gpu[key]) for key in ("at_us", "cap_mhz", "ext"))
+        gpu = parse_fields(r["gpu"], r"(?:^|\s)(at_us|cap|cap_mhz|ext|bind)=([^\s]+)")
+        gpu_at, level, cap, external = (int(gpu[key]) for key in ("at_us", "cap", "cap_mhz", "ext"))
         written = int(one(r["policy"], r"GPU ceiling [0-9]+ MHz \(written ([0-9]+)[,)]"))
         rule = int(r["profile_rule"])
-        if rule not in (1, 2) or not (0 < cap <= 1100 and 0 <= external <= 14):
+        if rule not in (1, 2) or not (1 <= level <= 14 and 0 < cap <= 1100 and 0 <= external <= 14):
             raise ValueError
     except Void:
         raise
@@ -109,7 +118,7 @@ def parse_state(exchange):
     if not (0 < start <= end and start - 999 <= cpu_at <= end and 0 < gpu_at <= end <= gpu_at + 5_000_000):
         raise Void("stale Energy Mode driver readback")
     return State(start, end, gpu_at, source, preferences, mode, signals, policy, rule, thermal,
-                 (written, cap, external, gpu["bind"]))
+                 (written, level, cap, external, gpu["bind"]))
 
 
 def order(original):
@@ -122,7 +131,7 @@ def differences(state, preferences, profile_rule):
     mode = preferences[state.source]
     flags = (int(mode == 1), int(mode == 2))
     profile = {0: 2 if profile_rule == 2 else 0, 1: 1, 2: 3}[mode]
-    written, cap, external, binding = state.gpu
+    written, level, cap, external, binding = state.gpu
     gpu_ok = (written == 342 and 0 < external <= 3 and cap <= 342 if mode == 1 else
               written == 0 and binding != "lpm" and external != 3)
     checks = {
@@ -130,7 +139,7 @@ def differences(state, preferences, profile_rule):
         "powerd notifications": state.notify == flags,
         "PianoPolicy LPM/HPM": state.policy == flags,
         "PianoThermal profile": state.thermal == profile and state.profile_rule == profile_rule,
-        "PianoA830 ceiling": gpu_ok,
+        "PianoA830 ceiling": gpu_ok and (external == 0 or level <= external),
     }
     return [name for name, ok in checks.items() if not ok]
 

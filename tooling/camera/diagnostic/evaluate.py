@@ -105,8 +105,8 @@ def inspect(output, boot):
     for sensor in ("pattern", "front", "rear"):
         capture = read(f"{sensor}-capture.json")
         frames = capture.get("frames")
-        if type(frames) is not int or frames != 32 or capture.get("activeIndex1") is not True:
-            print(f"INCONCLUSIVE {sensor} index 1 or frame 32 unverified")
+        if type(frames) is not int or frames != 32 or capture.get("activeFormatStayed", capture.get("activeIndex1")) is not True:
+            print(f"INCONCLUSIVE {sensor} active VGA format or frame 32 unverified")
             continue
         first = read(f"{sensor}-1-frame.json")
         later = read(f"{sensor}-32-frame.json")

@@ -964,6 +964,107 @@ static void testPalmDuringTouchpadGesture()
   CHECK(p.touch(tp, 1080, out) == 2 && out[0][0] == 1 && out[1][0] == 0 && p.taps() == 1);
 }
 
+static void testSameCountContactReplacement()
+{
+  constexpr uint8_t kTouch = 1 | 2 | 4, kPalm = 1 | 2;
+  uint8_t tp[kTouchpadBytes], out[2][kPointerBytes];
+  Pointer p;
+  touchpad(tp, 0, {{kTouch, 1, 400, 500}, {kTouch, 2, 800, 500}});
+  CHECK(p.touch(tp, 1000, out) == 0);
+  // Slot order can change with the same fingers. Their continuous motion still scrolls.
+  touchpad(tp, 0, {{kTouch, 2, 850, 500}, {kTouch, 1, 450, 500}});
+  CHECK(p.touch(tp, 1010, out) == 1 && int8_t(out[0][6]) == 10);
+  // A followed finger becomes a palm, and another finger arrives in the same frame.
+  touchpad(tp, 0, {{kPalm, 2, 850, 500}, {kTouch, 3, 2900, 500}, {kTouch, 1, 450, 500}});
+  CHECK(p.touch(tp, 1020, out) == 0);
+  touchpad(tp, 0, {{kTouch, 1, 500, 500}, {kTouch, 3, 2950, 500}});
+  CHECK(p.touch(tp, 1030, out) == 1 && int8_t(out[0][6]) == 10);
+  touchpad(tp, 0, {});
+  CHECK(p.touch(tp, 1040, out) == 0 && p.taps() == 0);
+
+  // An ID change alone produces no click. The new finger can tap when it lifts.
+  touchpad(tp, 0, {{kTouch, 4, 700, 500}});
+  CHECK(p.touch(tp, 1100, out) == 0);
+  touchpad(tp, 0, {{kTouch, 5, 700, 500}});
+  CHECK(p.touch(tp, 1110, out) == 0);
+  touchpad(tp, 0, {});
+  CHECK(p.touch(tp, 1120, out) == 2 && out[0][0] == 1 && out[1][0] == 0 && p.taps() == 1);
+
+  PointerConfig config;
+  config.gestures = true;
+  Pointer swipe(config);
+  touchpad(tp, 0, {{kTouch, 1, 400, 500}, {kTouch, 2, 700, 500}, {kTouch, 3, 1000, 500}});
+  CHECK(swipe.touch(tp, 2000, out) == 0);
+  touchpad(tp, 0, {{kTouch, 1, 400, 500}, {kTouch, 2, 700, 500}, {kTouch, 4, 2500, 500}});
+  CHECK(swipe.touch(tp, 2010, out) == 0 && swipe.takeSwipe() == Swipe::none);
+  touchpad(tp, 0, {{kTouch, 4, 2850, 500}, {kTouch, 1, 750, 500}, {kTouch, 2, 1050, 500}});
+  CHECK(swipe.touch(tp, 2020, out) == 0 && swipe.takeSwipe() == Swipe::right);
+  CHECK(swipe.swipes() == 1);
+}
+
+static void testFreshTouchAfterReplacement()
+{
+  constexpr uint8_t kTouch = 7, kPalm = 3;
+  uint8_t tp[kTouchpadBytes], out[2][kPointerBytes];
+  Pointer p;
+  // A fast tap can replace a palm even after the old gesture has moved too far and exceeded the tap deadline.
+  touchpad(tp, 0, {{kTouch, 1, 500, 500}, {kTouch, 2, 700, 500}});
+  CHECK(p.touch(tp, 1000, out) == 0);
+  touchpad(tp, 0, {{kTouch, 1, 750, 500}, {kTouch, 2, 950, 500}});
+  CHECK(p.touch(tp, 1020, out) == 1 && int8_t(out[0][6]) == 50);
+  touchpad(tp, 0, {{kPalm, 1, 750, 500}, {kTouch, 3, 2000, 500}});
+  CHECK(p.touch(tp, 1300, out) == 0 && p.taps() == 0);
+  touchpad(tp, 0, {{kPalm, 1, 750, 500}});
+  CHECK(p.touch(tp, 1320, out) == 2 && out[0][0] == 1 && out[1][0] == 0 && p.taps() == 1);
+
+  // The new finger can track as soon as the typing guard expires, including a drag across another ID change.
+  p.keyTyped(1400);
+  touchpad(tp, 0, {{kTouch, 4, 1000, 500}});
+  CHECK(p.touch(tp, 1410, out) == 0);
+  touchpad(tp, 0, {{kTouch, 4, 1040, 500}});
+  CHECK(p.touch(tp, 1420, out) == 0);
+  touchpad(tp, 0, {{kPalm, 4, 1040, 500}, {kTouch, 5, 1500, 500}});
+  CHECK(p.touch(tp, 1650, out) == 0);
+  touchpad(tp, 0, {{kTouch, 5, 1540, 500}});
+  CHECK(p.touch(tp, 1660, out) == 1 && px(out[0]) == 40);
+  touchpad(tp, 1, {{kTouch, 5, 1540, 500}});
+  CHECK(p.touch(tp, 1670, out) == 1 && out[0][0] == 1);
+  touchpad(tp, 1, {{kPalm, 5, 1540, 500}, {kTouch, 6, 2000, 500}});
+  CHECK(p.touch(tp, 1720, out) == 0);
+  touchpad(tp, 1, {{kTouch, 6, 2030, 500}});
+  CHECK(p.touch(tp, 1730, out) == 1 && out[0][0] == 1 && px(out[0]) == 30);
+  touchpad(tp, 0, {});
+  CHECK(p.touch(tp, 1740, out) == 1 && out[0][0] == 0 && p.taps() == 1);
+
+  // Partially overlapping sets may scroll again, but cannot turn the change in finger count into a tap.
+  touchpad(tp, 0, {{kTouch, 1, 500, 500}, {kTouch, 2, 700, 500}});
+  CHECK(p.touch(tp, 2000, out) == 0);
+  touchpad(tp, 0, {{kTouch, 1, 500, 500}, {kTouch, 3, 900, 500}, {kTouch, 4, 1100, 500}});
+  CHECK(p.touch(tp, 2010, out) == 0);
+  touchpad(tp, 0, {});
+  CHECK(p.touch(tp, 2020, out) == 0 && p.taps() == 1);
+
+  // A thumb previously filtered from the same frame becomes visible when the finger above lifts.
+  touchpad(tp, 0, {{kTouch, 1, 500, 500}, {kTouch, 2, 700, 1900}});
+  CHECK(p.touch(tp, 2100, out) == 0);
+  touchpad(tp, 0, {{kTouch, 2, 700, 1900}});
+  CHECK(p.touch(tp, 2110, out) == 0);
+  touchpad(tp, 0, {});
+  CHECK(p.touch(tp, 2120, out) == 0 && p.taps() == 1);
+
+  // The old tip can explicitly lift in the same report that starts another fast tap.
+  constexpr uint8_t kTipUp = 4;
+  touchpad(tp, 0, {{kTouch, 7, 500, 500}});
+  CHECK(p.touch(tp, 2200, out) == 0);
+  touchpad(tp, 0, {{kTipUp, 7, 500, 500}, {kTouch, 8, 1300, 500}});
+  CHECK(p.touch(tp, 2230, out) == 2 && out[0][0] == 1 && out[1][0] == 0 && p.taps() == 2);
+  Gesture ended;
+  CHECK(p.takeGesture(&ended) && ended.tap == 1 && ended.ms == 30 && ended.x0 == 500);
+  touchpad(tp, 0, {});
+  CHECK(p.touch(tp, 2250, out) == 2 && out[0][0] == 1 && out[1][0] == 0 && p.taps() == 3);
+  CHECK(p.takeGesture(&ended) && ended.tap == 1 && ended.ms == 20 && ended.x0 == 1300);
+}
+
 // Three-finger swipes: recognised once per touch, sent as Control + arrow only with gestures on.
 static Swipe swipeTouch(Pointer &p, uint64_t t0, int dx, int dy, unsigned *wheelReports, Swipe *logged)
 {
@@ -1410,6 +1511,11 @@ static void testCoverPower()
     CHECK(c.sleep(false, 90000) == Step::none && !c.running());
     CHECK(c.wakeRequest(true, 90001) == Step::unblank && c.sleep(true, 90002) == Step::blank);   // a sleep ends the early wake
     CHECK(c.sleep(false, 90003) == Step::none && !c.running());
+    CHECK(c.wakeRequest(true, 90004) == Step::unblank);
+    CHECK(c.coverClosed(90005) == Step::blank && !c.running() && c.earlyTimeouts() == 1);
+    CHECK(c.coverClosed(90006) == Step::none && c.tick(110000) == Step::none);
+    CHECK(c.display(1, 110001) == Step::unblank && c.running());
+    CHECK(c.coverClosed(110002) == Step::none && c.running());   // the display has taken over the MCU
   }
   {   // the unblank's wait: high at once (no settle), after 3 ms (3 + 5), never (101: given up after 100 ms)
     unsigned slept = 0, polls = 0;
@@ -1723,6 +1829,8 @@ int main(int argc, char **argv)
   testTouchpadDescriptor();
   testScrolling();
   testPalmDuringTouchpadGesture();
+  testSameCountContactReplacement();
+  testFreshTouchAfterReplacement();
   testGestures();
   testTapsAndTyping();
   testRestingThumb();

@@ -139,10 +139,16 @@ int audio_amps_poll(AudioAmps *g, AudioAmpsPoll *p)
     if (p->failed || p->next >= AUDIO_AMPS * FS19XX_STATUS_FIELDS) return -1;
     const unsigned slot = p->next / FS19XX_STATUS_FIELDS;
     const unsigned field = p->next % FS19XX_STATUS_FIELDS;
-    if (!(g->present >> slot & 1u) || fs19xx_read_status_field(&g->amp[slot], &p->status[slot], field)) {
+    if (!(g->present >> slot & 1u)) {
         p->failed |= 1u << slot;
         done(g);
         return -1;
+    }
+    if (fs19xx_read_status_field(&g->amp[slot], &p->status[slot], field)) {
+        p->bus_slot = slot;
+        p->bus_field = field;
+        done(g);
+        return AUDIO_AMPS_POLL_BUS;
     }
     done(g);
     if (++p->next != AUDIO_AMPS * FS19XX_STATUS_FIELDS) return 0;
@@ -181,19 +187,100 @@ int audio_amps_start_capped(AudioAmps *g, unsigned gain, unsigned cap)
     return AudioAmpsOk;
 }
 
-int audio_amps_gain_slot(AudioAmps *g, unsigned slot, unsigned gain, unsigned cap)
+void audio_amps_begin_start(AudioAmps *g, AudioAmpsTransition *t, unsigned gain, unsigned cap)
+{
+    *t = (AudioAmpsTransition){0};
+    if (g->configured != (1u << AUDIO_AMPS) - 1u || g->started) {
+        t->result = AudioAmpsErrState;
+        return;
+    }
+    g->have_first = 0;
+    t->gain = fs19xx_gain_clamp(gain > cap ? cap : gain);
+    t->phase = AudioAmpsStartPrepare;
+}
+
+void audio_amps_begin_stop(AudioAmps *g, AudioAmpsTransition *t)
+{
+    *t = (AudioAmpsTransition){0};
+    if (g->started) t->phase = AudioAmpsStopMute;
+}
+
+void audio_amps_step(AudioAmps *g, AudioAmpsTransition *t, uint64_t (*clock_us)(void *), void *ctx)
+{
+    if (!t->phase || (t->step_us && clock_us(ctx) < t->step_us)) return;
+    Fs19xx *a = &g->amp[t->slot];
+    int start_error = 0;
+    switch (t->phase) {
+    case AudioAmpsStartPrepare:
+        /* Include the possibly touched amp in rollback even on a NACK. */
+        g->started |= 1u << t->slot;
+        start_error = fs19xx_start_prepare(a);
+        t->phase = AudioAmpsStartPower;
+        break;
+    case AudioAmpsStartPower:
+        start_error = fs19xx_start_power(a, t->gain, 1);
+        t->step_us = clock_us(ctx) + FS19XX_START_WAIT_US;
+        t->phase = AudioAmpsStartFinish;
+        break;
+    case AudioAmpsStartFinish:
+        start_error = fs19xx_start_finish(a, t->gain, 1);
+        t->phase = ++t->slot < AUDIO_AMPS ? AudioAmpsStartPrepare : AudioAmpsIdle;
+        t->step_us = 0;
+        break;
+    case AudioAmpsStopMute:
+        for (unsigned s = 0; s < AUDIO_AMPS; ++s)
+            if (g->present >> s & 1u) (void)fs19xx_mute(&g->amp[s], 1);
+        t->phase = AudioAmpsStopBegin;
+        break;
+    case AudioAmpsStopBegin:
+        t->error = fs19xx_shutdown_begin(a);
+        t->step_us = clock_us(ctx) + FS19XX_STOP_WAIT_US;
+        t->phase = AudioAmpsStopFinish;
+        break;
+    case AudioAmpsStopFinish:
+        if (fs19xx_shutdown_finish(a, t->error)) t->bad |= 1u << t->slot;
+        if (++t->slot < AUDIO_AMPS) {
+            t->phase = AudioAmpsStopBegin;
+            t->step_us = 0;
+            break;
+        }
+        if (t->bad) {
+            g->off_errors++;
+            hold_reset(g);
+            t->result = AudioAmpsErrBus;
+        }
+        g->started = 0;
+        g->have_first = 0;
+        t->phase = AudioAmpsIdle;
+        break;
+    }
+    if (start_error) {
+        t->result = AudioAmpsErrStart;
+        t->phase = AudioAmpsIdle;
+    }
+    done(g);
+}
+
+int audio_amps_try_gain_slot(AudioAmps *g, unsigned slot, unsigned gain, unsigned cap)
 {
     if (slot >= AUDIO_AMPS || g->started != (1u << AUDIO_AMPS) - 1u) return AudioAmpsErrState;
     if (cap > FS19XX_GAIN_HARD_LIMIT) cap = FS19XX_GAIN_HARD_LIMIT;
     if (gain > cap) gain = cap;
     const int r = fs19xx_write(&g->amp[slot], FS19XX_REG_VOLCTRL, (uint16_t)(gain << 8 | 0x00c0u));
     done(g);
-    if (r) {audio_amps_off(g); return AudioAmpsErrBus;}
+    if (r) return AudioAmpsErrBus;
     g->amp[slot].gain = (uint8_t)gain;
     return AudioAmpsOk;
 }
 
-int audio_amps_unmute(AudioAmps *g)
+int audio_amps_gain_slot(AudioAmps *g, unsigned slot, unsigned gain, unsigned cap)
+{
+    const int r = audio_amps_try_gain_slot(g, slot, gain, cap);
+    if (r == AudioAmpsErrBus) audio_amps_off(g);
+    return r;
+}
+
+int audio_amps_try_unmute(AudioAmps *g)
 {
     if (g->started != (1u << AUDIO_AMPS) - 1u) return AudioAmpsErrState;
     int r = AudioAmpsOk;
@@ -201,7 +288,13 @@ int audio_amps_unmute(AudioAmps *g)
         if (fs19xx_mute(&g->amp[s], 0)) r = AudioAmpsErrBus;
     g->have_first = 0;   /* the first reading of the stream: after this */
     done(g);
-    if (r) audio_amps_off(g);
+    return r;
+}
+
+int audio_amps_unmute(AudioAmps *g)
+{
+    const int r = audio_amps_try_unmute(g);
+    if (r == AudioAmpsErrBus) audio_amps_off(g);
     return r;
 }
 
@@ -243,6 +336,11 @@ unsigned audio_amps_off(AudioAmps *g)
 void audio_amps_hold(AudioAmps *g)
 {
     if (g->present && audio_amps_off(g)) return;   /* already held in reset */
+    audio_amps_reset(g);
+}
+
+void audio_amps_reset(AudioAmps *g)
+{
     hold_reset(g);
     done(g);
 }

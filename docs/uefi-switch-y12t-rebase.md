@@ -1,5 +1,7 @@
 # UEFI OS switcher on `lead/v131y12t`
 
+The later UniXNULib graphical picker, its host-only FD build and the macOS utility are described in [Piano startup options and Startup Disk](switch-apple-ui.md).
+
 `OWNER-0749` (2026-11-27) approves a selector write to `boot_a` after the recovery and R1 gates pass. Keep ABL unlocked and slot A active. Back up `boot_a`, record and re-read its SHA-256, and read back the whole partition after the write. Preserve `vendor_boot_a`, `init_boot_a`, `userdata`, `super`, `metadata`, `xbl`, `abl`, `tz`, `hyp`, `vbmeta`, `dtbo`, `persist`, and every `_b` partition. Keep the macOS and Android restore sets ready. See [Persistent boot](persistent-boot.md).
 
 `main-repo/switch/sel1` at `48e56066` is its own merge base with `lead/v131y12t` at `3fcf74f4`. The seven switcher commits after `0663a6d2` entered the lead line in `d801f66e` on y12e. There were zero switcher-only commits to replay and no conflicts to resolve.
@@ -130,3 +132,17 @@ python3 "$P" --session "$BACKUP_SESSION" --esp "$ESP_IMAGE" abl-final
 ```
 
 Keep the verified macOS and Android sets accessible. If maintenance will not load, remain in unlocked ABL and use the owner-approved recovery procedure. Full-set restore changes the companion partitions and requires its own authorization. If a later ESP update raised the required RAM window beyond the backup FD's bound, restore its compatible ESP under that update's rollback procedure before restoring `boot_a`.
+
+## Installed three-partition deployment (2026-11-27, `OWNER-1038`)
+
+`OWNER-1038` approved writing the matching Android `vendor_boot_a` (`99ef425b`) and Magisk `init_boot_a` (`dce4a752`) together with the selector `boot_a` after verifying whether AVB signing is required on the unlocked bootloader.
+
+- **Empirical AVB check and local signing:** Unlocked `orange`-state ABL with stock `vbmeta_a` already boots a non-Xiaomi RSA-4096 key on `boot_a` and `Algorithm: NONE` on `vendor_boot_a`/`init_boot_a`, while the Android leg expects the stock AVB v1.0 hash footer (`partition_name=boot`, `partition_size=100663296`, `rollback_index=1769904000`, `com.android.build.boot.security_patch=2026-02-01`). Signing the 96 MiB combined selector locally with pinned `avbtool.py 1.3.0` produced `boot-piano-selector-signed.img` (`ef51f72374058b77…`, `100,663,296` bytes), passing both `avbtool.py verify_image` and `pack-selector.py --check-signed --unsigned`.
+- **Zero-write R1 (`fastboot boot`, 2026-11-27):** `fastboot boot boot-piano-selector-signed.img` (`ef51f723…`) booted cleanly into installed **v13.1y12u** (`490164bd…`) with zero flash writes, 120 Hz (`119.878 Hz`), Night Shift, DPU M2 (`machdep.piano_dpu_clean_skip=1`), Disk M5 write-back and `machdep.piano_bootflag=0`.
+- **Maint-session backup, write and read-back verification (`maint-session.py`, `rc=0`):**
+  1. Fresh `F_NOCACHE`-verified backup of all LUN 4 boot partitions (`boot_a` `139f6c54…`, `vendor_boot_a` `50f70e36…`, `init_boot_a` `bbebc3d1…`, `boot_b` `17e89056…`), LUN 0 GPT copies (`8c3ab20f…` / `39da467b…`) and the live `v13.1y12u` ESP (`490164bd…`) taken before any write.
+  2. `companion-pair` wrote `init_boot_a` (`dce4a752…`, 8 MiB) first, then `vendor_boot_a` (`99ef425b…`, 96 MiB), reading back each whole partition and verifying its exact SHA-256.
+  3. `boot-a` wrote `boot-piano-selector-signed.img` (`ef51f723…`, 96 MiB) last, verified whole-partition SHA-256 read-back and `ANDROID!` magic, and confirmed `boot_b`, LUN 0 GPT (`sgdisk -v` clean), ESP (`490164bd…`) and the bound owner Data store (`seed 9bd6f902`, LBA `71859642`) untouched (`userdata`, `super`, `metadata` never touched).
+  4. `abl-final` confirmed `is-userspace=no`, `unlocked=yes`, `current-slot=a`, `slot-successful:a=yes` and `slot-unbootable:a=no`.
+- **Cold disk boot verification (`fastboot reboot`, zero `fastboot boot`):** The tablet booted directly from the on-disk three-partition switcher triplet into installed **v13.1y12u** (SSH up in 13 s, `119.976 Hz` on both links, `IOMFBDisplayRefresh` 120 Hz contract, Night Shift PCC active, `piano-dpu-clean-skip=1`, `data-store-write-back=1` + concurrent Data resumed `present=4008523`, `machdep.piano_bootflag` registered with writes off, 80/75% charge policy, Charge Pump OFF). Full rollback remains ready via `maint-session.py rollback boot-a` and `rollback companion-pair`.
+- **Remaining:** Interactive switching into Android via volume-up or `piano-bootflag-write=1` and returning to macOS remains untested on live hardware (daily profile keeps `piano-bootflag-write=0`).

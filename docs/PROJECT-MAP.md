@@ -57,7 +57,7 @@ Pins live in [unixnu.lock](../unixnu.lock) and [feeds.toml](../feeds.toml). Keep
 | UEFI platform | [Project-Silicium/Mu-Silicium](https://github.com/Project-Silicium/Mu-Silicium) | pianoPkg is composed on top |
 | piano UEFI package | [xiaomi-pad-8-pro-development/android_device_xiaomi_piano-uefi](https://github.com/xiaomi-pad-8-pro-development/android_device_xiaomi_piano-uefi) (branch `unixnu`) | `pianoPkg`; our deltas in `UniXNU-piano/firmware/patches/` |
 | DarwinBoot | [UniXNU/DarwinBoot](https://github.com/UniXNU/DarwinBoot) | XNU loader in the FD |
-| k27 source tree | [Droid-VM/macOS-DroidVM](https://github.com/Droid-VM/macOS-DroidVM) | Reconstructed from the lockfile pin plus [this repository's k27 tree delta](../patches/k27-tree/README.md). The build reads it through `PIANO_K27_TREE`. |
+| k27 kernel | [Apple XNU and the pinned baseline patches](ci.md#phase-3-standalone-kernel-build) | Staged under `K27_BUILD_ROOT` with independent source, header and linker verification. |
 | Ubuntu / mainline | [yzddmr6/xiaomipad-8pro-mainline](https://github.com/yzddmr6/xiaomipad-8pro-mainline), [yzddmr6/linux-sm8750-piano](https://github.com/yzddmr6/linux-sm8750-piano) | Send Ubuntu fixes here |
 
 [`scripts/fetch-pins.py`](../scripts/fetch-pins.py) fetches the lockfile's checkouts by commit, including the reconstructed

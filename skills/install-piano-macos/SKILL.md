@@ -29,8 +29,8 @@ daily ESP build and disk install on a second unit still depend on G6–G8. [Refe
 | 1 Requirements | ready: `tooling/repro/check-host.sh` |
 | 2 Public build inputs | ready: `scripts/fetch-pins.py` for source, `fetch-ipsw.py` for pinned Apple inputs, and `boot-dtb.py` for the Ubuntu boot DTB |
 | 2 Per-device data | partly ready: extracted from the unit through the Ubuntu install's tools (G5) |
-| 3 Root image rebuild | needs the two SystemOS boot shims (G1b), the base trust bundle (G2) and a Data seed (G3) |
-| 3 Kernel, KC, RAM images | k27 source fetch is available. Needs a built k27 tree (G1), the root inputs above, and Turnip for the A830 build (G4) |
+| 3 Root image rebuild | uses the bundled SystemOS shims and needs the base trust bundle (G2) and a Data seed (G3) |
+| 3 Kernel, KC, RAM images | k27 source fetch is available. Needs the verified standalone kernel inputs (G1), the root inputs above, and Metal inputs for A830 (G4) |
 | 4 RAM boot | ready once 3 builds (the `fastboot boot` path takes nothing per unit) |
 | 5 Install | **blocked: the write tooling is pinned to the reference unit (G6)**. `maint-session.py` refuses another unit at `map`. Never force it. |
 | 6 Post-install checks | ready (the same checks as the reference unit) |
@@ -53,7 +53,7 @@ host (macOS 27.2.1 26B131, Xcode 27.2 27B52):
 | macOS 27 | `/usr/bin/kmutil`, `/usr/bin/compression_tool`, `/usr/bin/hdiutil`: `arm64e` and `arm64e.x1` slices only | macOS 27 itself runs only on Apple silicon. Only a few tools (`aea`, `codesign`, `newfs_apfs`) still carry x86_64 slices |
 | Build steps that execute what they compile | `tooling/k27/build-piano-micns.sh` compiles `plugin_host` with `-arch arm64e` and runs it to load and grade the CoreAudio plug-in. `tooling/metal/check-turnip-a830-host.py` runs arm64e Turnip test processes | an Intel CPU cannot execute arm64e code (Rosetta translates x86_64 to arm64, never the other way) |
 | Homebrew prefix | `/opt/homebrew` (Apple silicon's prefix) is hard-coded in `tooling/metal/build-turnip-a830.sh`, `tooling/kc/build-kc-k27.sh`, `tooling/k27/build-native-gop-display.sh`, `build-native-piano-touch.sh`, `tooling/persist/maint-session.py` and the k27 kernel script | Intel Homebrew (`/usr/local`) misses these paths. Some have overrides (`PYTHON315`, `LLVM_NM`, `LLVM_BIN`), not all |
-| Not blockers | `ld-classic` (ld64-957, the kernel's linker) is universal (x86_64 + arm64). `fastboot` is universal. `ipsw` has x86_64 releases. `kmutil` is not used: the KC is linked by the k27 tree's Python builder. Ad hoc `codesign` works on either | - |
+| Not blockers | `ld-classic` (ld64-957, the kernel's linker) is universal (x86_64 + arm64). `fastboot` is universal. `ipsw` has x86_64 releases. `kmutil` is not used: the KC is linked by the repository's Python builder. Ad hoc `codesign` works on either | - |
 
 Caveats: only macOS 27.2.1 with Xcode 27.2 has been tested. Xcode 27 declares macOS 26.6 as its minimum
 (`LSMinimumSystemVersion`), so an Apple silicon Mac on macOS 26.6 or later may work, untested (`check-host.sh` says WARN). An
@@ -122,13 +122,11 @@ git clone https://github.com/lenzhang/UniXNU-xiaomipad8pro.git UniXNU-piano && c
 export UNIXNU_RESEARCH="$PWD/out/unixnu-research"
 python3 scripts/fetch-pins.py --dry-run
 python3 scripts/fetch-pins.py
-export PIANO_K27_TREE="$UNIXNU_RESEARCH/k27-tree"
 ```
 
-Run the fetch into a fresh directory. It checks out the commits and submodule pins in `unixnu.lock` under the names the build
-expects, including `Mu-Silicium-piano` and `piano-uefi-UniXNU-piano`. For `k27` it calls `fetch-k27-tree.sh`, which applies
-`patches/k27-tree` to the pinned macOS-DroidVM source and verifies the resulting Git tree ID. A successful fetch gives you the
-source. Build the local k27 inputs in section 3.2. [Fetch script](../../scripts/fetch-pins.py) · [Source lock](../../unixnu.lock) · [k27 provenance](../../patches/k27-tree/README.md)
+The fetch installs the pinned commits and submodule commits under the directory names the build expects.
+The kernel build fetches and verifies its baseline patches separately.
+[Fetch script](../../scripts/fetch-pins.py) · [Source lock](../../unixnu.lock) · [Standalone kernel inputs](../../docs/ci.md#phase-3-standalone-kernel-build)
 
 ### 2.2 The pinned IPSW from Apple, with AEA keys from Apple
 
@@ -215,7 +213,7 @@ The 20.9 GB root image is the SHNGROOT manifest plus two windows (`docs/k273-lin
 | Piece | Made by | Check | Reproducible? |
 |---|---|---|---|
 | OS window (14493417472 B) | the IPSW's `141-22233-021.dmg`, decrypted, unchanged | sha256 `40d8282e...` (pinned) | yes, byte for byte |
-| SystemOS window (6442450944 B) | `tooling/k273/make-systemos.sh` (invoked by the `systemos` step): the SystemOS and App cryptexes, the Data template's read-only parts, the boot shims (G1b) | The `systemos` step writes `out/inputs/k273/root/systemos.manifest.json` and checks it against `pins.json` with `volume-manifest.py`. The file-level digest must be `070934ff...` (27352 entries) | **bytes: no; tree: yes** |
+| SystemOS window (6442450944 B) | `tooling/k273/make-systemos.sh` (invoked by the `systemos` step): the SystemOS and App cryptexes, the Data template's read-only parts, the bundled boot shims | The `systemos` step writes `out/inputs/k273/root/systemos.manifest.json` and checks it against `pins.json` with `volume-manifest.py`. The file-level digest must be `070934ff...` (27352 entries) | **bytes: no; tree: yes** |
 | Manifest (block 0) | `tooling/native/make-root-manifest.py`, inside `make-root-image.sh` | `verify-root.py` recomputes it from the two windows | yes, given the windows |
 | `root.img`, `root.json` | `tooling/k273/make-root-image.sh out/inputs/k273/root` | `python3 -I tooling/repro/verify-root.py out/inputs/k273/root --manifest-json out/inputs/k273/root/systemos.manifest.json` | follows the SystemOS window |
 
@@ -235,16 +233,12 @@ caches, pinned) and copies the Data seed (`K273_SEED`, G3). The entry script ref
 
 ### 3.2 Kernel, firmware, kernel collection and RAM images
 
-For a freshly fetched tree, export `KDK_DMG` with the path to your Apple KDK download and provide `ld-classic` (G1). The bootstrap
-builds the native 0066 baseline and its local build inputs. The k27 source pin already includes 0053–0054. The bootstrap adds
-0055–0066, then the 27.3 relink applies `patches/k273` and the remaining checked-in k27 patches through 0076 to its own clone.
-The checked-in series skips 0072. [Kernel bootstrap](../../docs/ci.md#buildyml) · [k27 series](../../patches/k27/README.md) · [27.3 series](../../patches/k273/README.md)
+Set the verified KDK and kext header paths and ld-classic inputs (G1). Supply the Metal inputs for A830 (G4).
+The `kernel` step builds the vma2 reference and the mac17j relink in separate directories under `K27_BUILD_ROOT`.
+[Standalone inputs](../../docs/ci.md#phase-3-standalone-kernel-build) · [Metal inputs](../../tooling/metal/UPSTREAM)
 
 ```sh
-K27_DIR="$PIANO_K27_TREE" K27_TREE_TOP=0066 bash tooling/ci/k27-kernel.sh xnu ld kdk fakeroot platform kernel
-K27_TREE_TOP=0066 bash tooling/k273/prepare-k27-tree.sh 0066
-K273_KERNEL=out/k273/k27-tree/out/k27/kernel-k273-0076-s0001-native.macho \
-  K273_ROOT_PART=linux_data PIANO_GPU=2 PIANO_RESET_AFTER=900 bash tooling/repro/fetch-and-build.sh fd image
+K273_ROOT_PART=linux_data PIANO_GPU=2 PIANO_RESET_AFTER=900 bash tooling/repro/fetch-and-build.sh kernel fd image
 python3 tooling/k27/check-piano-bootargs-kc.py --kc out/k27/kc-k27-native.bin
 python3 tooling/adt/check-ram-window.py --adt out/adt/piano-k27.adt --kc out/k27/kc-k27-native.bin \
   --fd out/fd/piano-uefi-A-bundled.fd
@@ -252,7 +246,7 @@ python3 tooling/bootimg/verify-ram-images.py out/ram/build-A-bundled.json \
   --reference "$PIANO_V110/release/boot/boot-ram-maintenance.img"
 ```
 
-Use the relink's printed kernel path if `K273_TREE` points elsewhere. The FD builder stamps both `ram-payload-first` and
+Use `K273_KERNEL` to select the relink explicitly. The FD builder stamps both `ram-payload-first` and
 `ram-window`. The 27.3 ADT asks for `0x33fe00000` bytes (13 GiB less 2 MiB) and needs a DarwinBoot FD with the 13 GiB bound.
 Require all three checks above to exit 0, the RAM window check to report 13310 MiB, and the image to fit the 250000000-byte
 limit. The entry script sets `PIANO_DATA_PERSIST=0` so the RAM image uses volatile Data, and `PIANO_RESET_AFTER=900` returns
@@ -368,11 +362,10 @@ Keep unit-specific inputs, keys and seeds private. Resolve each applicable gap b
 
 | # | Gap | Why it matters | Options |
 |---|---|---|---|
-| G1 | **Built k27 inputs** in `PIANO_K27_TREE` | The public source fetch leaves the native kernel, generated headers, fakeroot and platform objects to build locally. The bootstrap needs Apple KDK headers and `ld-classic` (the reference uses ld64-957). | Fetch the pinned source in 2.1 and use the bootstrap in 3.2 with your own Apple KDK and `ld-classic` via `LD_CLASSIC` if needed. See the open items in the [CI notes](../../docs/ci.md#open-items). |
-| G1b | The SystemOS boot shims (`overlay/systemos-shims/sbin/fsck` and `mount` under `PIANO_K27_TREE`) | `make-systemos.sh` requires these files and the resulting tree must match the existing manifest pin. | Check that both are present before running `systemos`. If either shim is missing or the manifest differs, stop and resolve the input with the owner. |
-| G2 | The base trust bundle `out/inputs/kernel.macho.trustcache` (`2b87b224...`), whose own modules `make-trust.py` keeps | made by the k27 tree's `scripts/make-trust-bundle.py` from staged code | regenerate it from the k27 tree (with G1); or let `make-trust.py` start from no own modules and let the staging tools add theirs |
-| G3 | A clean Data seed (`K273_SEED`) | The reference seeds contain account data. | Build a fresh seed from the IPSW's Data template (the k27 tree's `make-macos-data-seed.sh`, UniXNU's `seed-data-skip-setup.py`) with the user's own account made at first boot. The fresh recipe still needs a build and a RAM test. |
-| G4 | The Turnip Mesa tree (`TURNIP_TREE`, UniXNU-turnip) and its staged Metal plugin (`out/turnip-a830`) | These inputs are required for A830 acceleration. The Mesa delta and metal2vulkan bridge lack public pins. | Publish the Mesa delta on a pinned upstream commit and pin the bridge, subject to the owner's decision. |
+| G1 | KDK, kext headers and ld-classic | The standalone build verifies their content. | Set the paths and trusted SHA-256 digests documented in the [build guide](../../docs/ci.md#phase-3-standalone-kernel-build). |
+| G2 | Base trust bundle | Retains the locally signed userland modules. | Set `K273_BASE_TRUST` to the reference bundle or set `K273_BASE_TRUST_SHA256` for an alternate bundle. |
+| G3 | A clean Data seed | The reference seeds contain account data. | Supply your own seed with `K273_SEED` and its digest with `K273_SEED_SHA256`. |
+| G4 | Metal inputs | A830 acceleration requires Mesa, frontend, bind helper and a path-remapped arm64e bridge. | Supply the paths and trusted SHA-256 digests in the [Metal input contract](../../tooling/metal/UPSTREAM). |
 | G5 | Per-device data (2.4) and MiPPS keys | per unit, or third-party protocol material | Extract each unit's data with the tools in 2.4. `PIANO_POWER_MIPPS=0` builds without MiPPS keys. |
 | G6 | **The write tooling is pinned to the reference unit**: `tooling/persist/common.py` (GPT sha256s, LBAs, boot-partition hashes, the `CRITICAL-BACKUP` paths), `build-gpt.py` (from that unit's tables), `make-root-image.sh`'s write plan | it was written for one tablet | a device profile JSON made from the unit's own backups (`tooling/repro/unit-profile.py` is the read-only start), read by `common.py` instead of its constants, with `test-persist.py`'s fake-tablet session run per profile. Until then, no write on a second unit |
 | G7 | `boot_a` signing and verification | `tooling/persist/sign.sh` delegates to the reference signing host and `build-boot.py --verify` expects the reference key. | Use a local `avbtool` workflow with the unit's own `boot-signing.pem` and `boot-profile.json` (Ubuntu INSTALL §3), with verification against that unit's public key. |

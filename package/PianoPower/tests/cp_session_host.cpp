@@ -634,6 +634,21 @@ static void glue() {
   CHECK(y.apdo_ma >= 2000);
   CHECK(y.soc_entry_max == 77 && !y.health_hold);
   CHECK(y.conn_valid && y.t_conn_dc == 330);
+  in.valid |= PIANO_CHG_IN_NTC | PIANO_CHG_IN_ENABLE;
+  in.enable = 1;
+  in.safety = PIANO_CHG_SAFE_LPD_DRY | PIANO_CHG_SAFE_DTPT;
+  in.t_conn2_dc = 1250;
+  in.t_ntc_dc = 900;
+  piano_charge_cp_sys(&c, &in, &s, &y);
+  CHECK(y.conn_valid && y.t_conn_dc == 1250 && y.t_warm_dc == 900 && !y.safety_stop);
+  s.chgr_hot = 1;
+  piano_charge_cp_sys(&c, &in, &s, &y);
+  CHECK(y.safety_stop);
+  s.chgr_hot = 0;
+  s.conn_hot = 1;
+  piano_charge_cp_sys(&c, &in, &s, &y);
+  CHECK(y.safety_stop);
+  s.conn_hot = 0;
   CHECK(!y.cells_valid);   // the worker's
   CHECK(y.buck_icl_set_ma == 1600);
   in.soc_max_pct = 80;

@@ -126,7 +126,8 @@ class NativeAdrenoRing final {
     volatile uint32_t *ring_=nullptr,*fence_=nullptr;
     size_t ring_bytes_=0,fence_bytes_=0;
     uint64_t ring_iova_=0,fence_iova_=0;
-    uint32_t next_=0,rptr_shadow_=0,seqno_=0,completed_=0,submissions_=0,replays_=0;
+    uint32_t next_=0,rptr_shadow_=0,completed_=0,submissions_=0,replays_=0;
+    uint64_t issued_=0;   /* low word is the ABI fence, high word counts wraps */
     bool attached_=false,poisoned_=false,reset_pending_=false;
     uint32_t context_=0;
     IOReturn poison();
@@ -225,9 +226,18 @@ public:
 #endif
     bool attached() const {return attached_;}
     bool poisoned() const {return __atomic_load_n(&poisoned_,__ATOMIC_ACQUIRE);}
-    uint32_t outstanding() const {return seqno_-__atomic_load_n(&completed_,__ATOMIC_ACQUIRE);}
-    uint32_t lastSubmitted() const {return __atomic_load_n(&seqno_,__ATOMIC_ACQUIRE);}   /* the newest fence handed out */
+    uint32_t outstanding() const;
+    uint32_t lastSubmitted() const {return uint32_t(__atomic_load_n(&issued_,__ATOMIC_ACQUIRE));}
+    bool issuedFence(uint32_t fence) const;
     uint32_t completedFence() const {return __atomic_load_n(&completed_,__ATOMIC_ACQUIRE);}
+#ifdef ADRENO830_HOST_TEST
+    void seedFence(uint32_t fence)
+    {
+        issued_=completed_=fence;
+        fence_[1]=fence;
+        fence_[3]=fence;
+    }
+#endif
     uint32_t submissions() const {return submissions_;}
     uint32_t readPointer() const {return rptr_shadow_;}       /* the BR RPTR shadow last read */
     uint32_t writeIndex() const {return next_;}               /* the WPTR last published */

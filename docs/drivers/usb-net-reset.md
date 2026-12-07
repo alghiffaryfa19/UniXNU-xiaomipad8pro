@@ -86,6 +86,10 @@ The existing `package/PianoDwc3/tests/run.sh` passed on the host. Its [NCM tests
 
 ## RAM qualification
 
+The November 28 host audit adds an interrupted SET_INTERFACE case and a second carrier loss during the family
+queue flush. The device-side gate covers live link churn with TX flow control enabled.
+[Peripheral audit and Fix-image gate](usb-device-debug.md#fix-image-gate)
+
 Use matching RAM boots with `piano-usb-net-txflow=0` and `piano-usb-net-txflow=1`. Run the unpaced [transfer matrix](../../tooling/native/usb-net-transfer-test.md) from 64 KiB through 64 MiB in both directions, checking exact receiver byte counts, CRCs and SSH exit status. Read the independent `usb` monitor after link settle and around each trial. On the flow-enabled boot require `drops: send` and `queue drops` to stay at 0 throughout the matrix. Confirm an unpaced pull exercises both `stalls` and `restarts` with carrier up. Compare the same reads on the control boot and check fresh SSH after the last transfer.
 
 ## Fix-image gate

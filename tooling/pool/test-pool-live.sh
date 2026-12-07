@@ -57,9 +57,24 @@ for rel in walk(U):
         times(U, rel)
 PYT
 }
-lst() { python3 "$CHECK" list --systemos "$T/sys.manifest" --os "$T/os.manifest" --mounts "${1:-$T/mounts.txt}" --out "$T/list.txt"; }
+lst() { python3 "$CHECK" list --systemos "$T/sys.manifest" --os "$T/os.manifest" --mounts "${1:-$T/mounts.txt}" --out "$T/list.txt" --lower-probe "$T/probe"; }
 live() { "$TOOL" --paths "$T/list.txt" "$T/live" > "$T/live.txt" 2> "$T/live.err"; }
-cmp_() { python3 "$CHECK" compare --systemos "$T/sys.manifest" --os "$T/os.manifest" --mounts "${1:-$T/mounts.txt}" --list "$T/list.txt" --live "$T/live.txt" --json "$T/verdict.json" > "$T/compare.txt" 2>&1; }
+cmp_() {
+    local mounts=${1:-$T/mounts.txt}
+    if [ $# -gt 0 ]; then shift; fi
+    if [ "$mounts" = "$T/mounts.txt" ] && [ $# = 0 ]; then
+        set -- --boot "$T/boot" --root-proof "$T/legacy-proof"
+    fi
+    python3 "$CHECK" compare --systemos "$T/sys.manifest" --os "$T/os.manifest" --mounts "$mounts" --list "$T/list.txt" \
+        --live "$T/live.txt" --json "$T/verdict.json" "$@" > "$T/compare.txt" 2>&1
+}
+boot=AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE
+printf '%s\n' "$boot" > "$T/boot"
+proof() {
+    printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$boot" "$(shasum -a 256 "$1" | cut -c1-64)" \
+        84581E99-85BE-4957-AC53-2947E887B3E4 /dev/disk4s1 07AD53B3-7565-4004-B574-F45FAC3753FB /dev/disk5s1
+}
+proof "$T/mounts.txt" > "$T/legacy-proof"
 echo '== pool-manifest --paths + pool-live-check.py on a host-made union'
 lst > "$T/list.out"; check $? "list: $(cat "$T/list.out")"
 ! grep -q $'^o\tSystem/Library/Shadowed/inner$' "$T/list.txt" && ! grep -q $'^o\tLibrary/Old/x$' "$T/list.txt" && ! grep -q $'^o\tSystem/Library/both.txt$' "$T/list.txt" && grep -q $'^s\tSystem/Library/both.txt$' "$T/list.txt"
@@ -83,6 +98,23 @@ neg 'a broken hard link' 1 'hardlink' sh -c "cp '$T/live/usr/lib/u2' '$T/live/us
 sed 's/read-only, union/union/' "$T/mounts.txt" > "$T/mounts-rw.txt"
 lst "$T/mounts-rw.txt" > /dev/null; merge; live; cmp_ "$T/mounts-rw.txt"; rc=$?
 [ $rc = 1 ] && grep -q 'root-not-read-only' "$T/compare.txt"; check $? 'the old SystemOS mounted read-write: DIFFERENT'
+hidden=$T/mounts-hidden.txt
+tail -n +2 "$T/mounts.txt" > "$hidden"
+lst "$hidden" > /dev/null; merge; live
+grep -qxF -e "$(printf 'o\t%s' "$(cat "$T/probe")")" "$T/list.txt"; check $? 'list selects a lower-only file for the mount probe'
+cmp_ "$hidden"; rc=$?
+[ $rc = 2 ] && grep -q 'need a same-boot device proof' "$T/compare.txt"; check $? 'a sole union row without lower proof is VOID'
+proof "$hidden" > "$T/proof"
+cmp_ "$hidden" --boot "$T/boot" --root-proof "$T/proof"; check $? '27.3 hidden lower root with same-boot proof: EQUAL'
+sed 's/84581E99/34581E99/' "$T/proof" > "$T/wrong-proof"
+cmp_ "$hidden" --boot "$T/boot" --root-proof "$T/wrong-proof"; rc=$?
+[ $rc = 1 ] && grep -q 'root-identity' "$T/compare.txt"; check $? 'hidden lower proof for a different UUID: DIFFERENT'
+sed '/devfs/s/nobrowse/nobrowse, noexec/' "$hidden" > "$T/stale-mounts"
+cmp_ "$T/stale-mounts" --boot "$T/boot" --root-proof "$T/proof"; rc=$?
+[ $rc = 2 ] && grep -q 'does not match the boot session and mount table' "$T/compare.txt"; check $? 'a stale mount table with the same visible paths: VOID'
+printf 'FFFFFFFF-BBBB-CCCC-DDDD-EEEEEEEEEEEE\n' > "$T/other-boot"
+cmp_ "$hidden" --boot "$T/other-boot" --root-proof "$T/proof"; rc=$?
+[ $rc = 2 ] && grep -q 'does not match the boot session and mount table' "$T/compare.txt"; check $? 'the same mount table from another boot: VOID'
 lst > /dev/null; merge; live; head -3 "$T/live.txt" > "$T/live.cut"; mv "$T/live.cut" "$T/live.txt"; cmp_; rc=$?
 [ $rc = 2 ] && grep -q '^VOID' "$T/compare.txt"; check $? 'a truncated live output: VOID'
 live; printf 'o\tsbin\n' >> "$T/list.txt"; cmp_; rc=$?

@@ -66,11 +66,14 @@ enum class Mode : uint8_t { off, manual, automatic };
 class Ambient {
  public:
   // allowed: piano-backlight-auto=1; floor: piano-backlight-min; exponential: BL_CFG1's mapping; maxOffset: the ladder's length - 1.
-  void configure(bool allowed, uint16_t floor, bool exponential, int maxOffset, uint16_t ceiling = kAmbientFullScale)
+  void configure(bool allowed, uint16_t floor, bool exponential, int maxOffset, uint16_t ceiling = kAmbientFullScale,
+                 uint16_t autoFloor = 0, uint16_t autoShoulder = 0)
   {
     allowed_ = allowed;
     floor_ = floor < 1 ? 1 : floor > kAmbientFullScale ? kAmbientFullScale : floor;
     ceiling_ = clampCode(ceiling, floor_);
+    autoFloor_ = clampCode(autoFloor > ceiling_ ? ceiling_ : autoFloor, floor_);
+    autoShoulder_ = clampCode(autoShoulder > ceiling_ ? ceiling_ : autoShoulder, autoFloor_);
     exponential_ = exponential;
     maxOffset_ = maxOffset < 0 ? 0 : maxOffset > 40 ? 40 : maxOffset;
     mode_ = allowed ? Mode::manual : Mode::off;
@@ -193,11 +196,21 @@ class Ambient {
   int32_t lastTarget() const { return have_ ? int32_t(permille_) : -1; }
   uint32_t lastLux() const { return lux_; }
   uint32_t targets() const { return targets_; }
+  uint16_t autoFloor() const { return autoFloor_; }
+  // Lift the smoothed target's low end and join the original curve at the shoulder.
+  // This is the base curve before the owner's key offset or slider trim.
+  uint16_t baseCode() const
+  {
+    const uint16_t target = codeForPermille(have_ ? permille_ : 0, floor_);
+    const uint16_t code = target > ceiling_ ? ceiling_ : target;
+    if (code >= autoShoulder_ || autoFloor_ == floor_) return code;
+    const uint32_t span = autoShoulder_ - floor_;
+    return uint16_t(autoFloor_ + ((code - floor_) * (autoShoulder_ - autoFloor_) + span / 2) / span);
+  }
   // The curve's code for the last target, shifted by the offset (the keys): floor..ceiling.
   uint16_t curveCode() const
   {
-    const uint16_t target = codeForPermille(have_ ? permille_ : 0, floor_);
-    return shift(target > ceiling_ ? ceiling_ : target, offset_, floor_, exponential_, ceiling_);
+    return shift(baseCode(), offset_, floor_, exponential_, ceiling_);
   }
   // What is applied: the curve's code with the user's trim: floor..ceiling.
   uint16_t code() const
@@ -258,6 +271,7 @@ class Ambient {
   bool allowed_ = false, exponential_ = false, have_ = false, userManual_ = false, fault_ = false;
   Mode mode_ = Mode::off;
   uint16_t floor_ = 128, ceiling_ = kAmbientFullScale;
+  uint16_t autoFloor_ = 128, autoShoulder_ = 128;
   uint16_t pending_ = 0;   // the user's level waiting for this session's first target (0: none)
   uint16_t ratioLevel_ = 1, ratioCurve_ = 1;
   int maxOffset_ = 12, offset_ = 0, trim_ = 0, queuedSteps_ = 0;

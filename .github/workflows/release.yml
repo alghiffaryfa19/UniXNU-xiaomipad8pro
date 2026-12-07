@@ -37,6 +37,9 @@ jobs:
   build:
     needs: guard
     uses: ./.github/workflows/build.yml
+    secrets:
+      PIANO_KDK_AUTH: ${{ secrets.PIANO_KDK_AUTH }}
+      PIANO_BUILD_INPUTS_AUTH: ${{ secrets.PIANO_BUILD_INPUTS_AUTH }}
     with:
       ref: ${{ needs.guard.outputs.tag }}
 

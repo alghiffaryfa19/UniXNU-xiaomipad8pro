@@ -858,6 +858,95 @@ void testShots()
     CHECK(buffer.front() == kGuard && buffer.back() == kGuard);
     std::puts("gop-shot: all busy counters checked, eight-attempt bound, short copy discarded, stable boot capture");
 }
+
+void testCapturePowerAndRotation()
+{
+    gopshot::CaptureState capture;
+    gopcompose::PanelPower power;
+    std::mutex copyLock;
+    std::vector<uint8_t> packed(kImageBytes);
+    auto current = std::make_shared<Mapping>(kPaddedStride, 0x31);
+    bool parked = false;
+    const auto status = [&](uint64_t expected) {
+        const int result = capture.check(expected, power.canPresent());
+        return result ? result : parked ? EBUSY : 0;
+    };
+    const auto stage = [&](uint64_t expected, const Mapping &map, size_t pos, uint8_t *scratch) {
+        std::unique_lock lock(copyLock, std::try_to_lock);
+        if (!lock)
+            return EBUSY;
+        const int result = status(expected);
+        if (result)
+            return result;
+        uint64_t at = 0;
+        const size_t count = gop_shot_chunk(pos, map.stride, &at);
+        std::memcpy(scratch, map.bytes.data() + map.offset + at, count);
+        return 0;
+    };
+    const unsigned cornerX[] = {0, GOP_SHOT_WIDTH - 1, GOP_SHOT_WIDTH - 1, 0};
+    const unsigned cornerY[] = {0, 0, GOP_SHOT_HEIGHT - 1, GOP_SHOT_HEIGHT - 1};
+    for (unsigned turn = 0; turn < 4; ++turn) {
+        const uint64_t epoch = capture.epoch;
+        auto next = std::make_shared<Mapping>(turn & 1 ? GOP_SHOT_ROW_BYTES : kPaddedStride, uint8_t(0x40 + turn));
+        for (unsigned corner = 0; corner < 4; ++corner)
+            next->bytes[next->offset + cornerY[corner] * next->stride + cornerX[corner] * 4] = uint8_t(0xc0 + (corner + turn) % 4);
+        const std::weak_ptr<Mapping> retired = current;
+        std::binary_semaphore staged{0}, changed{0};
+        std::thread reader([&] {
+            std::shared_ptr<Mapping> pinned;
+            {
+                std::lock_guard lock(copyLock);
+                CHECK(status(epoch) == 0);
+                pinned = current;
+            }
+            std::array<uint8_t, GOP_SHOT_CHUNK_BYTES> scratch;
+            CHECK(stage(epoch, *pinned, 0, scratch.data()) == 0);
+            const uint8_t first = scratch[0];
+            staged.release();   // the kernel chunk was staged, user copyout may now block
+            wait(changed);
+            CHECK(!retired.expired() && scratch[0] == first);
+            CHECK(stage(epoch, *pinned, GOP_SHOT_ROW_BYTES, scratch.data()) == ENXIO);
+        });
+        wait(staged);
+        {
+            std::lock_guard lock(copyLock);
+            capture.beginWrite();
+            CHECK(status(epoch) == EBUSY);
+            CHECK(capture.setPower(false) && power.request(false));
+            CHECK(status(epoch) == ENXIO && (capture.epoch & 1));
+            current = std::move(next);
+            capture.finishWrite();
+            bool on = true;
+            CHECK(power.begin(on) && !on);
+            power.finish(on);
+        }
+        changed.release();
+        reader.join();
+        CHECK(retired.expired());
+
+        CHECK(capture.setPower(true) && power.request(true));
+        bool on = false;
+        CHECK(power.begin(on) && on && status(capture.epoch) == ENXIO);
+        power.finish(on);
+        CHECK(status(epoch) == EBUSY);   // a full blank and wake still changes the epoch
+        parked = true;
+        capture.invalidate();
+        CHECK(status(capture.epoch) == EBUSY);
+        parked = false;
+        const uint64_t awake = capture.epoch;
+        for (size_t pos = 0; pos < kImageBytes;) {
+            uint64_t at = 0;
+            const size_t count = gop_shot_chunk(pos, current->stride, &at);
+            CHECK(count && stage(awake, *current, pos, packed.data() + pos) == 0);
+            pos += count;
+        }
+        for (unsigned corner = 0; corner < 4; ++corner) {
+            const size_t pos = cornerY[corner] * GOP_SHOT_ROW_BYTES + cornerX[corner] * 4;
+            CHECK(packed[pos] == uint8_t(0xc0 + (corner + turn) % 4));
+        }
+    }
+    std::puts("GOP capture: staged copyout, blank/recovery and old mapping lifetime across all four panel orientations");
+}
 } // namespace
 
 int main()
@@ -865,4 +954,5 @@ int main()
     testCadence();
     testPowerReplay();
     testShots();
+    testCapturePowerAndRotation();
 }

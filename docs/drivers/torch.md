@@ -166,7 +166,7 @@ no channel outside the driver's set on (else "someone else drives this module").
   request names a lower current. `piano-torch-max-ma` defaults to **400 mA total (2 × 200 mA, TORCH_CLAMP 39)** and accepts
   10..400 mA total (hard-capped at 400 mA). Requests respect the configured clamp and round down to 5 mA steps per channel.
 - **Guard** (polled every second while lit, `TorchCore.h judge`): the request's time (default `piano-torch-timeout` 300 s, at most
-  1800 s); STATUS2 over-temperature/thermal overload, current limit, low supply, INT_RT_STS fault, STATUS1 short **or open** (the open bit is the
+  1800 s per continuous session, even when another ON request arrives); STATUS2 over-temperature/thermal overload, current limit, low supply, INT_RT_STS fault, STATUS1 short **or open** (the open bit is the
   module's own word for a lit register state with no LED current path — since 2026-11-15 it is a fault reason, not an unknown) →
   off and 60 s cool-down; the
   enables no longer on → off; the hottest TSENS controller (PianoThermal's `TemperaturesDeciC`, refreshed at its report interval)
@@ -174,8 +174,9 @@ no channel outside the driver's set on (else "someone else drives this module").
   (45 °C) → off / refused; two unreadable polls in a row → off. Missing drivers only remove their input; the time limit and the
   module's bits always apply. The time limit is software: the module's own safety timer is off for a torch (its range ends at
   1.27 s, a flash's).
-- **Power**: joins the power tree (`PianoPowerContract.h`): `setPowerState(kOff)` (system sleep) and `systemWillShutdown` turn it
-  off synchronously (four SPMI writes). A panic cannot: see §10.
+- **Power** joins the power tree (`PianoPowerContract.h`). Sleep, shutdown, and driver stop clear pending requests and run OFF
+  synchronously. OFF verifies the channel enables, module enable, and both targets. It retries failed steps, and an unconfirmed
+  sleep transition asks the root domain to cancel sleep. Wake permits a fresh runtime request and leaves interrupted diagnostics stopped.
 
 ### 5. IOKit family / ABI: the control path
 
@@ -301,7 +302,7 @@ Without `piano-torch` nothing is mapped. Level 2 refusing leaves level 1's surve
    last in one boot.
 4. **A panic or watchdog reset while lit**: the kext cannot run its off. A PS_HOLD warm reset resets the PMIC's peripherals
    (*inferred*, not verified for this block); ABL/Ubuntu boot next. Check once in T3 (`reset` from the console while lit).
-5. The flash thermistor (ADC 0x145) as a direct guard → with B6's ADC conversions.
+5. The flash thermistor (ADC 0x145) is sampled when B6 exports it. Its independent cutoff still needs a qualified threshold.
 6. Camera flash (400 mA, 300 ms strobe) is B11's, not this driver's; it would need the derating sequence and a hardware strobe.
 7. **Decided 2026-11-27 (`OWNER-0717`, updated `OWNER-0801`).** The owner approved the 400 mA total (2 × 200 mA) factory-safe
    range, set **200 mA per channel (400 mA total, ITARGET 39, TORCH_CLAMP 39)** as the configured torch-on setting (`piano-torch-ma`
@@ -316,3 +317,15 @@ sequences, the current arithmetic); nothing is copied. Xiaomi's vendor `leds-qti
 factory tree's nodes were read the same way on 2026-11-15 (the channel wiring, STATUS1's open bit, INT_RT_STS, MITIGATION).
 Ubuntu's MIT tools are read for behaviour. PianoTorch is GPL-2.0-or-later;
 provenance in `package/PianoTorch/UPSTREAM`.
+
+## Fix-image gate
+
+**HOLD — OWNER-1037.** The host models exercised the unchanged default-off boot and 400 mA configuration
+(`OWNER-0717` / `OWNER-0801`, 2 × 200 mA, ITARGET 39, TORCH_CLAMP 39). Activation requires readable PMIC status and
+checks for faults before writing. The ladder accepts only the 100/200/300/400 mA steps within the configured cap and
+checks the last lit sample for faults before entering its dark interval. The tests cover thermal trips, failed write and
+readback, OFF retry, watchdog expiry during a new ON request, and sleep/shutdown abort.
+
+The owner-attended lit session still needs to show optical output, return to dark at each step, and OFF across sleep.
+An ordinary torch uses the software deadline. The short FLASH diagnostic uses the PMIC timer. A panic, watchdog reset,
+or persistent bus failure can prevent software from confirming OFF. Sleep cancellation requires support from the running kernel.

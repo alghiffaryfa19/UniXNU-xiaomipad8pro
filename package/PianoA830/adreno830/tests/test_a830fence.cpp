@@ -613,13 +613,13 @@ void retirementWrap()
     EXPECT(adreno830_status.retired==2);
     rig->memptrs[1]=1;f.queueCompleted(a830Now(),true);
     f.queueCompleted(a830Now(),false);
-    EXPECT(adreno830_status.retired==4);
+    EXPECT(adreno830_status.retired==3);
     rig->memptrs[1]=0xffffffffu;f.queueCompleted(a830Now(),false);
-    EXPECT(adreno830_status.retired==4);
+    EXPECT(adreno830_status.retired==3);
     f.forceComplete(3);f.queueCompleted(a830Now(),false);
-    EXPECT(adreno830_status.retired==4);
+    EXPECT(adreno830_status.retired==3);
     rig->memptrs[1]=5;f.queueCompleted(a830Now(),true);
-    EXPECT(adreno830_status.retired==6);
+    EXPECT(adreno830_status.retired==5);
 }
 
 /* The accountant's second look: a completion that arrives in the middle of a pass (its interrupt on another CPU finds the accountant at

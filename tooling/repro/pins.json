@@ -1,6 +1,29 @@
 {
  "schema": 1,
- "comment": "Pins of every input the 27.3 line's images are built from that comes from Apple or another public release, and of every intermediate derived from them. Hashes and sizes only: nothing here is an Apple payload. Checked by tooling/repro/test-repro.py against the constants in tooling/k273/ipsw-members.py, decompress-kernelcache.py and make-root-image.sh.",
+ "comment": "Pins for the 27.3 image inputs and intermediates, plus the 27.0.1 KC reference. This file contains metadata only.",
+ "k27": {
+  "ipsw": {
+   "product_version": "27.0.1",
+   "build": "26A434",
+   "identity": "vma2macosap",
+   "url": "https://updates.cdn-apple.com/2026FallFCS/59241290-5d51-4ca8-9df4-31624b9a4eac/UniversalMac_27.0.1_26A434_Restore.ipsw",
+   "size": 26637307067,
+   "server_sha256": "2f016638293c3e641b8b25391a76fbc16563b3711915a5551cf8aa0f5598a5c1",
+   "build_manifest_sha256": "2585e3bd35a2491773bdf8c40803e0b10aa6ed222a27c790b34d25b5fa6842af"
+  },
+  "member": {
+   "path": "kernelcache.release.vma2",
+   "size": 23159655,
+   "crc32": "86cffb4c",
+   "sha256": "a18374a448e74e2582e643385170fe238c55d5db50502479164d099f42625b7d"
+  },
+  "kernelcache": {
+   "from": "kernelcache.release.vma2",
+   "file": "kc27.bin",
+   "size": 81444864,
+   "sha256": "ca55ea8c4c86170e870380ae5501b8b43adb2d2d3db28be4531b3040653be203"
+  }
+ },
  "ipsw": {
   "product_version": "27.3",
   "build": "26C5035r",
@@ -228,7 +251,7 @@
   "trust": {
    "tool": "tooling/k273/make-trust.py BASE STATIC SYSTEM APP OUT",
    "base_bundle_sha256": "2b87b2241090c90508f26c8ca33129f7540922481a102359e99cf0adf00d10d6",
-   "base_bundle_note": "out/inputs/kernel.macho.trustcache, the 27.0.1 line's bundle; its own modules come from the k27 tree (a known gap)",
+   "base_bundle_note": "out/inputs/kernel.macho.trustcache, the reference 27.0.1 bundle with its original userland modules",
    "sha256": "726c71ba25f8b6e515eee485742eb30a45db166a909a7edc7bc552ce4c6f8fc2"
   }
  },

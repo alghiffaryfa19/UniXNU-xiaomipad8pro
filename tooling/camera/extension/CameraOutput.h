@@ -1,18 +1,23 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (c) 2026 Leo Zhang.
-// Output-only geometry and pacing. The hardware sensor remains at 15 fps.
+// Output-only geometry and pacing. ABI 2 paces RAW publication at about 15 fps.
 #pragma once
+#include <Accelerate/Accelerate.h>
+#include <dispatch/dispatch.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 
 enum { kPianoNativeFps = 15, kPianoCompatMaxFps = 30, kPianoCompatWidth = 640, kPianoCompatHeight = 480 };
+enum { kPianoOutputNative, kPianoOutputVga, kPianoOutput720p, kPianoOutput1080p, kPianoOutputFormatCount };
+enum { kPiano720pWidth = 1280, kPiano720pHeight = 720 };
+enum { kPiano1080pWidth = 1920, kPiano1080pHeight = 1080 };
 #define PIANO_OUTPUT_MAX_SOURCE_AGE_NS UINT64_C(250000000)
 
 // Buffers a client may hold from one delivery pool at once. The only avc1 encoder on this system (VideoToolbox's software H.264)
 // returns its first frame after 14-15 inputs and keeps them until then; a capture graph queues a few more. With 4 the encoder
 // starved: 4 frames sent, every later tick found the pool empty (QuickTime "High" could not record). Pools allocate on demand:
-// at most 24 x 0.46 MB per stream for 640x480 420v, 24 x 1.5/3.1 MB only if a client holds that many native front/rear frames.
+// at most 24 x 0.46/1.38/3.11 MB for VGA/720p/1080p 420v, or 24 x 6.0/12.5 MB for native front/rear BGRA, before alignment.
 enum { kPianoDeliveryBuffers = 24 };
 
 // A dropped-sample discontinuity tells the client its timeline breaks (QuickTime restarts its compressor and cuts the movie's edit
@@ -37,9 +42,17 @@ typedef struct {
 static inline PianoOutputFormat pianoOutputFormat(uint32_t nativeWidth, uint32_t nativeHeight, unsigned index)
 {
   PianoOutputFormat f = {nativeWidth, nativeHeight, kPianoNativeFps, kPianoNativeFps};
-  if (index == 1) {
+  if (index == kPianoOutputVga) {
     f.width = kPianoCompatWidth;
     f.height = kPianoCompatHeight;
+    f.maxFps = kPianoCompatMaxFps;
+  } else if (index == kPianoOutput720p) {
+    f.width = kPiano720pWidth;
+    f.height = kPiano720pHeight;
+    f.maxFps = kPianoCompatMaxFps;
+  } else if (index == kPianoOutput1080p) {
+    f.width = kPiano1080pWidth;
+    f.height = kPiano1080pHeight;
     f.maxFps = kPianoCompatMaxFps;
   }
   return f;
@@ -47,7 +60,7 @@ static inline PianoOutputFormat pianoOutputFormat(uint32_t nativeWidth, uint32_t
 
 static inline int pianoOutputDurationValid(unsigned index, int64_t value, int32_t timescale)
 {
-  if (index > 1 || value <= 0 || timescale <= 0) return 0;
+  if (index >= kPianoOutputFormatCount || value <= 0 || timescale <= 0) return 0;
   const int maxFps = index ? kPianoCompatMaxFps : kPianoNativeFps;
   return (__int128)value * maxFps >= timescale && (__int128)value * kPianoNativeFps <= timescale;
 }
@@ -81,7 +94,7 @@ static inline int pianoOutputRowsValid(size_t stride, uint64_t rowBytes, uint32_
   return rowBytes && rowBytes <= stride && height && stride <= SIZE_MAX / height;
 }
 
-// Source is immutable BGRA. Pixel-center nearest sampling avoids any temporary frame allocation.
+// Source is immutable, opaque BGRA. vImage's Lanczos-3 filter reduces aliasing when shrinking the live source.
 static inline int pianoOutputScaleBGRA(const uint8_t *src, uint32_t sw, uint32_t sh, size_t ss,
                                        uint8_t *dst, uint32_t dw, uint32_t dh, size_t ds)
 {
@@ -92,20 +105,14 @@ static inline int pianoOutputScaleBGRA(const uint8_t *src, uint32_t sw, uint32_t
     for (uint32_t y = 0; y < dh; ++y) memcpy(dst + y * ds, src + y * ss, (size_t)dw * 4);
     return 1;
   }
-  for (uint32_t y = 0; y < dh; ++y) {
-    uint8_t *row = dst + y * ds;
-    for (size_t x = 0; x < dw; ++x) {
-      row[x * 4] = row[x * 4 + 1] = row[x * 4 + 2] = 0;
-      row[x * 4 + 3] = 255;
-    }
-    if (y < r.y || y >= r.y + r.height) continue;
-    const uint32_t sy = (uint32_t)(((uint64_t)(y - r.y) * sh + sh / 2) / r.height);
-    for (uint32_t x = 0; x < r.width; ++x) {
-      const uint32_t sx = (uint32_t)(((uint64_t)x * sw + sw / 2) / r.width);
-      memcpy(row + (size_t)(r.x + x) * 4, src + sy * ss + (size_t)sx * 4, 4);
-    }
+  if (r.width != dw || r.height != dh) {
+    const Pixel_8888 black = {0, 0, 0, 255};
+    const vImage_Buffer canvas = {dst, dh, dw, ds};
+    if (vImageBufferFill_ARGB8888(&canvas, black, kvImageDoNotTile)) return 0;
   }
-  return 1;
+  const vImage_Buffer source = {(void *)src, sh, sw, ss};
+  const vImage_Buffer fit = {dst + r.y * ds + (size_t)r.x * 4, r.height, r.width, ds};
+  return vImageScale_ARGB8888(&source, &fit, NULL, kvImageDoNotTile) == kvImageNoError;
 }
 
 // ---- NV12 from the hardware ISP (the kext's pixel path: PianoCameraABI.h kPianoCameraNV12). The frame is already demosaiced,
@@ -155,12 +162,10 @@ static inline int pianoNv12Scale(const uint8_t *sy, size_t sys, const uint8_t *s
 // BT.709 video-range NV12. Complete both CPU planes before publishing the buffer;
 // the compatibility mode must not require a downstream GPU color conversion.
 // Each UV pair averages the same 2x2 block as the four individually written Y codes.
-static inline int pianoOutputBGRAto420v(const uint8_t *src, uint32_t w, uint32_t h, size_t ss,
+static inline void pianoOutput420vRows(const uint8_t *src, uint32_t w, uint32_t first, uint32_t end, size_t ss,
                                        uint8_t *ys, size_t yStride, uint8_t *uv, size_t uvStride)
 {
-  if (!src || !ys || !uv || (w & 1) || (h & 1) || !pianoOutputRowsValid(ss, (uint64_t)w * 4, h) ||
-      !pianoOutputRowsValid(yStride, w, h) || !pianoOutputRowsValid(uvStride, w, h / 2)) return 0;
-  for (uint32_t y = 0; y < h; y += 2) {
+  for (uint32_t y = first; y < end; y += 2) {
     for (uint32_t x = 0; x < w; x += 2) {
       int r = 0, g = 0, b = 0;
       for (unsigned dy = 0; dy < 2; ++dy) {
@@ -176,5 +181,47 @@ static inline int pianoOutputBGRAto420v(const uint8_t *src, uint32_t w, uint32_t
       chroma[1] = (uint8_t)((128 * 262144 + 28784 * r - 26145 * g - 2639 * b + 131072) / 262144);
     }
   }
+}
+
+static inline int pianoOutput420vValid(const uint8_t *src, uint32_t w, uint32_t h, size_t ss,
+                                       uint8_t *ys, size_t yStride, uint8_t *uv, size_t uvStride)
+{
+  return src && ys && uv && !(w & 1) && !(h & 1) && pianoOutputRowsValid(ss, (uint64_t)w * 4, h) &&
+      pianoOutputRowsValid(yStride, w, h) && pianoOutputRowsValid(uvStride, w, h / 2);
+}
+
+static inline int pianoOutputBGRAto420v(const uint8_t *src, uint32_t w, uint32_t h, size_t ss,
+                                       uint8_t *ys, size_t yStride, uint8_t *uv, size_t uvStride)
+{
+  if (!pianoOutput420vValid(src, w, h, ss, ys, yStride, uv, uvStride)) return 0;
+  pianoOutput420vRows(src, w, 0, h, ss, ys, yStride, uv, uvStride);
+  return 1;
+}
+
+typedef struct {
+  const uint8_t *src;
+  uint8_t *ys, *uv;
+  size_t ss, yStride, uvStride;
+  uint32_t width, chromaRows;
+} PianoOutput420vJob;
+
+enum { kPianoOutput420vStrips = 4 };
+
+static inline void pianoOutput420vStrip(void *context, size_t index)
+{
+  const PianoOutput420vJob *job = (const PianoOutput420vJob *)context;
+  // Partition by chroma rows so each 2x2 block belongs to a single worker.
+  const uint32_t first = (uint32_t)(index * job->chromaRows / kPianoOutput420vStrips) * 2;
+  const uint32_t end = (uint32_t)((index + 1) * job->chromaRows / kPianoOutput420vStrips) * 2;
+  pianoOutput420vRows(job->src, job->width, first, end, job->ss, job->ys, job->yStride, job->uv, job->uvStride);
+}
+
+static inline int pianoOutputBGRAto420vParallel(const uint8_t *src, uint32_t w, uint32_t h, size_t ss,
+                                               uint8_t *ys, size_t yStride, uint8_t *uv, size_t uvStride)
+{
+  if (h < kPiano720pHeight) return pianoOutputBGRAto420v(src, w, h, ss, ys, yStride, uv, uvStride);
+  if (!pianoOutput420vValid(src, w, h, ss, ys, yStride, uv, uvStride)) return 0;
+  PianoOutput420vJob job = {src, ys, uv, ss, yStride, uvStride, w, h / 2};
+  dispatch_apply_f(kPianoOutput420vStrips, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), &job, pianoOutput420vStrip);
   return 1;
 }

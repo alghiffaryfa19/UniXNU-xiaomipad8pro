@@ -178,6 +178,13 @@ class CoverPower {
     ++earlyWakes_;
     return settle(nowMs);
   }
+  // A close ends a temporary MCU wake while the display is still off.
+  Step coverClosed(uint64_t nowMs)
+  {
+    if (!early_) return Step::none;
+    early_ = false;
+    return settle(nowMs);
+  }
   // Every pass: an early wake whose display did not come on within kEarlyWakeMs ends.
   Step tick(uint64_t nowMs)
   {

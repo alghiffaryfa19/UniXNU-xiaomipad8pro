@@ -24,8 +24,8 @@ USB 调试网络启用发送流控。已安装系统以 60 Hz 运行，夜览路
 | 1 要求 | 就绪：`tooling/repro/check-host.sh` |
 | 2 公开构建输入 | 就绪：`scripts/fetch-pins.py` 获取源码，`fetch-ipsw.py` 获取固定版本的 Apple 输入，`boot-dtb.py` 提取 Ubuntu 启动 DTB |
 | 2 单机数据 | 部分就绪：通过 Ubuntu 安装工具从本机提取（G5） |
-| 3 根卷镜像重建 | 需要两个 SystemOS 启动垫片（G1b）、基础信任包（G2）和 Data 种子（G3） |
-| 3 内核、KC、RAM 镜像 | k27 源码可获取。需要已构建的 k27 树（G1）和上一行的根卷输入。构建 A830 还需要 Turnip（G4） |
+| 3 根卷镜像重建 | 需要基础信任包（G2）和 Data 种子（G3） |
+| 3 内核、KC、RAM 镜像 | k27 源码可获取。需要已校验的独立内核输入（G1）和上一行的根卷输入。构建 A830 还需要 Turnip（G4） |
 | 4 RAM 启动 | 第 3 节构建完成即可（`fastboot boot` 路径不需要任何单机数据） |
 | 5 安装 | **受阻：写入工具固定为参考设备（G6）**。`maint-session.py` 会在 `map` 步骤拒绝其他设备。绝不要强行绕过。 |
 | 6 安装后检查 | 就绪（与参考设备相同的检查） |
@@ -47,7 +47,7 @@ USB 调试网络启用发送流控。已安装系统以 60 Hz 运行，夜览路
 | macOS 27 | `/usr/bin/kmutil`、`/usr/bin/compression_tool`、`/usr/bin/hdiutil`：只有 `arm64e` 和 `arm64e.x1` 切片 | macOS 27 本身只能在 Apple 芯片上运行。只有少数工具（`aea`、`codesign`、`newfs_apfs`）仍带 x86_64 切片 |
 | 会运行自己编译产物的构建步骤 | `tooling/k27/build-piano-micns.sh` 用 `-arch arm64e` 编译 `plugin_host` 并运行它来加载和评测 CoreAudio 插件。`tooling/metal/check-turnip-a830-host.py` 运行 arm64e 的 Turnip 测试进程 | Intel CPU 无法执行 arm64e 代码（Rosetta 只把 x86_64 翻译到 arm64，不能反过来） |
 | Homebrew 前缀 | `/opt/homebrew`（Apple 芯片的前缀）被写死在 `tooling/metal/build-turnip-a830.sh`、`tooling/kc/build-kc-k27.sh`、`tooling/k27/build-native-gop-display.sh`、`build-native-piano-touch.sh`、`tooling/persist/maint-session.py` 和 k27 内核脚本中 | Intel 的 Homebrew（`/usr/local`）找不到这些路径。部分有覆盖变量（`PYTHON315`、`LLVM_NM`、`LLVM_BIN`），但不是全部 |
-| 不构成障碍 | `ld-classic`（ld64-957，内核的链接器）是通用二进制（x86_64 + arm64）。`fastboot` 是通用的。`ipsw` 有 x86_64 版本。不使用 `kmutil`：KC 由 k27 树的 Python 构建器链接。临时签名的 `codesign` 两种平台都可用 | - |
+| 不构成障碍 | `ld-classic`（ld64-957，内核的链接器）是通用二进制（x86_64 + arm64）。`fastboot` 是通用的。`ipsw` 有 x86_64 版本。不使用 `kmutil`：KC 由仓库内的 Python 构建器链接。临时签名的 `codesign` 两种平台都可用 | - |
 
 注意：只测试过 macOS 27.2.1 加 Xcode 27.2。Xcode 27 声明的最低系统是 macOS 26.6（`LSMinimumSystemVersion`），因此运行 macOS 26.6
 或更新版本的 Apple 芯片 Mac 也许可行，但未测试（`check-host.sh` 会给出 WARN）。Intel 路线需要 macOS 26 上的 Xcode 26、在每个脚本中
@@ -108,13 +108,10 @@ git clone https://github.com/lenzhang/UniXNU-xiaomipad8pro.git UniXNU-piano && c
 export UNIXNU_RESEARCH="$PWD/out/unixnu-research"
 python3 scripts/fetch-pins.py --dry-run
 python3 scripts/fetch-pins.py
-export PIANO_K27_TREE="$UNIXNU_RESEARCH/k27-tree"
 ```
 
-请将源码获取到新目录中。脚本按 `unixnu.lock` 锁定的提交和子模块版本检出源码，并使用构建脚本要求的目录名，包括 `Mu-Silicium-piano`
-和 `piano-uefi-UniXNU-piano`。获取 `k27` 时，脚本调用 `fetch-k27-tree.sh`，将 `patches/k27-tree` 应用于锁定的 macOS-DroidVM 源码，
-并核对生成的 Git 树 ID。获取成功后，按第 3.2 节在本机构建 k27 输入。
-[获取脚本](../../scripts/fetch-pins.py) · [源码锁定文件](../../unixnu.lock) · [k27 来源](../../patches/k27-tree/README.md)
+脚本按 `unixnu.lock` 中锁定的提交及子模块版本获取源代码。内核构建单独获取并校验基线补丁。
+[获取脚本](../../scripts/fetch-pins.py) · [源码锁定文件](../../unixnu.lock) · [独立构建输入](../../docs/ci.md#phase-3-standalone-kernel-build)
 
 ### 2.2 来自 Apple 的固定版本 IPSW，以及来自 Apple 的 AEA 密钥
 
@@ -197,7 +194,7 @@ bash tooling/repro/fetch-and-build.sh --check inputs systemos root
 | 部分 | 生成方式 | 检查 | 可复现吗？ |
 |---|---|---|---|
 | OS 窗口（14493417472 B） | IPSW 的 `141-22233-021.dmg`，解密后不作改动 | sha256 `40d8282e...`（固定值） | 可以，逐字节一致 |
-| SystemOS 窗口（6442450944 B） | `systemos` 步骤调用 `tooling/k273/make-systemos.sh`，合入 SystemOS 和 App cryptex、Data 模板的只读部分及启动垫片（G1b） | `systemos` 步骤写出 `out/inputs/k273/root/systemos.manifest.json`，并用 `volume-manifest.py` 与 `pins.json` 核对。文件级清单摘要必须是 `070934ff...`（27352 项） | **字节无法复现，文件树可以** |
+| SystemOS 窗口（6442450944 B） | `systemos` 步骤调用 `tooling/k273/make-systemos.sh`，合入 SystemOS 和 App cryptex、Data 模板的只读部分及仓库内的启动垫片 | `systemos` 步骤写出 `out/inputs/k273/root/systemos.manifest.json`，并用 `volume-manifest.py` 与 `pins.json` 核对。文件级清单摘要必须是 `070934ff...`（27352 项） | **字节无法复现，文件树可以** |
 | 清单（块 0） | `tooling/native/make-root-manifest.py`，在 `make-root-image.sh` 内部调用 | `verify-root.py` 从两个窗口重新计算 | 给定两个窗口则可以 |
 | `root.img`、`root.json` | `tooling/k273/make-root-image.sh out/inputs/k273/root` | `python3 -I tooling/repro/verify-root.py out/inputs/k273/root --manifest-json out/inputs/k273/root/systemos.manifest.json` | 跟随 SystemOS 窗口 |
 
@@ -215,15 +212,12 @@ sha256 永远不同。2026-11-25，参考窗口（`a5346509...`，UUID 07AD53B3.
 
 ### 3.2 内核、固件、内核集合和 RAM 镜像
 
-如果 k27 树刚获取，先将从 Apple 下载的 KDK 路径导出到 `KDK_DMG`，并准备 `ld-classic`（G1）。引导步骤构建原生 0066 基线和本地构建输入。
-k27 源码已包含 0053–0054，引导步骤补上 0055–0066。27.3 重链接步骤在独立副本上应用 `patches/k273` 和剩余的 k27 补丁，直到 0076。
-仓库中的系列跳过 0072。[内核引导构建](../../docs/ci.md#buildyml) · [k27 补丁](../../patches/k27/README.md) · [27.3 补丁](../../patches/k273/README.md)
+按照构建说明配置已校验的 KDK 头文件、kext 头文件和 `ld-classic`（G1）。启用 A830 时还需准备 Metal 输入（G4）。
+`kernel` 步骤生成 vma2 参考内核，并按 mac17j 的地址重新链接 27.3 内核。
+[独立构建输入](../../docs/ci.md#phase-3-standalone-kernel-build) · [Metal 输入](../../tooling/metal/UPSTREAM)
 
 ```sh
-K27_DIR="$PIANO_K27_TREE" K27_TREE_TOP=0066 bash tooling/ci/k27-kernel.sh xnu ld kdk fakeroot platform kernel
-K27_TREE_TOP=0066 bash tooling/k273/prepare-k27-tree.sh 0066
-K273_KERNEL=out/k273/k27-tree/out/k27/kernel-k273-0076-s0001-native.macho \
-  K273_ROOT_PART=linux_data PIANO_GPU=2 PIANO_RESET_AFTER=900 bash tooling/repro/fetch-and-build.sh fd image
+K273_ROOT_PART=linux_data PIANO_GPU=2 PIANO_RESET_AFTER=900 bash tooling/repro/fetch-and-build.sh kernel fd image
 python3 tooling/k27/check-piano-bootargs-kc.py --kc out/k27/kc-k27-native.bin
 python3 tooling/adt/check-ram-window.py --adt out/adt/piano-k27.adt --kc out/k27/kc-k27-native.bin \
   --fd out/fd/piano-uefi-A-bundled.fd
@@ -231,7 +225,7 @@ python3 tooling/bootimg/verify-ram-images.py out/ram/build-A-bundled.json \
   --reference "$PIANO_V110/release/boot/boot-ram-maintenance.img"
 ```
 
-如果 `K273_TREE` 指向其他位置，请使用重链接步骤输出的内核路径。FD 构建步骤会写入 `ram-payload-first` 和 `ram-window` 两个标记。
+可使用 `K273_KERNEL` 明确指定重链接的内核路径。FD 构建步骤会写入 `ram-payload-first` 和 `ram-window` 两个标记。
 27.3 的 ADT 请求 `0x33fe00000` 字节（13 GiB 减 2 MiB），需要支持 13 GiB 上限的 DarwinBoot FD。上述三项检查必须全部以 0 退出，
 RAM 窗口检查须报告 13310 MiB，且镜像不得超过 250000000 字节。入口脚本设置 `PIANO_DATA_PERSIST=0`，使 RAM 镜像使用易失 Data。
 `PIANO_RESET_AFTER=900` 让平板在 900 秒后回到 ABL fastboot。[FD 标记](../../tooling/firmware/build-fd.sh) · [RAM 窗口（§12）](../../docs/persistent-boot.md)
@@ -337,11 +331,10 @@ RAM 启动把镜像载入内存，不写任何分区。在任何写入之前，�
 
 | # | 缺口 | 影响 | 可选方案 |
 |---|---|---|---|
-| G1 | `PIANO_K27_TREE` 中**已构建的 k27 输入** | 从公开来源获取源码后，仍需在本机构建原生内核、生成的头文件、fakeroot 和平台目标文件。引导构建需要 Apple KDK 头文件和 `ld-classic`（参考构建使用 ld64-957）。 | 按第 2.1 节获取固定版本的源码，再按第 3.2 节使用本地 Apple KDK 引导构建。必要时通过 `LD_CLASSIC` 指定 `ld-classic`。见 [CI 说明](../../docs/ci.md#open-items)中的待办项。 |
-| G1b | SystemOS 启动垫片（`PIANO_K27_TREE` 下的 `overlay/systemos-shims/sbin/fsck` 和 `mount`） | `make-systemos.sh` 需要这两个文件，生成的文件树必须符合现有清单固定值。 | 运行 `systemos` 前确认两个文件都存在。如果缺少文件或清单不符，停止并与机主确认输入。 |
-| G2 | 基础信任包 `out/inputs/kernel.macho.trustcache`（`2b87b224...`），`make-trust.py` 会保留其中自己的模块 | 由 k27 树的 `scripts/make-trust-bundle.py` 从暂存的代码生成 | 从 k27 树重新生成（需要 G1）；或者让 `make-trust.py` 从零个自有模块开始，由暂存工具加入它们自己的模块 |
-| G3 | 干净的 Data 种子（`K273_SEED`） | 参考种子包含账户数据。 | 从 IPSW 的 Data 模板生成新种子（k27 树的 `make-macos-data-seed.sh`、UniXNU 的 `seed-data-skip-setup.py`），在首次启动时创建用户自己的账户。这套新种子流程仍需构建和一次 RAM 测试。 |
-| G4 | Turnip Mesa 树（`TURNIP_TREE`，UniXNU-turnip）及其暂存的 Metal 插件（`out/turnip-a830`） | A830 加速需要这些输入。Mesa 改动和 metal2vulkan 桥接层还没有公开的锁定版本。 | 在固定的上游提交上发布 Mesa 改动，并锁定桥接层版本，由机主决定。 |
+| G1 | KDK、kext 头文件和 `ld-classic` | 独立构建会校验内容。 | 按[构建说明](../../docs/ci.md#phase-3-standalone-kernel-build)提供路径及可信 SHA-256。 |
+| G2 | 基础信任包 | 保留本地签名的用户空间模块。 | 使用 `K273_BASE_TRUST` 指定参考信任包，或为自定义信任包提供 `K273_BASE_TRUST_SHA256`。 |
+| G3 | 干净的 Data 种子 | 参考种子包含账户数据。 | 用 `K273_SEED` 指定本机种子。可用 `K273_SEED_SHA256` 校验。 |
+| G4 | Metal 输入 | A830 加速需要 Mesa、前端、绑定脚本及经过路径重映射的 arm64e 桥接库。 | 按 [Metal 输入说明](../../tooling/metal/UPSTREAM)提供路径及可信 SHA-256。 |
 | G5 | 单机数据（2.4）和 MiPPS 密钥 | 每台设备不同，或属于第三方协议资料 | 使用第 2.4 节的工具提取每台设备的数据。设置 `PIANO_POWER_MIPPS=0` 可跳过 MiPPS 密钥进行构建。 |
 | G6 | **写入工具固定为参考设备**：`tooling/persist/common.py`（GPT sha256、LBA、启动分区哈希、`CRITICAL-BACKUP` 路径）、`build-gpt.py`（来自该设备的分区表）、`make-root-image.sh` 的写入计划 | 它是为一台平板写的 | 从本机自己的备份生成设备配置 JSON（`tooling/repro/unit-profile.py` 是只读的起点），由 `common.py` 读取以替代其常量，并对每个配置运行 `test-persist.py` 的模拟平板会话。在此之前，第二台设备上不做任何写入 |
 | G7 | `boot_a` 签名和校验 | `tooling/persist/sign.sh` 委托参考设备的签名主机，`build-boot.py --verify` 要求参考设备的密钥。 | 使用本机的 `boot-signing.pem` 和 `boot-profile.json`（Ubuntu INSTALL §3）建立本地 `avbtool` 流程，并使用本机的公钥验证。 |

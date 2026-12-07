@@ -1,0 +1,315 @@
+turnip: preserve Darwin fences and propagate transport failures
+
+--- a/src/freedreno/vulkan/tu_knl_darwin.cc
++++ b/src/freedreno/vulkan/tu_knl_darwin.cc
+@@ -258,18 +258,23 @@
+                size_t out_size)
+ {
+    size_t out_bytes = out_size;
+-   if (!dw.tunnel)
+-      return IOConnectCallStructMethod(dw.conn, method, in, in_size, out_size ? out : NULL,
+-                                       out_size ? &out_bytes : NULL);
+-   uint8_t buffer[8 + sizeof(NativeAdrenoAbiSubmit)];
+-   if (in_size > sizeof(NativeAdrenoAbiSubmit))
+-      return kIOReturnBadArgument;
+-   const uint32_t header[2] = {DW_TUNNEL_MAGIC, method};
+-   memcpy(buffer, header, sizeof(header));
+-   if (in_size)
+-      memcpy(buffer + sizeof(header), in, in_size);
+-   return IOConnectCallStructMethod(dw.conn, dw.selector, buffer, sizeof(header) + in_size, out_size ? out : NULL,
+-                                    out_size ? &out_bytes : NULL);
++   alignas(uint64_t) uint8_t buffer[8 + sizeof(NativeAdrenoAbiSubmit)];
++   uint32_t selector = method;
++   if (dw.tunnel) {
++      if (in_size > sizeof(NativeAdrenoAbiSubmit))
++         return kIOReturnBadArgument;
++      const uint32_t header[2] = {DW_TUNNEL_MAGIC, method};
++      memcpy(buffer, header, sizeof(header));
++      if (in_size)
++         memcpy(buffer + sizeof(header), in, in_size);
++      in = buffer;
++      in_size += sizeof(header);
++      selector = dw.selector;
++   }
++   kern_return_t kr = IOConnectCallStructMethod(dw.conn, selector, in, in_size, out_size ? out : NULL,
++                                               out_size ? &out_bytes : NULL);
++   // A partial reply cannot supply a valid BO handle, fence or CPU lease.
++   return kr == KERN_SUCCESS && out_bytes != out_size ? kIOReturnIOError : kr;
+ }
+
+ static kern_return_t
+@@ -382,6 +387,13 @@
+       dw.open = false;
+       dw.virtgpu = false;
+    }
++}
++
++static bool
++dw_connection_failed(kern_return_t kr)
++{
++   // BoMap can report NotReady during a transient power transition.
++   return kr == kIOReturnNotResponding || kr == kIOReturnNoDevice || kr == kIOReturnIOError;
+ }
+
+ static VkResult
+@@ -432,7 +444,10 @@
+ static VkResult
+ darwin_queue_wait_fence(struct tu_queue *queue, uint32_t fence, uint64_t timeout_ns)
+ {
+-   uint64_t abs = timeout_ns == UINT64_MAX ? UINT64_MAX : os_time_get_nano() + timeout_ns;
++   if (!fence)
++      return VK_SUCCESS;
++   const uint64_t now = os_time_get_nano();
++   uint64_t abs = timeout_ns > UINT64_MAX - now ? UINT64_MAX : now + timeout_ns;
+    return dw_wait_fence_locked_free(queue->device, fence, abs);
+ }
+
+@@ -442,6 +457,7 @@
+    /* The kernel client has queue 0 from open(); every submission rides the one shared ring. Through the virtio GPU that ring is
+     * at the host's default priority, and a queue made with a higher global priority raises it for the process. */
+    queue->msm_queue_id = 0;
++   queue->fence = 0;  /* ABI v2 reserves zero; all other 32-bit values are fences. */
+    if (dwv_enabled()) {
+       dwv_set_priority(queue->priority);
+       if (queue->global_priority >= VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR)
+@@ -1406,6 +1422,8 @@
+    if (cleanup == KERN_SUCCESS) {
+       if (owns_iova)   /* a lazy BO's address is its VMA's (darwin_sparse_vma_finish frees it) */
+          darwin_free_iova(dev, iova, size);
++      if (dw_connection_failed(map_error))
++         return vk_device_set_lost(&dev->vk, "BoMap failed: 0x%x", map_error);
+       return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY, "BoMap failed: 0x%x", map_error);
+    }
+    /* A failed map may have modified tables. Unknown cleanup never authorizes
+@@ -1739,6 +1757,8 @@
+       if (kr != KERN_SUCCESS) {
+          if (!lazy_vma)
+             darwin_free_iova(dev, iova, alloc_size);
++         if (dw_connection_failed(kr))
++            return vk_device_set_lost(&dev->vk, "BoAlloc failed: 0x%x", kr);
+          if ((kr == kIOReturnNoMemory || kr == kIOReturnNoResources) &&
+              tu_darwin_capacity_retry(dev, "alloc", alloc_size, retries)) {
+             ++retries;
+@@ -1847,6 +1867,8 @@
+          kern_return_t kr = dw_call(NativeAdrenoMethodBoImport, &import, sizeof(import), &reply, sizeof(reply));
+          if (kr != KERN_SUCCESS) {
+             darwin_free_iova(dev, iova, size);
++            if (dw_connection_failed(kr))
++               return vk_device_set_lost(&dev->vk, "BoImport failed: 0x%x", kr);
+             capacity = kr == kIOReturnNoMemory || kr == kIOReturnNoResources;
+             stage = "import";
+             /* A capacity refusal is not an unsupported external handle. Preserve
+@@ -1936,6 +1958,8 @@
+       }
+    }
+    kern_return_t kr = dw_call(NativeAdrenoMethodBoCpuMap, &req, sizeof(req), &reply, sizeof(reply));
++   if (dw_connection_failed(kr) || (kr == KERN_SUCCESS && !reply.token))
++      return vk_device_set_lost(&dev->vk, "BoCpuMap returned no usable lease: 0x%x", kr);
+    if (kr != KERN_SUCCESS)
+       return vk_errorf(dev, VK_ERROR_MEMORY_MAP_FAILED, "BoCpuMap failed: 0x%x", kr);
+
+@@ -1950,8 +1974,18 @@
+                       ((dw.params.flags & NativeAdrenoParamsOwnedCoherent) ? kIOMapCopybackCache : kIOMapWriteCombineCache);
+    kr = IOConnectMapMemory64(dw.conn, reply.token, mach_task_self(), &address, &length, options);
+    if (kr != KERN_SUCCESS || !address || length < bo->size) {
+-      NativeAdrenoAbiBoCpuUnmap undo = {.handle = bo->darwin_handle, .token = reply.token};
+-      dw_call(NativeAdrenoMethodBoCpuUnmap, &undo, sizeof(undo), NULL, 0);
++      // On a short successful map the task still owns a view. Release it before the lease.
++      kern_return_t cleanup = KERN_SUCCESS;
++      if (kr == KERN_SUCCESS && address)
++         cleanup = IOConnectUnmapMemory64(dw.conn, reply.token, mach_task_self(), address);
++      if (cleanup == KERN_SUCCESS) {
++         NativeAdrenoAbiBoCpuUnmap undo = {.handle = bo->darwin_handle, .token = reply.token};
++         cleanup = dw_call(NativeAdrenoMethodBoCpuUnmap, &undo, sizeof(undo), NULL, 0);
++      }
++      if (cleanup != KERN_SUCCESS)
++         return vk_device_set_lost(&dev->vk, "CPU map rollback failed: 0x%x", cleanup);
++      if (dw_connection_failed(kr))
++         return vk_device_set_lost(&dev->vk, "IOConnectMapMemory64 failed: 0x%x", kr);
+       return vk_errorf(dev, VK_ERROR_MEMORY_MAP_FAILED, "IOConnectMapMemory64 failed: 0x%x", kr);
+    }
+
+@@ -2138,24 +2172,20 @@
+
+ /* ---- synchronization: a sync is either signaled, unsignaled, or pending on one kernel fence ---- */
+
+-enum darwin_sync_state {
+-   DARWIN_SYNC_UNSIGNALED,
+-   DARWIN_SYNC_SIGNALED,
+-   DARWIN_SYNC_FENCE,
+-};
++/* Publish the resolved state and its fence together for concurrent CPU waits.
++ * Zero is pending, UINT64_MAX is signaled without work, and every uint32_t fence fits. */
++static constexpr uint64_t DARWIN_SYNC_SIGNALED = UINT64_MAX;
+
+ struct vk_darwin_sync {
+    struct vk_sync vk;
+-   enum darwin_sync_state state;
+-   uint32_t fence;
++   uint64_t fence;
+ };
+
+ static VkResult
+ vk_darwin_sync_init(struct vk_device *device, struct vk_sync *sync, uint64_t initial_value)
+ {
+    struct vk_darwin_sync *s = container_of(sync, struct vk_darwin_sync, vk);
+-   s->state = initial_value ? DARWIN_SYNC_SIGNALED : DARWIN_SYNC_UNSIGNALED;
+-   s->fence = 0;
++   p_atomic_set(&s->fence, initial_value ? DARWIN_SYNC_SIGNALED : 0);
+    return VK_SUCCESS;
+ }
+
+@@ -2168,8 +2198,7 @@
+ vk_darwin_sync_reset(struct vk_device *device, struct vk_sync *sync)
+ {
+    struct vk_darwin_sync *s = container_of(sync, struct vk_darwin_sync, vk);
+-   s->state = DARWIN_SYNC_UNSIGNALED;
+-   s->fence = 0;
++   p_atomic_set(&s->fence, 0);
+    return VK_SUCCESS;
+ }
+
+@@ -2178,55 +2207,48 @@
+ {
+    struct vk_darwin_sync *d = container_of(dst, struct vk_darwin_sync, vk);
+    struct vk_darwin_sync *s = container_of(src, struct vk_darwin_sync, vk);
+-   d->state = s->state;
+-   d->fence = s->fence;
+-   s->state = DARWIN_SYNC_UNSIGNALED;
+-   s->fence = 0;
++   p_atomic_set(&d->fence, p_atomic_xchg(&s->fence, 0));
+    return VK_SUCCESS;
+ }
+
++/* The caller holds submit_mutex. A failed submission may never publish a
++ * fence or signal the condition. Use monotonic relative slices to observe loss. */
++static VkResult
++darwin_wait_for_submit_locked(struct tu_device *device, struct vk_darwin_sync *s,
++                              uint64_t abs_timeout_ns, uint64_t *fence)
++{
++   while (!(*fence = p_atomic_read(&s->fence))) {
++      if (vk_device_is_lost_no_report(&device->vk))
++         return VK_ERROR_DEVICE_LOST;
++      const uint64_t now = os_time_get_nano();
++      if (abs_timeout_ns <= now)
++         return VK_TIMEOUT;
++      const struct timespec slice = {0, (long)MIN2(abs_timeout_ns - now, 100000000ull)};
++      const int ret = pthread_cond_timedwait_relative_np(&device->timeline_cond, &device->submit_mutex, &slice);
++      if (ret && ret != ETIMEDOUT)
++         return vk_device_set_lost(&device->vk, "waiting for fence publication failed: %d", ret);
++   }
++   return VK_SUCCESS;
++}
++
+ static VkResult
+ darwin_sync_wait(struct tu_device *device, struct vk_darwin_sync *s, uint64_t abs_timeout_ns)
+ {
+-   if (s->state == DARWIN_SYNC_UNSIGNALED) {
+-      /* Wait for the sync to resolve to a submission first (no wait-before-signal support in the kernel). */
+-      if (abs_timeout_ns == 0)
++   if (vk_device_is_lost_no_report(&device->vk))
++      return VK_ERROR_DEVICE_LOST;
++   uint64_t fence = p_atomic_read(&s->fence);
++   if (!fence) {
++      if (!abs_timeout_ns)
+          return VK_TIMEOUT;
+-
+       pthread_mutex_lock(&device->submit_mutex);
+-      /* os_time_get_nano() is monotonic but Darwin condition variables wait on the realtime clock. */
+-      struct timespec abstime;
+-      {
+-         uint64_t now = os_time_get_nano();
+-         uint64_t relative = abs_timeout_ns > now ? abs_timeout_ns - now : 0;
+-         clock_gettime(CLOCK_REALTIME, &abstime);
+-         uint64_t nsec = (uint64_t)abstime.tv_nsec + relative % 1000000000ull;
+-         abstime.tv_sec += relative / 1000000000ull + nsec / 1000000000ull;
+-         abstime.tv_nsec = nsec % 1000000000ull;
+-      }
+-      while (s->state == DARWIN_SYNC_UNSIGNALED) {
+-         int ret;
+-         if (abs_timeout_ns == UINT64_MAX)
+-            ret = pthread_cond_wait(&device->timeline_cond, &device->submit_mutex);
+-         else
+-            ret = pthread_cond_timedwait(&device->timeline_cond, &device->submit_mutex, &abstime);
+-         if (ret != 0) {
+-            assert(ret == ETIMEDOUT);
+-            pthread_mutex_unlock(&device->submit_mutex);
+-            return VK_TIMEOUT;
+-         }
+-      }
++      VkResult result = darwin_wait_for_submit_locked(device, s, abs_timeout_ns, &fence);
+       pthread_mutex_unlock(&device->submit_mutex);
+-   }
+-
+-   switch (s->state) {
+-   case DARWIN_SYNC_SIGNALED:
++      if (result != VK_SUCCESS)
++         return result;
++   }
++   if (fence == DARWIN_SYNC_SIGNALED)
+       return VK_SUCCESS;
+-   case DARWIN_SYNC_FENCE:
+-      return dw_wait_fence_locked_free(device, s->fence, abs_timeout_ns);
+-   default:
+-      return VK_TIMEOUT;
+-   }
++   return dw_wait_fence_locked_free(device, (uint32_t)fence, abs_timeout_ns);
+ }
+
+ static VkResult
+@@ -2255,12 +2277,13 @@
+    if (wait_flags & VK_SYNC_WAIT_ANY) {
+       /* Poll every sync in turn until one is done or the deadline passes. */
+       for (;;) {
++         if (vk_device_is_lost_no_report(_device))
++            return VK_ERROR_DEVICE_LOST;
+          for (uint32_t i = 0; i < wait_count; i++) {
+             struct vk_darwin_sync *s = container_of(waits[i].sync, struct vk_darwin_sync, vk);
+-            if (darwin_sync_wait(device, s, 0) == VK_SUCCESS ||
+-                (s->state == DARWIN_SYNC_FENCE &&
+-                 dw_wait_fence_locked_free(device, s->fence, 0) == VK_SUCCESS))
+-               return VK_SUCCESS;
++            VkResult result = darwin_sync_wait(device, s, 0);
++            if (result != VK_TIMEOUT)
++               return result;
+          }
+          if (abs_timeout_ns != UINT64_MAX && os_time_get_nano() >= abs_timeout_ns)
+             return VK_TIMEOUT;
+@@ -2329,6 +2352,8 @@
+       NativeAdrenoAbiSubmitReply reply = {};
+       kern_return_t kr = dw_call(NativeAdrenoMethodSubmit, &req, sizeof(req), &reply, sizeof(reply));
+       if (kr == KERN_SUCCESS) {
++         if (!reply.fence || reply.fence > UINT32_MAX)
++            return vk_device_set_lost(&dev->vk, "submit returned an invalid fence");
+          *fence = (uint32_t)reply.fence;
+          return VK_SUCCESS;
+       }
+@@ -2362,8 +2387,10 @@
+    for (uint32_t i = 0; i < wait_count; i++) {
+       struct vk_darwin_sync *s = container_of(waits[i].sync, struct vk_darwin_sync, vk);
+       /* tu_queue_submit() holds submit_mutex here (tu_queue.cc), which the wait releases while it sleeps. */
+-      while (s->state == DARWIN_SYNC_UNSIGNALED)
+-         pthread_cond_wait(&dev->timeline_cond, &dev->submit_mutex);
++      uint64_t wait_fence;
++      VkResult result = darwin_wait_for_submit_locked(dev, s, UINT64_MAX, &wait_fence);
++      if (result != VK_SUCCESS)
++         return result;
+    }
+
+    uint32_t fence = 0;
+@@ -2385,13 +2412,12 @@
+       p_atomic_set(&queue->fence, fence);
+    } else {
+       /* Nothing to run: the signals resolve with the last earlier submission. */
+-      fence = p_atomic_read(&queue->fence) > 0 ? (uint32_t)p_atomic_read(&queue->fence) : 0;
++      fence = (uint32_t)p_atomic_read(&queue->fence);
+    }
+
+    for (uint32_t i = 0; i < signal_count; i++) {
+       struct vk_darwin_sync *s = container_of(signals[i].sync, struct vk_darwin_sync, vk);
+-      s->fence = fence;
+-      s->state = fence ? DARWIN_SYNC_FENCE : DARWIN_SYNC_SIGNALED;
++      p_atomic_set(&s->fence, fence ? fence : DARWIN_SYNC_SIGNALED);
+    }
+
+    if (u_trace_submission_data)

@@ -12,9 +12,49 @@ static int checks, failures;
     " legacy-small=10 legacy-large=4 contiguous=0 private-req=" #preq " host-import=2 scanout-import=1 cpu-maps=5" \
     " tier-import-denied=" #imd " tier-cpu-map-denied=" #cmd
 
+static void testVerdicts(unsigned mode)
+{
+    tier_line b, d, a;
+    const tier_line bad = {0};
+    CHECK(tier_parse(LINE(4, 2, 2, 0, 0), &b) == 0);
+    CHECK(tier_parse(LINE(130, 8, 8, 0, 0), &d) == 0);
+    CHECK(tier_parse(LINE(4, 8, 8, 0, 0), &a) == 0);
+    b.mode = d.mode = a.mode = mode;
+    CHECK(tier_snapshot_failure(&b, mode) == 0);
+    CHECK(tier_live_verdict(&b, &d, mode, 6, 126) == 0);
+    CHECK(tier_verdict(&b, &d, &a, mode, 6, 126, 2) == 0);
+    CHECK(tier_snapshot_failure(&b, 3 - mode) == TIER_FAIL_MODE);
+    CHECK(tier_snapshot_failure(&bad, mode) == TIER_FAIL_UNREADABLE);
+    CHECK(tier_live_verdict(&b, &bad, mode, 6, 126) == TIER_FAIL_UNREADABLE);
+    CHECK(tier_live_verdict(&b, &d, mode, 7, 126) == (TIER_FAIL_PRIVATE_REQ | TIER_FAIL_ALLOCS));
+    CHECK(tier_live_verdict(&b, &d, mode, 6, UINT64_MAX) == TIER_FAIL_USED);
+    CHECK(tier_live_verdict(&d, &b, mode, 6, 126) == (TIER_FAIL_PRIVATE_REQ | TIER_FAIL_ALLOCS | TIER_FAIL_USED));
+    CHECK(tier_verdict(&b, &d, &d, mode, 6, 126, 2) == TIER_FAIL_RETURN);
+    CHECK(tier_verdict(&b, &d, &d, mode, 6, 126, UINT64_MAX) == 0);
+    CHECK(tier_verdict(&b, &d, &bad, mode, 6, 126, 2) == TIER_FAIL_UNREADABLE);
+
+    d.mode = 3 - mode;
+    CHECK(tier_live_verdict(&b, &d, mode, 6, 126) == TIER_FAIL_MODE);
+    d.mode = 0;
+    CHECK(tier_live_verdict(&b, &d, mode, 6, 126) == TIER_FAIL_MODE);
+    CHECK(tier_snapshot_failure(&d, 0) == TIER_FAIL_MODE);
+    d.mode = mode;
+    d.state[0] = 'R';
+    CHECK(tier_live_verdict(&b, &d, mode, 6, 126) == TIER_FAIL_MODE);
+    d.state[0] = 'r';
+    d.import_denied = 1;
+    CHECK(tier_live_verdict(&b, &d, mode, 6, 126) == TIER_FAIL_DENIED);
+    d.import_denied = 0;
+    a.cpu_map_denied = 1;
+    CHECK(tier_verdict(&b, &d, &a, mode, 6, 126, 2) == TIER_FAIL_DENIED);
+    a.cpu_map_denied = 0;
+    a.mode = 3 - mode;
+    CHECK(tier_verdict(&b, &d, &a, mode, 6, 126, 2) == TIER_FAIL_MODE);
+}
+
 int main(void)
 {
-    tier_line b, d, a, bad;
+    tier_line b, bad;
     CHECK(tier_parse(LINE(4, 2, 2, 0, 0), &b) == 0);
     CHECK(b.valid && b.mode == 1 && b.used_mib == 4 && b.allocs == 2 && b.private_req == 2 && b.legacy_small == 10);
     CHECK(b.cpu_maps == 5 && b.scanout_import == 1 && b.host_import == 2);
@@ -40,31 +80,8 @@ int main(void)
     scratch_classes(odd, 2, &bos, &bytes);
     CHECK(bos == 1 && bytes == (uint64_t)4 << 20);
 
-    CHECK(tier_parse(LINE(130, 8, 8, 0, 0), &d) == 0);
-    CHECK(tier_parse(LINE(4, 8, 8, 0, 0), &a) == 0);
-    CHECK(tier_live_verdict(&b, &d, 6, 126) == 0);
-    CHECK(tier_verdict(&b, &d, &a, 6, 126, 2) == 0);
-    CHECK(tier_verdict(&b, &d, &a, 7, 126, 2) == (TIER_FAIL_PRIVATE_REQ | TIER_FAIL_ALLOCS));
-    CHECK(tier_verdict(&b, &d, &d, 6, 126, 2) == TIER_FAIL_RETURN);
-    CHECK(tier_parse(LINE(4, 8, 8, 1, 0), &a) == 0);
-    CHECK(tier_verdict(&b, &d, &a, 6, 126, 2) == TIER_FAIL_DENIED);
-    CHECK(tier_verdict(&b, &d, &bad, 6, 126, 2) == TIER_FAIL_UNREADABLE);
-    d.mode = 2;
-    CHECK(tier_live_verdict(&b, &d, 6, 126) == TIER_FAIL_MODE);
-    d.mode = 1;
-    d.state[0] = 'R';
-    CHECK(tier_live_verdict(&b, &d, 6, 126) == TIER_FAIL_MODE);
-    CHECK(tier_parse(LINE(130, 8, 8, 0, 0), &d) == 0);
-    a.mode = 2;
-    a.cpu_map_denied = b.cpu_map_denied;
-    CHECK(tier_verdict(&b, &d, &a, 6, 126, 2) == TIER_FAIL_MODE);
-    CHECK(tier_live_verdict(&d, &b, 6, 126) == (TIER_FAIL_PRIVATE_REQ | TIER_FAIL_ALLOCS | TIER_FAIL_USED));
-    CHECK(tier_live_verdict(&b, &d, 6, UINT64_MAX) == TIER_FAIL_USED);
-    CHECK(tier_verdict(&b, &d, &d, 6, 126, UINT64_MAX) == 0);
-    CHECK(tier_parse("mode=0 state=off runs=0 checked=0 pass=0 fail=0 pass-mask=0 free-mib=0 used-mib=4 refusals=0 allocs=2 "
-                     "legacy-small=1 legacy-large=1 contiguous=0 private-req=8 host-import=0 scanout-import=0 cpu-maps=0 "
-                     "tier-import-denied=0 tier-cpu-map-denied=0", &d) == 0);
-    CHECK(tier_verdict(&b, &d, &b, 6, 126, 2) & TIER_FAIL_MODE);
+    testVerdicts(1);
+    testVerdicts(2);
 
     double v[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
     CHECK(percentile_sorted(v, 10, 50) == 5 && percentile_sorted(v, 10, 95) == 10 && percentile_sorted(v, 10, 0) == 1);

@@ -147,7 +147,7 @@ stack check bounds the filter's own frames (928 bytes, limit 3 KiB).
 | PHY_MODE 14 | get | supported auto/a/b/g/n/ac, active none | 12 bytes |
 | NOISE 17 | get | -95 dBm, one radio | 52 bytes |
 | RSSI 16, CHANNEL 4, SSID 1, BSSID 9, CURRENT_NETWORK 103, RATE 8 | get | `ENOENT`: not associated (M2) | 52 / 16 / 32 (the length back in `req_len`) / 6 / 2280 bytes |
-| COUNTRY_CODE 51 | get / set | "XX" (the list keeps no Country element); a set is accepted | 3 bytes, a C string |
+| COUNTRY_CODE 51 | get / set | Firmware-derived country or `XX` when unavailable. SET51 accepts the applied country. Applying a different country requires the [opt-in transaction](#country-code-application). | GET is a three-byte C string. SET is an eight-byte versioned record. |
 | SUPPORTED_CHANNELS 27, HW_SUPPORTED_CHANNELS 254 | get | the 22 channels this station scans (2.4 GHz 1-13, 5 GHz 36-48 and 149-165), 20 MHz, active | 4824 bytes: the count at 4, entries {1, channel, flags} from 8 |
 | SCAN_REQ 10, SCAN_REQ_MULTIPLE 86 | set | the scan list refreshed from PianoWifi's `piano-wifi-scan` (§5.5), the cursor to the first; the completion event 2 s later | 5528 / 5352 bytes; the SSID's length at 0x10 (logged as directed or not, never the name) |
 | SCAN_RESULT 11 | get | one network per call, then `EIO` (5) and the cursor back to the first | the 2280-byte record; we write its head (sheng's 24A446 fields, unchanged on 27.3) and the elements, never its tail from 0x88c (user space puts a request identifier there) |
@@ -731,10 +731,35 @@ policy after a stable console login, a published AirPort dictionary, and raw
 power ON. It arms the existing one-way control once; the menu then uses the
 ordinary POWER19 path. It does not set power or grant location authorization.
 
-COUNTRY_CODE GET51 reports the firmware country. SET51 is a versioned eight-byte
-record: the current country is idempotent; a different country is unsupported
-until firmware regulatory changes and channel updates are implemented. A public
-CoreWLAN nil can still mean location privacy filtering.
+### Country code application
+
+GET51 reports the firmware country. A public CoreWLAN nil can still mean
+location privacy filtering. With the default `piano-wifi-reg-set=0`, SET51
+keeps its existing behavior and accepts only the currently reported country.
+Country application requires both `piano-wifi-reg-snap=1` and
+`piano-wifi-reg-set=1`.
+
+The opt-in SET51 requires version 1, an officially assigned uppercase
+ISO 3166-1 alpha-2 code, a NUL terminator and zero padding in an eight-byte
+record. The radio worker sends `WMI_SET_CURRENT_COUNTRY_CMDID` and gives the
+entire request up to two seconds, including time waiting for WMI credits.
+A validated success event for the requested country and current firmware
+generation updates GET51, GET27/207/254 and the worker's scan-channel list
+together. The snapshot revision drives BSD country event 11. A request
+for an already confirmed country can complete immediately.
+
+A matching firmware rejection or a timeout preserves the last confirmed
+snapshot. Once the worker has sent a host request, subsequent changes require
+matching transaction events. The firmware response has no transaction ID,
+so a country whose sent request timed out or was cancelled can be requested
+again on a fresh radio generation. Station disconnect cancels an in-flight
+request and preserves the current generation's snapshot. Power-off or reset
+clears the snapshot. On bring-up, the worker tries the interrupted request
+or last confirmed host country before creating the vdev and scanning.
+
+The [WMI host model](../../package/PianoWifi/tests/wmi_host.cpp) drives the
+SET51 wire record, WMI command and regulatory event through the driver code
+with ASan and UBSan. Firmware behavior on the device remains unverified.
 
 The root diagnostic `machdep.piano_wifi_link_drop=1` requests one simulated link
 loss while authorized. The radio worker consumes it using the existing station

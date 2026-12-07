@@ -372,6 +372,12 @@ Witnesses: console `PianoBacklightManagedV1 ...`, `PianoBacklightSyncV1 CoreBrig
 `PianoBacklightNativeIntentV1 a move ... (reported by piano-brightness-sync ...)`; ioreg `piano-backlight-managed`,
 `piano-backlight-sync-count`, `-echoes`, `-missed`; the daemon's `/private/var/db/piano-userland/brightness-sync/status` (`syncs=`,
 `taken=`, `moves=`, `failed=`); `piano-brightness-sync --check` (`panel_millinits`, `corebrightness_millinits`, `managed`, `in_step`).
+`ready_source=registry` confirms the driver's native and auto-capable properties supplied readiness, including when the ADT tail is
+outside `kern.bootargs`. `sync_generation` advances when display or lid state changes whether the panel should light, and on sleep/wake.
+The daemon takes a fresh CoreBrightness baseline when that generation changes, including when both edges fall between evaluations.
+The driver publishes the generation after the panel state. With `piano-backlight-sync-guarded`, it checks the generation on sync and
+move requests. The daemon rereads CoreBrightness before a sync so an intervening observed slider move takes priority.
+The first reading after a boundary has no source information. It serves as the baseline.
 The daemon validates the panel's reported luminance range and CoreBrightness's level before syncing. SIGTERM and SIGINT stop the
 run loop and release the managed lease. Host tests run under AddressSanitizer and UndefinedBehaviorSanitizer through the repository's
 self-test runner and `make -C tooling/native/piano-brightness-sync test`.

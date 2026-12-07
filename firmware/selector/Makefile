@@ -32,8 +32,12 @@ $(OUT)/selector.bin: $(OUT)/selector.o
 $(OUT)/test-bootflag: test/test-bootflag.c bootflag.h selector_fdt.h | $(OUT)
 	$(HOSTCC) -std=c99 -Wall -Wextra -Werror $(HOSTCFLAGS) -I. $< -o $@
 
-test: $(OUT)/test-bootflag $(OUT)/selector.bin
+$(OUT)/test-bootguard-sdam: test/test-bootguard-sdam.c bootguard_sdam.h | $(OUT)
+	$(HOSTCC) -std=c99 -Wall -Wextra -Werror $(HOSTCFLAGS) -I. $< -o $@
+
+test: $(OUT)/test-bootflag $(OUT)/test-bootguard-sdam $(OUT)/selector.bin
 	$(OUT)/test-bootflag
+	$(OUT)/test-bootguard-sdam
 	LLVM="$(LLVM)" python3 -I test/test-selector-bin.py $(OUT)/selector.o $(OUT)/selector.bin
 
 clean:

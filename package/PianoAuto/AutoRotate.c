@@ -121,8 +121,10 @@ void par_observed(ParAgent *a, int degrees, uint64_t now_ms)
 {
     if (!par_valid_degrees(degrees)) {
         a->shown = a->rot.rotation = -1;
+        a->asked = -1;
         a->rot.edge = PS_EDGE_NONE;
         a->touch = -1;
+        a->touch_retry_at = 0;
         return;
     }
     if (degrees != a->shown) a->touch_retry_at = 0;

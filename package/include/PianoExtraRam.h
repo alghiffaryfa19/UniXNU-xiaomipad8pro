@@ -165,6 +165,8 @@ struct Config {
   uint32_t anyOwner = UseVideo;  // piano-extra-ram-any: the one use served the use-0 runs (args-governed default: video, the installed 3)
   uint32_t stage = 1;            // piano-extra-ram-stage: the highest allowed-span stage served
   uint64_t xnuBase = 0, xnuSize = 0;
+  uint32_t stageLimit = UINT32_MAX; // the consumer can cap the requested stage before any test writes
+  uint32_t effectiveStage() const { return stage < stageLimit ? stage : stageLimit; }
 };
 
 class Pool {
@@ -351,7 +353,7 @@ class Pool {
   {
     Writer w{out, cap, 0};
     w.put("piano-extra-ram=%u driver=%u use=%s any-owner=%s stage<=%u adt=%s records=%u kept=%u dropped=%u\n", master, driver,
-          useName(cfg.use), useName(cfg.anyOwner), cfg.stage, !present ? "absent" : formatBad ? "bad-length" : "ok", records, count,
+          useName(cfg.use), useName(cfg.anyOwner), cfg.effectiveStage(), !present ? "absent" : formatBad ? "bad-length" : "ok", records, count,
           dropped);
     for (uint32_t r = 0; r < count; ++r) {
       const RunState &s = runs[r];
@@ -438,9 +440,12 @@ class Pool {
     if (r.use != in->use) return refused(RefUse);
     if (cfg.xnuSize > UINT64_MAX - cfg.xnuBase ||
         (cfg.xnuSize && overlaps(r.base, end, cfg.xnuBase, cfg.xnuBase + cfg.xnuSize))) return refused(RefWindow);
-    for (uint32_t j = 0; j < index; ++j)
-      if (overlaps(r.base, end, runs[j].run.base, runs[j].run.base + runs[j].run.size)) return refused(RefOverlap);
-    if (in->stage > cfg.stage) return refused(RefStage);
+    for (uint32_t j = 0; j < index; ++j) {
+      const Run &other = runs[j].run;
+      if (other.size && other.size <= UINT64_MAX - other.base &&
+          overlaps(r.base, end, other.base, other.base + other.size)) return refused(RefOverlap);
+    }
+    if (in->stage > cfg.effectiveStage()) return refused(RefStage);
     s.first = (r.base + kSlab - 1) & ~(kSlab - 1);
     const uint64_t last = end & ~(kSlab - 1);
     if (last <= s.first || (last - s.first) / kSlab > kMaxSlabs) {

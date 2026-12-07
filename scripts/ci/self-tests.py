@@ -110,7 +110,7 @@ def collect(only, skips):
 
 
 def env_for(home):
-    env = {k: v for k, v in os.environ.items() if not k.startswith(('PIANO_', 'TURNIP_', 'K27_', 'K273_'))}
+    env = {k: v for k, v in os.environ.items() if not k.startswith(('PIANO_', 'TURNIP_', 'K27_', 'K273_', 'KC_'))}
     env['HOME'] = home
     env['PYTHONDONTWRITEBYTECODE'] = '1'
     return env

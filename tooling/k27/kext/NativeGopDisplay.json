@@ -31,6 +31,14 @@
       "IOMatchCategory": "NativeGopDisplayExternal",
       "NativeGopDisplayRole": "piano-dp-fake"
     },
+    "NativeGopDisplayPhysicalDp": {
+      "CFBundleIdentifier": "com.unixnu.driver.NativeGopDisplay",
+      "IOClass": "NativeGopDisplay",
+      "IOProviderClass": "AppleParavirtGPU",
+      "IOProbeScore": 5000,
+      "IOMatchCategory": "NativeGopDisplayPhysicalDp",
+      "NativeGopDisplayRole": "piano-dp-physical"
+    },
     "AppleParavirtGPU": {
       "CFBundleIdentifier": "com.unixnu.driver.NativeGopDisplay",
       "IOClass": "AppleParavirtGPU",

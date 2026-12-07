@@ -233,7 +233,8 @@ class ManifestContracts(unittest.TestCase):
             self.assertIn(name, pins)
         self.assertEqual(lock['source']['edk2']['commit'], pins['Mu-Silicium']['submodules']['Mu_Basecore'])
         self.assertEqual(lock['source']['sm8750']['commit'], pins['UniXNU-sm8750-common']['commit'])
-        self.assertTrue(self.public_path(pins['k27']['patches']).is_dir())
+        self.assertNotIn('k27', pins)
+        self.assertTrue(self.public_path('tooling/repro/k27-baseline-patches.json').is_file())
         for pin in pins.values():
             for name in pin.get('submodules', {}):
                 # Submodule paths are relative to the upstream repository.

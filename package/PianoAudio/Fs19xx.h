@@ -6,7 +6,7 @@
  * and Ubuntu's tools/speaker-playback-check.py were read as specifications only (docs/drivers/audio.md section 11).
  *
  * Speaker safety, enforced here whatever the caller asks (audio.md 10.2): the gain register never takes more than FS19XX_GAIN_CAP;
- * only fs19xx_start powers an amplifier up and only fs19xx_start / fs19xx_mute(.., 0) unmute it; every preset unit that would touch
+ * only the start sequence powers an amplifier up and only the start sequence / fs19xx_mute(.., 0) unmute it; every preset unit that would touch
  * the power, the DAC mute or the gain passes a filter that keeps the amplifier powered down, muted and capped; preset delays are capped.
  * Portable C: the bus transfers and the sleeps are the owner's callbacks; no allocation, no clock. */
 #ifndef PIANO_FS19XX_H
@@ -148,9 +148,20 @@ int fs19xx_configure(Fs19xx *a, const Fs19xxPreset *p);
 /* Power up a Ready amplifier with the bit clock running: 48 kHz / 6.144 MHz only; the gain is capped. muted: leave the DAC muted
  * (fs19xx_mute(a, 0) later). State Playing; on an error the amplifier is shut down again and the state is Failed. */
 int fs19xx_start(Fs19xx *a, uint32_t rate, uint32_t bit_clock, unsigned gain, int muted);
+/* Bus-only phases used by the synchronous wrapper and the live worker. Finish
+ * start after at least FS19XX_START_WAIT_US from the end of power-up. On error
+ * or cancellation the caller must shut down or reset the amp. */
+#define FS19XX_START_WAIT_US 10000u
+int fs19xx_start_prepare(Fs19xx *a);
+int fs19xx_start_power(Fs19xx *a, unsigned gain, int muted);
+int fs19xx_start_finish(Fs19xx *a, unsigned gain, int muted);
 int fs19xx_mute(Fs19xx *a, int mute);
 /* Mute, power down, 35 ms, all blocks off: every write is tried even after a failure. State Ready (Failed on a bus error). */
 int fs19xx_shutdown(Fs19xx *a);
+/* Attempt finish even if begin failed, at least FS19XX_STOP_WAIT_US later. */
+#define FS19XX_STOP_WAIT_US 35000u
+int fs19xx_shutdown_begin(Fs19xx *a);
+int fs19xx_shutdown_finish(Fs19xx *a, int error);
 
 typedef struct {
     int ok;                       /* every read answered */

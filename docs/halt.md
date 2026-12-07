@@ -12,7 +12,7 @@ k27 0068 `piano-halt-trace=1`, probe `ram-k273-halt1`.
 
 ## What times out
 
-All sources are the k27 tree's xnu (xnu-12377 + the k27 series), `$PIANO_K27_TREE/out/k27/xnu`.
+The code is in the standalone build's patched `xnu/` directory. [Kernel build inputs](ci.md#phase-3-standalone-kernel-build)
 
 - `PEHaltRestartInternal()` (`iokit/Kernel/IOPlatformExpert.cpp`, ~998) arms a 30 s thread call
   (`IOShutdownNotificationsTimedOut`; the ADT's `/defaults halt-restart-timeout`, or `halt_restart_timeout` on a development

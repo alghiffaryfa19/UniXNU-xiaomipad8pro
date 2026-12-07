@@ -49,16 +49,19 @@ static NSString *const SeedPlugin = @"/Library/GPUBundles/NativeAdrenoMetal.bund
 
 static CaptureSink *Capture(AVCaptureDevice *device, NSString *label, NSString *dir)
 {
-    if (!device || device.formats.count <= 1) return nil;
-    AVCaptureDeviceFormat *format = device.formats[1];
-    CMVideoDimensions dimensions = CMVideoFormatDescriptionGetDimensions(format.formatDescription);
-    const OSType subtype = CMFormatDescriptionGetMediaSubType(format.formatDescription);
-    if (dimensions.width != FrameWidth || dimensions.height != FrameHeight ||
-        subtype != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) return nil;
-    BOOL supports30 = NO;
-    for (AVFrameRateRange *range in format.videoSupportedFrameRateRanges)
-        supports30 |= range.minFrameRate <= 30 && range.maxFrameRate >= 30;
-    if (!supports30) return nil;
+    NSArray<AVCaptureDeviceFormat *> *formats = device.formats;
+    NSUInteger index = [formats indexOfObjectPassingTest:^BOOL(AVCaptureDeviceFormat *candidate, NSUInteger i, BOOL *stop) {
+        (void)i; (void)stop;
+        CMVideoDimensions dimensions = CMVideoFormatDescriptionGetDimensions(candidate.formatDescription);
+        if (dimensions.width != FrameWidth || dimensions.height != FrameHeight ||
+            CMFormatDescriptionGetMediaSubType(candidate.formatDescription) != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
+            return NO;
+        for (AVFrameRateRange *range in candidate.videoSupportedFrameRateRanges)
+            if (range.minFrameRate <= 30 && range.maxFrameRate >= 30) return YES;
+        return NO;
+    }];
+    if (!formats || index == NSNotFound) return nil;
+    AVCaptureDeviceFormat *format = formats[index];
 
     NSError *error = nil;
     AVCaptureDeviceInput *input = [AVCaptureDeviceInput deviceInputWithDevice:device error:&error];
@@ -101,7 +104,8 @@ static CaptureSink *Capture(AVCaptureDevice *device, NSString *label, NSString *
         printf("CAPTURE_SETUP_FAIL %s active index changed\n", label.UTF8String);
         return nil;
     }
-    printf("CAPTURE_BEGIN %s index=1 640x480 native=420v requested=420v MetalCompatibility=YES\n", label.UTF8String);
+    printf("CAPTURE_BEGIN %s index=%lu 640x480 native=420v requested=420v MetalCompatibility=YES\n",
+           label.UTF8String, (unsigned long)index);
     [session startRunning];
     BOOL reached32 = dispatch_semaphore_wait(sink.ready, dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC)) == 0;
     BOOL formatStayed = [device.activeFormat isEqual:format];
@@ -114,10 +118,10 @@ static CaptureSink *Capture(AVCaptureDevice *device, NSString *label, NSString *
     NSUInteger repeats = sink.surfaceIDs.count - seen.count;
     NSUInteger zeroes = [seen countForObject:@0];
     if (zeroes) repeats -= zeroes - 1;
-    printf("CAPTURE_END %s frames=%u dropped=%u repeatedSurfaceIDs=%lu frame32=%d index1=%d\n",
+    printf("CAPTURE_END %s frames=%u dropped=%u repeatedSurfaceIDs=%lu frame32=%d formatStayed=%d\n",
         label.UTF8String, sink->frames, sink->dropped, repeats, reached32, formatStayed);
     NSDictionary *receipt = @{@"surfaceIDs": sink.surfaceIDs, @"repeatedSurfaceIDs": @(repeats),
-        @"frames": @(sink->frames), @"dropped": @(sink->dropped), @"activeIndex1": @(formatStayed),
+        @"frames": @(sink->frames), @"dropped": @(sink->dropped), @"activeFormatStayed": @(formatStayed),
         @"requestedOutput": @"420v 640x480 MetalCompatibility=YES", @"nativeOutput": @"420v",
         @"activeMinFrameDuration": @{@"value": @(minDuration.value), @"scale": @(minDuration.timescale)},
         @"activeMaxFrameDuration": @{@"value": @(maxDuration.value), @"scale": @(maxDuration.timescale)}};

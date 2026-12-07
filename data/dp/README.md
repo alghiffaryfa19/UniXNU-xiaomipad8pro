@@ -2,8 +2,8 @@
 
 `qmp-sm8750-dp.tbl` holds the DisplayPort tuning data selected by `sm8750_usb3dpphy_cfg` for
 `qcom,sm8750-qmp-usb3-dp-phy`. The extractor generates a standalone C/C++ header for the
-PianoDp link bring-up work. That header is exercised by host tests. DisplayPort remains design-only
-and awaits tablet qualification. [DisplayPort design](../../docs/drivers/displayport.md)
+PianoDp's opt-in link trainer. Host tests exercise the generated header and the register engine.
+The live board provider and on-wire qualification are pending. [DisplayPort design](../../docs/drivers/displayport.md)
 
 ## Provenance
 

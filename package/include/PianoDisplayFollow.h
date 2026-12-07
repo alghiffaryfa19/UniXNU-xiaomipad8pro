@@ -21,6 +21,7 @@
 #include <IOKit/IOMessage.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSNumber.h>
+#include <libkern/c++/OSString.h>
 #include <string.h>
 
 namespace pianodisplay {
@@ -28,6 +29,32 @@ namespace pianodisplay {
 enum : int { kUnknown = -1, kOff = 0, kOn = 1 };
 constexpr const char *kPowerKey = "piano-display-power";
 constexpr const char *kMessagesKey = "piano-display-power-messages";
+
+// Polling clients also accept the panel on older collections without the
+// messages marker. D6's RAM-backed instance publishes no panel power state.
+inline IOService *
+copyPanel()
+{
+	OSDictionary *match = IOService::serviceMatching("NativeGopDisplay");
+	OSIterator *services = match ? IOService::getMatchingServices(match) : nullptr;
+	OSSafeReleaseNULL(match);
+	IOService *panel = nullptr;
+	if (services != nullptr) {
+		while (auto *service = OSDynamicCast(IOService, services->getNextObject())) {
+			OSObject *role = service->copyProperty("NativeGopDisplayRole");
+			OSString *name = OSDynamicCast(OSString, role);
+			const bool fake = name != nullptr && name->isEqualTo("piano-dp-fake");
+			OSSafeReleaseNULL(role);
+			if (!fake) {
+				panel = service;
+				panel->retain();
+				break;
+			}
+		}
+		services->release();
+	}
+	return panel;
+}
 
 // The property as a state: -1 absent (no NativeGopDisplay, or before WindowServer's first power call), 0 off, 1 on.
 inline int
@@ -107,8 +134,12 @@ private:
 			return kIOReturnSuccess;
 		}
 		Follow *self = static_cast<Follow *>(target);
-		__atomic_add_fetch(&self->messages_, 1u, __ATOMIC_ACQ_REL);
-		self->update(readState(provider));
+		IOLockLock(self->lock_);
+		if (provider == self->display_) {
+			__atomic_add_fetch(&self->messages_, 1u, __ATOMIC_ACQ_REL);
+			self->update(readState(provider));
+		}
+		IOLockUnlock(self->lock_);
 		return kIOReturnSuccess;
 	}
 
@@ -137,13 +168,15 @@ private:
 		display_ = service;
 		__atomic_store_n(&marked_, m ? 1u : 0u, __ATOMIC_RELEASE);
 		interest_ = service->registerInterest(gIOGeneralInterest, &Follow::interest, this, nullptr);
+		// Serialize the first read with callbacks. An old provider can still
+		// notify until its registration is removed below.
+		__atomic_store_n(&found_, 1u, __ATOMIC_RELEASE);
+		update(readState(service));
 		IOLockUnlock(lock_);
 		if (oldInterest != nullptr) {
 			oldInterest->remove();
 		}
 		OSSafeReleaseNULL(old);
-		__atomic_store_n(&found_, 1u, __ATOMIC_RELEASE);
-		update(readState(service));
 	}
 
 	IOLock *lock_ = nullptr;

@@ -1,0 +1,179 @@
+diff --git a/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManager.c b/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManager.c
+--- a/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManager.c
++++ b/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManager.c
+@@ -94,6 +94,142 @@
+   *GopProtocol = LocalGopProtocol;
+ }
+ 
++#if defined (__has_include)
++#if __has_include ("CustomBootLogo.h")
++#include "CustomBootLogo.h"
++#endif
++#endif
++
++STATIC
++VOID
++DrawMinimalBootRing (
++  IN EFI_GRAPHICS_OUTPUT_PROTOCOL  *GopProtocol
++  )
++{
++  UINT32                         ScreenWidth;
++  UINT32                         ScreenHeight;
++  EFI_GRAPHICS_OUTPUT_BLT_PIXEL  Black;
++  EFI_GRAPHICS_OUTPUT_BLT_PIXEL  *Buf;
++
++  if ((GopProtocol == NULL) || (GopProtocol->Mode == NULL) || (GopProtocol->Mode->Info == NULL)) {
++    return;
++  }
++
++  ScreenWidth  = GopProtocol->Mode->Info->HorizontalResolution;
++  ScreenHeight = GopProtocol->Mode->Info->VerticalResolution;
++
++  Black.Blue     = 0;
++  Black.Green    = 0;
++  Black.Red      = 0;
++  Black.Reserved = 0;
++  GopProtocol->Blt (GopProtocol, &Black, EfiBltVideoFill, 0, 0, 0, 0, ScreenWidth, ScreenHeight, 0);
++
++#ifdef PIANO_CUSTOM_BOOT_LOGO
++  {
++    CONST UINT32  W = PIANO_CUSTOM_BOOT_LOGO_W;
++    CONST UINT32  H = PIANO_CUSTOM_BOOT_LOGO_H;
++    UINTN         Count = (UINTN)W * H;
++    UINTN         Idx;
++
++    if ((ScreenWidth < W) || (ScreenHeight < H)) {
++      return;
++    }
++
++    Buf = AllocateZeroPool (Count * sizeof (*Buf));
++    if (Buf == NULL) {
++      return;
++    }
++
++    for (Idx = 0; Idx < Count; Idx++) {
++      Buf[Idx].Red      = mPianoCustomBootLogoRgb[Idx * 3 + 0];
++      Buf[Idx].Green    = mPianoCustomBootLogoRgb[Idx * 3 + 1];
++      Buf[Idx].Blue     = mPianoCustomBootLogoRgb[Idx * 3 + 2];
++      Buf[Idx].Reserved = 0;
++    }
++
++    GopProtocol->Blt (
++      GopProtocol,
++      Buf,
++      EfiBltBufferToVideo,
++      0,
++      0,
++      (ScreenWidth - W) / 2,
++      (ScreenHeight - H) / 2,
++      W,
++      H,
++      0
++      );
++    FreePool (Buf);
++    return;
++  }
++#else
++  {
++    CONST UINT32  Size    = 120;
++    CONST INT32   Half    = 60;
++    CONST INT32   Sub     = 4;
++    CONST INT32   Center  = Half * Sub;
++    CONST INT32   InnerR2 = (51 * Sub) * (51 * Sub);
++    CONST INT32   OuterR2 = (54 * Sub) * (54 * Sub);
++    UINT32        Y;
++    UINT32        X;
++
++    if ((ScreenWidth < Size) || (ScreenHeight < Size)) {
++      return;
++    }
++
++    Buf = AllocateZeroPool ((UINTN)Size * Size * sizeof (*Buf));
++    if (Buf == NULL) {
++      return;
++    }
++
++    for (Y = 0; Y < Size; Y++) {
++      for (X = 0; X < Size; X++) {
++        UINT32  Hits = 0;
++        INT32   Sy;
++        INT32   Sx;
++
++        for (Sy = 0; Sy < Sub; Sy++) {
++          INT32  Dy  = (INT32)(Y * Sub + Sy) - Center;
++          INT32  Dy2 = Dy * Dy;
++
++          for (Sx = 0; Sx < Sub; Sx++) {
++            INT32  Dx = (INT32)(X * Sub + Sx) - Center;
++            INT32  D2 = Dx * Dx + Dy2;
++
++            if ((D2 >= InnerR2) && (D2 <= OuterR2)) {
++              Hits++;
++            }
++          }
++        }
++
++        if (Hits > 0) {
++          UINT8                          Shade = (UINT8)((Hits * 255 + 8) / 16);
++          EFI_GRAPHICS_OUTPUT_BLT_PIXEL  *Px   = &Buf[Y * Size + X];
++
++          Px->Blue  = Shade;
++          Px->Green = Shade;
++          Px->Red   = Shade;
++        }
++      }
++    }
++
++    GopProtocol->Blt (
++      GopProtocol,
++      Buf,
++      EfiBltBufferToVideo,
++      0,
++      0,
++      (ScreenWidth - Size) / 2,
++      (ScreenHeight - Size) / 2,
++      Size,
++      Size,
++      0
++      );
++    FreePool (Buf);
++  }
++#endif
++}
++
+ VOID
+ EFIAPI
+ PlatformBootManagerAfterConsole ()
+@@ -104,23 +230,16 @@
+   // Post Setup GOP
+   PostGopSetup (&GopProtocol);
+ 
+-  // Display Boot Logo
+-  Status = DisplayBootGraphic (BG_SYSTEM_LOGO);
+-  if (EFI_ERROR (Status)) {
+-    DEBUG ((EFI_D_ERROR, "%a: Failed to Display Boot Logo! Status = %r\n", __FUNCTION__, Status));
+-  }
+-
+-  // Register Key Callback
++  // Hide text cursor and replace Project Silicium logo with a minimalist white ring (or local custom logo) on black.
++  if (gST->ConOut != NULL) {
++    gST->ConOut->EnableCursor (gST->ConOut, FALSE);
++  }
++
++  DrawMinimalBootRing (GopProtocol);
++
++  // Register Key Callback (keeps Volume Up/Down/Power handling without on-screen prompt text)
+   Status = RegisterKeyCallback ((EFI_DEVICE_PATH_PROTOCOL *)&KeypadDevicePath);
+-  if (!EFI_ERROR (Status) && GopProtocol != NULL) {
+-    // Set Screen Resolution
+-    UINT32 ScreenWidth  = GopProtocol->Mode->Info->HorizontalResolution;
+-    UINT32 ScreenHeight = GopProtocol->Mode->Info->VerticalResolution;
+-
+-    // Set Combo Message Position
+-    XPos = (ScreenWidth - AsciiStrLen (ComboMessage) * EFI_GLYPH_WIDTH) / 2;
+-    YPos = ScreenHeight * 48 / 50;
+-  }
++  (VOID)Status;
+ 
+   // Execute Secondary After Console
+   DeviceBootManagerAfterConsole ();

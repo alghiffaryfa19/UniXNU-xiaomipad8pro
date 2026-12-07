@@ -344,6 +344,7 @@ class PianoInput : public IOService {
   PowerKey fPower;
   IOService *fPolicy = nullptr;   // PianoPolicy, looked up at each power key press until found, then kept
   uint32_t fPolicyTaken = 0, fPolicyPassed = 0;
+  bool fStartedDark = false;
   // system sleep: the poll thread parks between kOff and kOn
   IOLock *fLock = nullptr;
   bool fRunning = false, fSleepWanted = false, fParked = false, fWentOff = false;
@@ -694,7 +695,7 @@ void PianoInput::pollThread(void *self, wait_result_t)
   uint32_t fastWakes = 0, guardWakes = 0;
   for (;;) {
     if (input->park()) {   // woken from a system sleep: the keys read afresh, as at start
-      input->fFilter = Debounce();
+      input->fFilter.resetAfterSleep();
       input->fPower.reset();
       simReset();
       plan = PollPlan(gArgs.idle);
@@ -752,6 +753,7 @@ void PianoInput::poll()
   uint8_t pon = 0, gpio = 0;
   uint32_t status = 0;
   ReadResult result = spmiRead8(gIo, fPonApid, kRegRtStatus, &pon, &status);
+  const bool ponValid = result == ReadResult::ok;
   const char *which = "PON 0x1310";
   if (result == ReadResult::ok) {
     result = spmiRead8(gIo, fGpioApid, kRegRtStatus, &gpio, &status);
@@ -760,13 +762,13 @@ void PianoInput::poll()
   const bool valid = result == ReadResult::ok;
   const uint8_t sim = simHeld(nowMs());   // piano-input-sim's press (KeySim.h): added to a good sample only
   ++fSamples;
-  if (valid) {
-    fPon = pon;
-    fGpio = gpio;
-  } else if (++fReadErrors <= 5 || fReadErrors % 1000 == 0) {
-    note("read error %u: %s %s (status %08x); counted as all keys up", fReadErrors, which, resultName(result), status);
+  if (ponValid) fPon = pon;
+  if (valid) fGpio = gpio;
+  if (!valid && (++fReadErrors <= 5 || fReadErrors % 1000 == 0)) {
+    note("read error %u: %s %s (status %08x); unread keys counted as up", fReadErrors, which, resultName(result), status);
   }
-  const uint8_t down = fFilter.update(valid, valid ? uint8_t(decodeKeys(pon, gpio) | sim) : 0, nowMs());
+  const uint8_t down = fFilter.updateKeys(valid ? kKeysAll : ponValid ? kKeyPower | kKeyVolumeDown : 0,
+                                         uint8_t(decodeKeys(pon, gpio) | sim), nowMs());
   if (const uint8_t changed = down ^ fDown) {
     fDown = down;
     for (uint8_t bit = 1; bit & kKeysAll; bit = uint8_t(bit << 1)) {
@@ -780,10 +782,14 @@ void PianoInput::poll()
   // The power key (PowerKey.h): with PianoPolicy there at the press it is held back; a short press is PianoPolicy's to take.
   const bool power = down & kKeyPower;
   const bool hold = fPower.starts(power) && (gArgs.mask & kKeyPower) && policy();
+  if (hold) {
+    fStartedDark = false;
+    fPolicy->callPlatformFunction("piano-policy-power-key-start", false, &fStartedDark, nullptr, nullptr, nullptr);
+  }
   uint32_t heldMs = 0;
   const uint64_t at = nowMs();
   const uint32_t longs = fPower.longPresses();
-  const PowerStep step = fPower.update(power, hold, at, &heldMs);
+  const PowerStep step = fPower.update(power, hold, at, &heldMs, ponValid);
   const uint8_t report = fPower.report(down, uint8_t(gArgs.mask));
   if (step == PowerStep::ask) askPolicy(heldMs, report);
   else if (fPower.longPresses() != longs)
@@ -807,7 +813,7 @@ IOService *PianoInput::policy()
 void PianoInput::askPolicy(uint32_t heldMs, uint8_t report)
 {
   const IOReturn r = fPolicy ? fPolicy->callPlatformFunction("piano-policy-power-key", false, reinterpret_cast<void *>(uintptr_t(heldMs)),
-                                                             nullptr, nullptr, nullptr)
+                                                             reinterpret_cast<void *>(uintptr_t(fStartedDark)), nullptr, nullptr)
                              : kIOReturnUnsupported;
   if (r == kIOReturnSuccess) {
     ++fPolicyTaken;

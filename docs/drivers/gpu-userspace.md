@@ -21,6 +21,27 @@ with no GPU open refusals or page faults. [November 26 Metal results](../results
 The installed ten-minute Metal sustain run is complete. Chrome on RAM boots remains open.
 [Installed Metal sustain results](../results-2026-11-27.md#sustained-metal-3d-installed-v131y12q) · [Support status](../STATUS.md) · [Hardware backlog](../BACKLOG-hardware.md) · [Metal sustain check](../tools/metal-sustain.md)
 
+## Metal bridge host audit
+
+The in-tree patch series lives under `tooling/metal/turnip-a830/`. Mesa 0016 carries the ABI reply-length, fence and CPU lease fixes.
+Frontend 0012 leaves a failed command's drawable unpresented and lets the completion handler report the error. The optional GPU-private
+allocation remains gated on the existing Query bit and limited to internal, GPU-only scratch. Import and map rollback preserve the
+kernel's ownership until backing can safely be released.
+
+The builder applies Mesa, frontend and plugin patches with zero fuzz and refuses reversed patches. It invalidates the Mesa stamp
+before restaging. The generated ABI wrapper carries source-independent text. Plugin linking strips debug-map paths with `ld -S`
+and only replaces the old executable after a successful link. The bundle check refuses checkout, home and per-user temporary paths
+before staging. The relinked legacy Rust archive still contributes compile-time source paths. Supply a bridge built with Rust source
+path remapping through `PIANO_METAL_BRIDGE`; the existing archive remains appropriate for local software-CP tests.
+
+The offline host suite uses the real kernel-side BO, VM, ring and user-client code with software CP/SMMU peers. The focused
+`--bridge-regressions` run needs binaries with both patches. It covers fence values in the upper 32-bit half and rollover, an empty
+submit behind pending work, malformed reply and CPU-view lengths, an injected reset status in a wait-any call, and successful and
+refused Metal command buffers with drawable handlers. [Host runner](../../tooling/metal/check-turnip-a830-host.py) · [Fix-image gate](gpu.md#fix-image-gate)
+
+The RenderBox and Core Animation trace tool checks arguments and reports setup, completion and PNG export errors. It releases its
+IOSurface, pixel-buffer and Core Graphics references on exit. [Render trace source](../../tooling/metal/turnip-a830/render_trace_host.mm)
+
 ## Historical GPU bring-up
 
 These notes record the original ABI and plug-in work, login-window and desktop runs, and the limits and open items of
@@ -35,7 +56,7 @@ Natively it uses its NativeAdreno backend (open type 0x4147) on Adreno830's user
 
 | Piece | Natively | Source |
 |---|---|---|
-| `Contents/MacOS/NativeAdrenoMetal` (plugin + frontend + bridge) | the VM's plugin and bridge, its frontend with one patch, plus an abort reporter, linked here (CDHash `3b48e955…` with frontend 0003, 2026-11-12; `9c42e844…` since the evening of 2026-11-11; the login run had the VM's binary, `ea549d13…`). The objects are compiled without objc_msgSend selector stubs, which makes the link reproducible | the VM-era plugin (`overlay/metal` of the k27 tree), UniXNU-turnip `drivers/AdrenoMetal` + `tooling/metal/turnip-a830/frontend/`, `tooling/metal/turnip-a830/abort_reporter.mm`, bridge `out/metal/bridge` |
+| `Contents/MacOS/NativeAdrenoMetal` (plugin + frontend + bridge) | the VM's plugin and bridge, its frontend with one patch, plus an abort reporter, linked here (CDHash `3b48e955…` with frontend 0003, 2026-11-12; `9c42e844…` since the evening of 2026-11-11; the login run had the VM's binary, `ea549d13…`). The objects are compiled without objc_msgSend selector stubs, which makes the link reproducible | the repo-owned plugin adapter, UniXNU-turnip `drivers/AdrenoMetal` + `tooling/metal/turnip-a830/frontend/`, `tooling/metal/turnip-a830/abort_reporter.mm`, verified `PIANO_METAL_BRIDGE` archive |
 | `Contents/MacOS/libvulkan_freedreno.dylib` (Turnip) | rebuilt: the VM's Mesa tree, `NativeAdrenoABI.h` v2, 8 patches (CDHash `33f6503b…` with 0008, 2026-11-12; `5efbe639…` with 0006; `205e665f…` with 0004/0005, `031df58a…` with 3, `eaa367a2…` with 2 in the login run; cold builds byte-identical) | Mesa `cecc0e9` + 23 VM-era patches (`tooling/metal/UPSTREAM`) + `tooling/metal/turnip-a830/mesa/` |
 | `Contents/Info.plist` | the VM's (`org.droidvm.NativeAdrenoMetal`, a legacy bundle identifier kept as staged; principal class `NativeAdrenoMetalDevice`) | |
 
@@ -92,7 +113,7 @@ The Turnip patches (`tooling/metal/turnip-a830/mesa/`):
   memory; every GPU process was asked for its cached BOs; made after N waits`).
   [Out of device memory on the first desktop sessions](#out-of-device-memory-on-the-first-desktop-sessions-2026-11-12).
 
-The frontend patches (`tooling/metal/turnip-a830/frontend/`, applied in order after the k27 tree's `scripts/piano-frontend-patch.py`):
+The frontend patches (`tooling/metal/turnip-a830/frontend/`, applied in order after `tooling/metal/turnip-a830/frontend/piano-frontend-patch.py`):
 - `0001-…patch`: the stderr copy of its `NBLOG` lines is rate-limited per call site (8 lines, then the 16th, 32nd, … with the count);
   `no device answer` goes to the unified log only; `computeCommandEncoderWithDispatchType:` with a concurrent type returns the serial
   encoder instead of failing the command buffer.
@@ -109,7 +130,7 @@ The frontend patches (`tooling/metal/turnip-a830/frontend/`, applied in order af
 The abort reporter (`abort_reporter.mm`, ours) is NativeSoftMetal's, see the desktop section.
 
 ABI: `NativeAdrenoABI.h` from `package/PianoA830/` when the kernel side has it, else Adreno830 `1a13210`'s
-(sha256 `20ac9298…70d2`, pinned in the build script; a different header is used but noted). The backend also uses one name v2
+(SHA-256 `20ac9298…70d2` by default for an explicit override). The backend also uses one name v2
 lacks, `NativeAdrenoParamsOwnedCoherent` (Adreno740's v2 flag for IO-coherent BOs, value 2), added by
 `tooling/metal/turnip-a830/NativeAdrenoABICompat.h`. Adreno830 never sets it, so CPU views of BOs stay write-combined.
 
@@ -125,6 +146,10 @@ separate client contract.
 
 ### 2. Build, check, stage
 
+Supply the verified Mesa, frontend, bind-helper and path-remapped bridge inputs before building the bundle.
+Set `PIANO_A830_METAL=0` for an image that omits this staging step.
+[Metal inputs](../../tooling/metal/UPSTREAM)
+
 ```sh
 tooling/metal/build-turnip-a830.sh           # -> out/turnip-a830/NativeAdrenoMetal.bundle (about 50 s cold on the M1 Pro, seconds after)
 python3 tooling/metal/check-turnip-a830-host.py   # the offline ABI handshake and the plugin checks (§3), about a minute
@@ -137,7 +162,7 @@ python3 tooling/k27/stage-soft-metal.py --out out/turnip-a830/stage \
 `PIANO_EXTRA_KEXTS`. `PIANO_A830_METAL=0|1` overrides that. The result goes to `out/turnip-a830/stage/{scratch-data.img,kernel.macho.trustcache}`,
 and the image takes those files unless `PIANO_SEED` / `PIANO_TRUST` name others. The staging is redone only when the input seed, the
 input trust cache, the stage script, the bundle's files or `PIANO_A830_TU_DEBUG` change (`out/turnip-a830/stage/stamp`).
-Builds are byte for byte the same, cold ones included: Mesa's generators run with `PYTHONHASHSEED=0`, and the plugin's objects are
+For reproducibility, Mesa's generators run with `PYTHONHASHSEED=0`, and the plugin's objects are
 compiled without objc_msgSend selector stubs (ld-1267 orders the stubs it makes differently from link to link; without them ten links
 were identical). So the staged seed keeps its identity across rebuilds (the login run of 2026-11-11 had the VM's binary).
 `PIANO_A830_TU_DEBUG` defaults to `sysmem` (no GMEM rendering, the plan's first bring-up setting); `PIANO_A830_TU_DEBUG=` stages none.

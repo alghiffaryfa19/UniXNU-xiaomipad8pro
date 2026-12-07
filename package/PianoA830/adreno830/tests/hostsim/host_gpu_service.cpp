@@ -11,6 +11,7 @@
  * submission finds the ring full sleeps (here without the service lock) and submits again, never seeing the internal retry. */
 #include "XnuMemoryFixture.h"
 #include "NativeAdrenoGpuContext.h"
+#include "NativeAdrenoFenceSeq.h"
 #include "NativeAdrenoUserClient.h"
 #include "NativeAdrenoPublish.h"
 #include "NativeAdrenoTimer.h"
@@ -76,11 +77,12 @@ bool va16()
     return a830() && chosen!=0;
 }
 
-/* Software CP: a write of the ring write pointer retires everything up to it (the BR read pointer shadow and the completed fence in
- * the memptrs page), unless a test holds completions; the fence the ring reads is the number of submissions so far. */
+/* Software CP: a write of the ring write pointer retires everything up to it
+ * unless a test holds completions. The fence can start near a sequence boundary. */
 std::vector<uint32_t> regs(0x10000);
 volatile uint32_t *memptrs=nullptr;
 unsigned submissions=0;
+uint32_t peerFence=0;
 std::atomic<bool> holdCompletion{false};
 std::recursive_mutex serviceLock;
 unsigned calls[32]={},successes[32]={};
@@ -90,12 +92,12 @@ uint64_t lastMapIova=0;
 void completeIfReleased() {
     if(!holdCompletion.load(std::memory_order_acquire) && memptrs) {
         memptrs[0]=regs[0x0807];
-        __atomic_store_n(const_cast<uint32_t *>(&memptrs[1]),submissions,__ATOMIC_RELEASE);
+        __atomic_store_n(const_cast<uint32_t *>(&memptrs[1]),peerFence,__ATOMIC_RELEASE);
     }
 }
 int cwrite(void *,uint32_t reg,uint32_t v) {
     regs[reg]=v;
-    if(reg==0x0807) {++submissions;completeIfReleased();}
+    if(reg==0x0807) {++submissions;peerFence=NativeAdrenoNextFence(peerFence);completeIfReleased();}
     return 0;
 }
 int cread(void *,uint32_t reg,uint32_t *v) {completeIfReleased();*v=regs[reg];return 0;}
@@ -173,7 +175,11 @@ bool build() {
     if(execbuf.attach(context->vm(),&ring)!=kIOReturnSuccess) {std::fprintf(stderr,"host gpu: submit attach failed\n");return false;}
     if(abiExtensions())execbuf.enableSurfaceGeneration();
     if(timer.attach(&timeio,a830()?NativeAdrenoTimeGmu:NativeAdrenoTimeCp)!=kIOReturnSuccess)return false;
-    submissions=0;memptrs[0]=0;memptrs[1]=0;
+    submissions=0;peerFence=0;memptrs[0]=0;memptrs[1]=0;
+    if(const char *start=std::getenv("HOSTSIM_FENCE_START")) {
+        peerFence=static_cast<uint32_t>(std::strtoul(start,nullptr,0));
+        ring.seedFence(peerFence);
+    }
     built=true;
     return true;
 }

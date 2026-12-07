@@ -1,0 +1,5 @@
+SystemOS fsck and mount shims from https://github.com/Droid-VM/macOS-DroidVM,
+overlay/systemos-shims/sbin at 11ac316b789d81fc9f734e15645456f536c05141.
+The scripts preserve the installed bytes and the published file-level manifest.
+SPDX-License-Identifier: BSD-2-Clause-Patent
+The adjacent LICENSE carries the notices and terms for these shims.

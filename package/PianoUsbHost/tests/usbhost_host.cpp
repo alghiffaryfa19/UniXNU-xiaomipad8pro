@@ -198,6 +198,16 @@ static void testXhci()
   CHECK(x.usbSts & kUsbStsHalted);
   CHECK(allAllowed(s));
 
+  Xhci invalid = x;
+  invalid.rtsOff = kXhciBytes - 0x20;
+  CHECK(!capsSane(invalid)); // Interrupter 0 lies outside the window.
+  invalid = x;
+  invalid.dbOff = kXhciBytes - 4;
+  CHECK(!capsSane(invalid)); // Only doorbell zero would fit.
+  invalid = x;
+  invalid.dbOff = invalid.rtsOff;
+  CHECK(!capsSane(invalid));
+
   // OTG (DRD) counts as host for the walk.
   Soc o;
   o.coreClocks(true);

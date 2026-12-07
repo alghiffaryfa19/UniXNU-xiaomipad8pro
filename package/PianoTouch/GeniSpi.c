@@ -155,7 +155,10 @@ struct xfer {
 
 static int handle_tx(struct geni_spi *s, struct xfer *x) {
     unsigned bpw = bytes_per_word(s);
-    size_t max = (size_t)(s->info.tx_fifo_depth - s->tx_wm) * bpw;
+    const unsigned used = rd(s, SE_GENI_TX_FIFO_STATUS) & GENI_TX_WC_MASK;
+    if (used > s->info.tx_fifo_depth) return GENI_ERR_IO;
+    const unsigned reserved = used > s->tx_wm ? used : s->tx_wm;
+    size_t max = (size_t)(s->info.tx_fifo_depth - reserved) * bpw;
     if (x->tx_rem < max) max = x->tx_rem;
     const uint8_t *p = x->tx + (x->len - x->tx_rem);
     size_t i = 0;
@@ -173,17 +176,21 @@ static int handle_tx(struct geni_spi *s, struct xfer *x) {
     return 1;
 }
 
-static void handle_rx(struct geni_spi *s, struct xfer *x) {
+static int handle_rx(struct geni_spi *s, struct xfer *x) {
     unsigned bpw = bytes_per_word(s);
     uint32_t st = rd(s, SE_GENI_RX_FIFO_STATUS);
-    size_t bytes = (size_t)(st & GENI_RX_WC_MASK) * bpw;
-    if (st & GENI_RX_LAST) {
+    const unsigned words = st & GENI_RX_WC_MASK;
+    // Init programs the paired FIFOs using this geometry.
+    if (words > s->info.tx_fifo_depth) return GENI_ERR_IO;
+    size_t bytes = (size_t)words * bpw;
+    if (words && (st & GENI_RX_LAST)) {
         unsigned valid = (st >> GENI_RX_LAST_VALID_SHIFT) & GENI_RX_LAST_VALID_MASK;
-        if (valid && valid < 4) bytes -= bpw - valid;
+        if (valid > bpw) return GENI_ERR_IO;
+        if (valid) bytes -= bpw - valid;
     }
     if (!x->rx) {
         for (size_t i = 0; i < (bytes + bpw - 1) / bpw; i++) (void)rd(s, SE_GENI_RX_FIFOn);
-        return;
+        return 0;
     }
     if (x->rx_rem < bytes) bytes = x->rx_rem;
     uint8_t *p = x->rx + (x->len - x->rx_rem);
@@ -194,7 +201,10 @@ static void handle_rx(struct geni_spi *s, struct xfer *x) {
         for (size_t j = 0; j < n; j++) p[i++] = (uint8_t)(word >> (8 * j));
     }
     x->rx_rem -= bytes;
+    return 0;
 }
+
+static int cancelled(struct geni_spi *s) { return s->cancel_requested && s->cancel_requested(s->se.ctx); }
 
 static int wait_bit(struct geni_spi *s, uint32_t bit) {
     for (unsigned n = 0; n < s->poll_limit; n++) {
@@ -218,7 +228,8 @@ static void recover(struct geni_spi *s) {
 
 static int transfer_dma(struct geni_spi *s, const uint8_t *tx, uint8_t *rx, size_t len, int keep_cs) {
     struct geni_dma *d = &s->dma;
-    if (len > d->size) return GENI_ERR_PARAM;
+    if (len > d->size || (tx && (!d->tx_virt || !d->tx_phys)) || (rx && (!d->rx_virt || !d->rx_phys)))
+        return GENI_ERR_PARAM;
     uint32_t cmd = 0;
     if (tx) {
         volatile uint8_t *tv = d->tx_virt;   // volatile: the buffer may be an uncached device-type mapping, so no merged stores
@@ -235,6 +246,7 @@ static int transfer_dma(struct geni_spi *s, const uint8_t *tx, uint8_t *rx, size
         wr(s, SE_SPI_RX_TRANS_LEN, (uint32_t)len);
     }
     if (cmd == (GENI_M_CMD_TX_ONLY | GENI_M_CMD_RX_ONLY)) cmd = GENI_M_CMD_TX_RX;
+    if (cancelled(s)) return GENI_ERR_CANCELLED;
     wr(s, SE_GENI_M_IRQ_CLEAR, 0xffffffffu);
     wr(s, SE_DMA_TX_IRQ_CLR, 0xffffffffu);
     wr(s, SE_DMA_RX_IRQ_CLR, 0xffffffffu);
@@ -256,6 +268,7 @@ static int transfer_dma(struct geni_spi *s, const uint8_t *tx, uint8_t *rx, size
     }
     int tx_done = !tx, rx_done = !rx, status = GENI_ERR_TIMEOUT;
     for (unsigned n = 0; n < s->poll_limit; n++) {
+        if (cancelled(s)) return GENI_ERR_CANCELLED;
         uint32_t ts = tx ? rd(s, SE_DMA_TX_IRQ_STAT) : 0, rs = rx ? rd(s, SE_DMA_RX_IRQ_STAT) : 0;
         uint32_t ms = rd(s, SE_GENI_M_IRQ_STATUS);
         if (ts) wr(s, SE_DMA_TX_IRQ_CLR, ts);
@@ -269,6 +282,8 @@ static int transfer_dma(struct geni_spi *s, const uint8_t *tx, uint8_t *rx, size
     }
     s->last_tx_in = tx ? rd(s, SE_DMA_TX_LEN_IN) : 0;
     s->last_rx_in = rx ? rd(s, SE_DMA_RX_LEN_IN) : 0;
+    // DONE may arrive for a short receive. Leave the caller's buffer untouched and reset the engine on that path.
+    if (status == 0 && rx && s->last_rx_in != len) status = GENI_ERR_IO;
     if (status == 0) {
         if (rx) {
             if (d->inval) d->inval(d->ctx, d->rx_virt, len);
@@ -286,14 +301,21 @@ static int transfer_dma(struct geni_spi *s, const uint8_t *tx, uint8_t *rx, size
     s->snap_txfs = rd(s, SE_GENI_TX_FIFO_STATUS);
     s->snap_rxfs = rd(s, SE_GENI_RX_FIFO_STATUS);
     s->snap_valid = 1;
-    recover(s);
-    wr(s, SE_DMA_TX_FSM_RST, 1);
-    wr(s, SE_DMA_RX_FSM_RST, 1);
+    if (!s->caller_recovers) {
+        recover(s);
+        wr(s, SE_DMA_TX_FSM_RST, 1);
+        wr(s, SE_DMA_RX_FSM_RST, 1);
+    }
     return status;
 }
 
 int geni_spi_transfer(struct geni_spi *s, const uint8_t *tx, uint8_t *rx, size_t len, int keep_cs) {
-    if (!s || !len || len > GENI_TRANS_LEN_MASK || (!tx && !rx) || !s->cur_speed_hz) return GENI_ERR_PARAM;
+    if (!s || !s->se.rd || !s->se.wr || !len || len > GENI_TRANS_LEN_MASK || (!tx && !rx) || !s->cur_speed_hz ||
+        s->info.fifo_width_bits != 32 || (!s->use_dma && (s->tx_wm == 0 || s->tx_wm >= s->info.tx_fifo_depth)))
+        return GENI_ERR_PARAM;
+    s->snap_valid = 0;
+    s->last_tx_in = s->last_rx_in = 0;
+    if (cancelled(s)) return GENI_ERR_CANCELLED;
     if (s->cur_bpw != 8) {
         set_word_len(s, 8, !(s->last_mode & GENI_SPI_LSB_FIRST));
         s->cur_bpw = 8;
@@ -310,11 +332,16 @@ int geni_spi_transfer(struct geni_spi *s, const uint8_t *tx, uint8_t *rx, size_t
         wr(s, SE_SPI_RX_TRANS_LEN, (uint32_t)len);
     }
     if (cmd == (GENI_M_CMD_TX_ONLY | GENI_M_CMD_RX_ONLY)) cmd = GENI_M_CMD_TX_RX;
+    if (cancelled(s)) return GENI_ERR_CANCELLED;
+    if (tx && (rd(s, SE_GENI_TX_FIFO_STATUS) & GENI_TX_WC_MASK)) return GENI_ERR_IO;
     wr(s, SE_GENI_M_IRQ_CLEAR, 0xffffffffu);
     wr(s, SE_GENI_M_CMD0, (cmd << GENI_M_OPCODE_SHIFT) | (keep_cs ? GENI_M_PARAM_FRAGMENTATION : 0));
-    if (tx && handle_tx(s, &x)) wr(s, SE_GENI_TX_WATERMARK_REG, s->tx_wm);
+    // Refill through the same bounded path for the initial and subsequent watermarks.
+    if (tx) wr(s, SE_GENI_TX_WATERMARK_REG, s->tx_wm);
     int status = GENI_ERR_TIMEOUT;
-    for (unsigned n = 0; n < s->poll_limit; n++) {
+    if (tx && handle_tx(s, &x) < 0) status = GENI_ERR_IO;
+    for (unsigned n = 0; n < s->poll_limit && status == GENI_ERR_TIMEOUT; n++) {
+        if (cancelled(s)) return GENI_ERR_CANCELLED;
         uint32_t st = rd(s, SE_GENI_M_IRQ_STATUS);
         if (!st) {
             if (s->se.delay_us) s->se.delay_us(s->se.ctx, 1);
@@ -325,13 +352,22 @@ int geni_spi_transfer(struct geni_spi *s, const uint8_t *tx, uint8_t *rx, size_t
             status = GENI_ERR_IO;
             break;
         }
-        if (st & (GENI_M_RX_FIFO_WATERMARK | GENI_M_RX_FIFO_LAST)) handle_rx(s, &x);
-        if ((st & GENI_M_TX_FIFO_WATERMARK) && tx) handle_tx(s, &x);
+        if ((st & (GENI_M_RX_FIFO_WATERMARK | GENI_M_RX_FIFO_LAST)) && handle_rx(s, &x)) {
+            status = GENI_ERR_IO;
+            break;
+        }
         if (st & GENI_M_CMD_DONE) {
-            if (rx && x.rx_rem) handle_rx(s, &x);
+            if (rx && x.rx_rem && handle_rx(s, &x)) {
+                status = GENI_ERR_IO;
+                break;
+            }
             status = (x.tx_rem || x.rx_rem) ? GENI_ERR_IO : 0;
             if (x.tx_rem) wr(s, SE_GENI_TX_WATERMARK_REG, 0);
             return status;
+        }
+        if ((st & GENI_M_TX_FIFO_WATERMARK) && x.tx_rem && handle_tx(s, &x) < 0) {
+            status = GENI_ERR_IO;
+            break;
         }
     }
     s->snap_dma_tx = rd(s, SE_DMA_TX_IRQ_STAT);
@@ -343,6 +379,6 @@ int geni_spi_transfer(struct geni_spi *s, const uint8_t *tx, uint8_t *rx, size_t
     s->snap_txfs = rd(s, SE_GENI_TX_FIFO_STATUS);
     s->snap_rxfs = rd(s, SE_GENI_RX_FIFO_STATUS);
     s->snap_valid = 1;
-    recover(s);
+    if (!s->caller_recovers) recover(s);
     return status;
 }

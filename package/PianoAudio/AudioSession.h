@@ -121,6 +121,7 @@ typedef struct {
      * error. May be null (the mic path then fails at that step). */
     int (*va_mic)(void *ctx, int on);
     uint32_t (*clock_ms)(void *ctx);  /* optional diagnostic clock; same domain as tick */
+    uint64_t (*clock_us)(void *ctx);  /* monotonic; required for live async amplifier deadlines */
     /* Levels 8-10, speaker protection (AudioSpkProt.h, piano-audio-spk): the two private files as the firmware loader checked them
      * against their pins (null: not there, spk_why says why), kept for the boot; the battery's voltage in microvolts (0: unknown).
      * All may be null: the speaker then plays through the passthrough graph. */
@@ -155,7 +156,7 @@ typedef struct {
     ArSeq seq;
     int seq_active, in_flight, pending_step, pending_undo, plan_level;
     const char *plan;
-    uint32_t unsent, sent_at;
+    uint32_t unsent, sent_at, queued_at;
     uint8_t pkt[GPR_MAX_PACKET];
     ArSpeakerPlan speaker;
     ArMicPlan mic;

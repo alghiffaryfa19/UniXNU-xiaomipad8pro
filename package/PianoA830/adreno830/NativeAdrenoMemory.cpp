@@ -64,7 +64,13 @@ volatile uint64_t native_adreno_p0b_submit[3];
 extern "C" {volatile uint32_t native_adreno_wire_workers;volatile uint64_t native_adreno_wire_stats[6];
 volatile uint32_t native_adreno_wire_priority=NativeAdrenoWirePriorityDefault;}
 namespace {
-struct WireBatch {IOBufferMemoryDescriptor **parts;IOReturn *results;unsigned count,next,done;WireBatch *link;};
+struct WireBatch {
+    IOBufferMemoryDescriptor **parts;
+    IOReturn *results;
+    const uint32_t *cancel;
+    unsigned count,next,done;
+    WireBatch *link;
+};
 WireBatch *wireHead;
 unsigned wireThreads;
 #ifdef ADRENO830_HOST_TEST
@@ -98,9 +104,23 @@ void wireUnlink(WireBatch *batch)
 {
     for(WireBatch **at=&wireHead;*at;at=&(*at)->link)if(*at==batch) {*at=batch->link;return;}
 }
+bool wireCancelled(const uint32_t *cancel)
+{
+    return cancel && __atomic_load_n(cancel,__ATOMIC_ACQUIRE);
+}
+/* A batch can stop taking parts, but still owns every prepare already running. */
+void wireSkip(WireBatch &batch)
+{
+    while(batch.next<batch.count) {
+        batch.results[batch.next++]=kIOReturnAborted;
+        ++batch.done;
+    }
+    if(batch.done==batch.count)wireWakeLocked();
+}
 /* Under the lock: one part taken, wired without it, counted done under it again. */
 void wireOne(WireLocked &w,WireBatch *b,bool worker)
 {
+    if(wireCancelled(b->cancel)) {wireSkip(*b);return;}
     const unsigned i=b->next++;
     IOBufferMemoryDescriptor *part=b->parts[i];
 #ifdef ADRENO830_HOST_TEST
@@ -115,7 +135,9 @@ void wireOne(WireLocked &w,WireBatch *b,bool worker)
 #endif
     b->results[i]=r;
     if(worker)__atomic_fetch_add(&native_adreno_wire_stats[5],1u,__ATOMIC_RELAXED);
-    if(++b->done==b->count)wireWakeLocked();
+    ++b->done;
+    if(r!=kIOReturnSuccess)wireSkip(*b);
+    else if(b->done==b->count)wireWakeLocked();
 }
 /* The worker's own priority (P1d): THREAD_PRECEDENCE_POLICY's importance is relative to kernel_task's BASEPRI_KERNEL. */
 uint32_t wireWanted()
@@ -176,12 +198,19 @@ void wireStart(unsigned wanted)
         __atomic_fetch_add(&native_adreno_wire_stats[4],1u,__ATOMIC_RELAXED);
     }
 }
-/* Every part prepared (results[i] each), by the workers and this thread. */
-void wireParts(IOBufferMemoryDescriptor **parts,IOReturn *results,unsigned count,unsigned workers)
+/* Report every part's result, including parts skipped after failure or close. */
+void wireParts(IOBufferMemoryDescriptor **parts,IOReturn *results,unsigned count,unsigned workers,const uint32_t *cancel)
 {
-    if(!workers || !wireReady()) {for(unsigned i=0;i<count;++i)results[i]=parts[i]->prepare();return;}
+    if(!workers || !wireReady()) {
+        bool stop=false;
+        for(unsigned i=0;i<count;++i) {
+            results[i]=stop || wireCancelled(cancel)?kIOReturnAborted:parts[i]->prepare();
+            stop=results[i]!=kIOReturnSuccess;
+        }
+        return;
+    }
     wireStart(workers);
-    WireBatch b={parts,results,count,0,0,nullptr};
+    WireBatch b={parts,results,cancel,count,0,0,nullptr};
     WireLocked w;
     WireBatch **tail=&wireHead;while(*tail)tail=&(*tail)->link;
     *tail=&b;
@@ -551,6 +580,13 @@ IOReturn NativeAdrenoMemory::reservePoolBestEffort(unsigned bits,uint32_t mib,ui
     if(write_combined && !pool.write_combined)native_adreno_pool_wc=(uint32_t)writeCombinePool()|1u<<31;
     return kIOReturnSuccess;
 }
+/* The BO and each published CPU descriptor own a reference. The tier lock
+ * protects the count and makes the last drop and slab giveback one operation. */
+struct NativeAdrenoTierBacking {
+    NativeAdrenoPhysicalSpan *spans;
+    unsigned count;
+    unsigned references;
+};
 namespace {
 constexpr unsigned TierMaxSpans=64;
 struct GpuTier {
@@ -700,21 +736,57 @@ IOReturn NativeAdrenoMemory::allocateTier(size_t bytes,unsigned bits)
     const unsigned count=gpuTier.slabs.alloc(bytes,pieces,TierMaxSpans,UINT64_C(1)<<bits,
         __atomic_load_n(&gpuTier.pool2First,__ATOMIC_ACQUIRE)!=0);
     if (count) {
-        spans_=NativeAdrenoNewMeta(NativeAdrenoPhysicalSpan,count);
-        if (spans_) {
-            span_count_=span_capacity_=count;
-            asPieces(pieces,count,spans_);
-            // The last slab belongs wholly to this BO. Expose only the requested bytes to both VMs.
-            spans_[count-1].bytes=bytes-spans_[count-1].offset;
-            bytes_=bytes;
-            tier_=prepared_=unzeroed_=write_combined_=true;
-            ++gpuTier.allocations;
-            return kIOReturnSuccess;
+        auto *backing=NativeAdrenoNewMeta(NativeAdrenoTierBacking,1);
+        if (backing) {
+            spans_=NativeAdrenoNewMeta(NativeAdrenoPhysicalSpan,count);
+            if (spans_) {
+                span_count_=span_capacity_=count;
+                asPieces(pieces,count,spans_);
+                // The last slab belongs wholly to this BO. Expose only the requested bytes to both VMs.
+                spans_[count-1].bytes=bytes-spans_[count-1].offset;
+                *backing={spans_,count,1};
+                tier_backing_=backing;
+                bytes_=bytes;
+                tier_=prepared_=unzeroed_=write_combined_=true;
+                ++gpuTier.allocations;
+                return kIOReturnSuccess;
+            }
+            NativeAdrenoDeleteMeta(backing,NativeAdrenoTierBacking,1);
         }
         gpuTier.slabs.release(pieces,count);
     }
     ++gpuTier.refusals;
     return kIOReturnNoResources;
+}
+
+NativeAdrenoTierBacking *NativeAdrenoMemory::retainTierBacking() const
+{
+    if (!tier_backing_) return nullptr;
+    TierLocked locked(tierLock);
+    if (tier_backing_->references==UINT32_MAX) return nullptr;
+    ++tier_backing_->references;
+    return tier_backing_;
+}
+
+bool NativeAdrenoMemory::releaseTierBacking(NativeAdrenoTierBacking *backing)
+{
+    if (!backing) return false;
+    {
+        TierLocked locked(tierLock);
+        if (backing->references>1) {
+            --backing->references;
+            return true;
+        }
+        a830tier::Span pieces[TierMaxSpans];
+        for (unsigned i=0;i<backing->count;++i) {
+            const auto &span=backing->spans[i];
+            pieces[i]={span.physical,a830tier::slabBytes(span.bytes)};
+        }
+        if (!gpuTier.slabs.release(pieces,backing->count)) return false;
+    }
+    NativeAdrenoDeleteMeta(backing->spans,NativeAdrenoPhysicalSpan,backing->count);
+    NativeAdrenoDeleteMeta(backing,NativeAdrenoTierBacking,1);
+    return true;
 }
 
 /* A BO from the pool: kIOReturnNoResources when the pool cannot take it (none, too small, no room: counted as fell back when the pool
@@ -806,13 +878,15 @@ IOReturn NativeAdrenoMemory::allocatePooled(size_t bytes,unsigned bits,bool cont
 }
 IOReturn NativeAdrenoMemory::allocate(size_t bytes,unsigned bits,bool contiguous,size_t budget,bool pooled)
 {return allocateBacking(bytes,bits,contiguous,budget,pooled,false,false);}
-IOReturn NativeAdrenoMemory::allocateBacking(size_t bytes,unsigned bits,bool contiguous,size_t budget,bool pooled,bool vm,bool wc)
+IOReturn NativeAdrenoMemory::allocateBacking(size_t bytes,unsigned bits,bool contiguous,size_t budget,bool pooled,bool vm,bool wc,
+    const uint32_t *cancel)
 {
     failure_={"validate",kIOReturnBadArgument};
     if(descriptor_ || parts_ || spans_ || quarantined_)return kIOReturnBusy;
     if(!bytes || (bytes&4095) || !outputWidth(bits) || !budget || budget>NativeAdrenoMemoryMaxBytes)
         return kIOReturnBadArgument;
     if(bytes>budget)return kIOReturnNoResources;
+    if(wireCancelled(cancel)) {failure_={"prepare",kIOReturnAborted};return kIOReturnAborted;}
     NativeAdrenoCpuState cpu{};
     IOReturn status=NativeAdrenoQueryCpu4K(&cpu);if(status!=kIOReturnSuccess) {failure_={"cpu-abi",status};return status;}
     uint64_t limit=UINT64_C(1)<<bits;
@@ -844,7 +918,7 @@ IOReturn NativeAdrenoMemory::allocateBacking(size_t bytes,unsigned bits,bool con
             size_t parts=bytes/NativeAdrenoWirePartMin;
             if(parts>size_t(workers)+1)parts=size_t(workers)+1;
             if(parts>NativeAdrenoWireMaxParts)parts=NativeAdrenoWireMaxParts;
-            if(parts>=2)return allocateParts(bytes,limit,unsigned(parts),wc);
+            if(parts>=2)return allocateParts(bytes,limit,unsigned(parts),wc,cancel);
         } else __atomic_fetch_add(&native_adreno_wire_stats[2],1u,__ATOMIC_RELAXED);
     }
     if(vm) {
@@ -865,6 +939,7 @@ IOReturn NativeAdrenoMemory::allocateBacking(size_t bytes,unsigned bits,bool con
     unmapped_=vm;write_combined_=vm && wc;
     accountBacking(bytes,vm);accounted_=true;
     prepared_=true;bytes_=bytes;mapping_=descriptor_->getBytesNoCopy();
+    if(wireCancelled(cancel)) {failure_={"prepare",kIOReturnAborted};(void)release();return kIOReturnAborted;}
     status=kIOReturnUnsupported;
     failure_.stage="layout";
     if((vm?mapping_!=nullptr:(!mapping_ || ((uintptr_t)mapping_&4095) || bytes>UINTPTR_MAX-(uintptr_t)mapping_)) ||
@@ -1108,14 +1183,12 @@ IOReturn NativeAdrenoMemory::release()
         pooled_=false;prepared_=false;pool_offset_=0;unzeroed_=false;
     }
     if (tier_) {
-        a830tier::Span pieces[TierMaxSpans];
-        for (size_t i=0;i<span_count_;++i)
-            pieces[i]={spans_[i].physical,a830tier::slabBytes(spans_[i].bytes)};
-        TierLocked locked(tierLock);
-        if (!gpuTier.slabs.release(pieces,unsigned(span_count_))) {
+        if (!releaseTierBacking(tier_backing_)) {
             quarantined_=true;
             return kIOReturnIOError;
         }
+        tier_backing_=nullptr;
+        spans_=nullptr;   /* the shared tier backing owns this array */
         tier_=prepared_=unzeroed_=false;
     }
     if(accounted_) {
@@ -1199,7 +1272,7 @@ void NativeAdrenoMemory::releaseParts()
 }
 /* allocateBacking's named-entry path for a large BO: `count` parts on 64 KiB boundaries (the last takes the rest), created here, wired
  * at once (wireParts), walked into spans in order; the CPU view their IOMultiMemoryDescriptor. Any failure gives everything back. */
-IOReturn NativeAdrenoMemory::allocateParts(size_t bytes,uint64_t limit,unsigned count,bool wc)
+IOReturn NativeAdrenoMemory::allocateParts(size_t bytes,uint64_t limit,unsigned count,bool wc,const uint32_t *cancel)
 {
     const uint64_t p0bClock=NativeAdrenoP0bNow();
     failure_={"vm-parts",kIOReturnNoMemory};
@@ -1213,14 +1286,16 @@ IOReturn NativeAdrenoMemory::allocateParts(size_t bytes,uint64_t limit,unsigned 
     if(wc)options|=kIOMapWriteCombineCache;
     IOReturn results[NativeAdrenoWireMaxParts];
     for(unsigned i=0;i<count;++i) {
+        if(wireCancelled(cancel)) {failure_={"prepare",kIOReturnAborted};releaseParts();return kIOReturnAborted;}
         const size_t size=i+1<count?each:bytes-each*(count-1);
         parts_[i]=IOBufferMemoryDescriptor::inTaskWithOptions(nullptr,options,size,4096);
         if(!parts_[i]) {releaseParts();return kIOReturnNoMemory;}
         results[i]=kIOReturnSuccess;
     }
-    wireParts(parts_,results,count,__atomic_load_n(&native_adreno_wire_workers,__ATOMIC_RELAXED));
+    wireParts(parts_,results,count,__atomic_load_n(&native_adreno_wire_workers,__ATOMIC_RELAXED),cancel);
     IOReturn status=kIOReturnSuccess;
     for(unsigned i=0;i<count;++i)if(results[i]!=kIOReturnSuccess && !status)status=results[i];
+    if(!status && wireCancelled(cancel))status=kIOReturnAborted;
     if(status) {
         /* the parts that were wired are completed before they go */
         failure_={"prepare",status};

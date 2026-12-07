@@ -1,0 +1,6 @@
+DBRDISK1 host packer from https://github.com/UniXNU/DarwinBoot, Test/packed_ramdisk.py
+at 8544957e04bdc43e2aac9243764ac16979f15c42 (the DarwinBoot pin in unixnu.lock).
+SHA-256: efb5fac21ae94dcb1aecd47da2b73a7112b487e43692ac6396858552d27a0e48
+SPDX-License-Identifier: BSD-2-Clause-Patent
+LICENSE is the upstream copyright notice, redistribution terms, disclaimer and patent grant.
+The vendored packer is byte-for-byte upstream so seed operations need no checkout.

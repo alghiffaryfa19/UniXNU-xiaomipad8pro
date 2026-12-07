@@ -472,8 +472,8 @@ index c0abfe0..66b34c3 100644
 +	uint8_t pon = 0, misc = 0;
 +	bool pon_ok = piano_pon_apid >= 0 && piano_spmi_read(piano_pon_apid, PIANO_PON_RT_STS, &pon, 1) == 0;
 +	bool usb_ok = piano_typec_apid >= 0 && piano_spmi_read(piano_typec_apid, 0x0b, &misc, 1) == 0;
-+	piano_pm_wake_arm(b, piano_sleep_wake, pon_ok, pon, piano_hall != NULL, piano_hall ? piano_hall[1] : 0,
-+	    piano_kbd_status != NULL, piano_kbd_status ? piano_kbd_status[2] : 0, piano_kbd_status ? piano_kbd_status[3] : 0,
++	piano_pm_wake_arm(b, piano_sleep_wake, piano_pon_apid >= 0, pon_ok, pon, piano_hall != NULL, piano_hall ? piano_hall[1] : 0,
++	    piano_kbd_status != NULL, piano_kbd_status ? piano_kbd_status[2] : 0,
 +	    usb_ok, misc);
 +}
 +

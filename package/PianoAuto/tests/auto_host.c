@@ -389,6 +389,12 @@ static void test_interrupted_rotation(void)
     CHECK(at(1600).apply == -1);
     par_observed(&a, 0, 1700);
     CHECK(at(1700).apply == -1 && at(2299).apply == -1 && at(2300).apply == 90);
+    par_applied(&a, 90, 1, 2300);
+    par_observed(&a, -1, 2400);
+    CHECK(a.asked == -1 && par_deadline(&a, 2400, 0) == 0);
+    par_observed(&a, 0, 5000);
+    CHECK(at(5000).apply == -1 && a.unconfirmed == 0 && a.failures == 0);
+    CHECK(at(5600).apply == 90);
 
     c.rot.min_interval_ms = 0;
     par_init(&a, &c);

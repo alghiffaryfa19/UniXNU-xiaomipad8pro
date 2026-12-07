@@ -3,7 +3,7 @@
 address, port 2323, root shell, no password; xiaomipad-8pro-mainline docs/FLASHING.en.md). Telnet option negotiation is refused.
    maint-shell.py 'COMMAND' [TIMEOUT_SECONDS]      prints the output, exits with the command's status
 """
-import os, socket, sys, time, re
+import errno, os, socket, sys, time, re
 # The image's fixed USB-link address (see its docs), kept in ~/.config/piano/env as PIANO_MAINT_HOST=...
 def env_host():
     if os.environ.get('PIANO_MAINT_HOST'): return os.environ['PIANO_MAINT_HOST']
@@ -13,6 +13,18 @@ def env_host():
     sys.exit('PIANO_MAINT_HOST is not set (environment or ~/.config/piano/env)')
 HOST, PORT = env_host(), 2323
 cmd = sys.argv[1]; timeout = float(sys.argv[2]) if len(sys.argv) > 2 else 120
+
+
+def report_error(kind, error, traceback):
+    if isinstance(error, OSError) and (isinstance(error, TimeoutError) or error.errno in (
+            errno.ECONNRESET, errno.ECONNABORTED, errno.ECONNREFUSED, errno.EPIPE,
+            errno.EHOSTUNREACH, errno.ENETDOWN, errno.ENETUNREACH, errno.ETIMEDOUT)):
+        print('maintenance connection unavailable', file=sys.stderr)
+        sys.exit(125)
+    sys.__excepthook__(kind, error, traceback)
+
+
+sys.excepthook = report_error
 s = socket.create_connection((HOST, PORT), timeout=10)
 s.settimeout(0.5)
 buf = b''

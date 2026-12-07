@@ -53,11 +53,12 @@ static CFRunLoopTimerRef gTimer;
 static id<PianoDisplayServicesClient> gClient;
 static struct pbs_state gState;
 static unsigned gSyncs, gTaken, gFailed, gMoves;
-static uint32_t gLastSynced;
+static uint32_t gLastSynced, gSyncGeneration;
 static uint64_t gStartMs, gMatchedMs, gLeaseMs;
 static int gExitStatus;
-static bool gLeaseHeld;
+static bool gLeaseHeld, gGuardedSync;
 static NSString *const kStatusDir = @"/private/var/db/piano-userland/brightness-sync";
+static NSString *gStatusPath;
 
 static uint64_t nowMs(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000; }
 
@@ -78,13 +79,15 @@ static int hasType(io_service_t s, CFStringRef key, CFTypeID type)
 
 // The kext's own properties report readiness: native when it publishes its native implementation, automatic-capable when it publishes
 // piano-backlight-auto-requested (from its first publication, shortly after it registers). The boot arguments still count.
-static int kextReady(io_service_t s)
+enum readiness { notReady, registryReady, bootArgsReady };
+
+static enum readiness kextReady(io_service_t s)
 {
   if (hasType(s, CFSTR("piano-backlight-native-implementation"), CFStringGetTypeID()) &&
-      hasType(s, CFSTR("piano-backlight-auto-requested"), CFBooleanGetTypeID())) return 1;
+      hasType(s, CFSTR("piano-backlight-auto-requested"), CFBooleanGetTypeID())) return registryReady;
   char args[PIANO_BOOT_ARGS_MAX];
   pianoBootArgs(args);
-  return bootArgEnabled(args, "piano-backlight-native") && bootArgEnabled(args, "piano-backlight-auto");
+  return bootArgEnabled(args, "piano-backlight-native") && bootArgEnabled(args, "piano-backlight-auto") ? bootArgsReady : notReady;
 }
 
 static id<PianoDisplayServicesClient> client(void)
@@ -151,19 +154,36 @@ static int flag(io_service_t s, CFStringRef key)
   return on;
 }
 
-static kern_return_t tell(NSString *key, int64_t value)
+static uint32_t syncGeneration(io_service_t s)
 {
-  NSDictionary *d = @{key: @(value)};
+  CFTypeRef v = IORegistryEntryCreateCFProperty(s, CFSTR("piano-backlight-sync-generation"), kCFAllocatorDefault, 0);
+  int64_t generation = 0;
+  const bool ok = v && CFGetTypeID(v) == CFNumberGetTypeID() && !CFNumberIsFloatType((CFNumberRef)v) &&
+                  CFNumberGetValue((CFNumberRef)v, kCFNumberSInt64Type, &generation);
+  if (v) CFRelease(v);
+  return ok && generation > 0 && generation <= UINT32_MAX ? (uint32_t)generation : 0;
+}
+
+static void resetObservation(void)
+{
+  pbs_init(&gState);
+  gLastSynced = 0;
+}
+
+static kern_return_t tell(NSString *key, int64_t value, uint32_t generation)
+{
+  NSDictionary *d = generation && gGuardedSync ? @{key: @(value), @"piano-backlight-sync-generation": @(generation)} : @{key: @(value)};
   return IORegistryEntrySetCFProperties(gBacklight, (__bridge CFDictionaryRef)d);
 }
 
 static void writeStatus(uint32_t panel, int64_t cb, const char *result)
 {
+  if (!gStatusPath) return;
   mkdir("/private/var/db/piano-userland", 0755);
   mkdir(kStatusDir.fileSystemRepresentation, 0755);
   NSString *text = [NSString stringWithFormat:@"syncs=%u taken=%u moves=%u failed=%u last_panel_millinits=%u last_corebrightness_millinits=%lld "
                                                @"last_result=%s policy=sync2\n", gSyncs, gTaken, gMoves, gFailed, panel, cb, result];
-  [text writeToFile:[kStatusDir stringByAppendingPathComponent:@"status"] atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+  [text writeToFile:gStatusPath atomically:YES encoding:NSUTF8StringEncoding error:NULL];
 }
 
 static void arm(double seconds)
@@ -196,43 +216,79 @@ static void evaluate(void)
     arm(1.0);
     return;
   }
+  const uint32_t generation = syncGeneration(gBacklight);
+  if (!generation && gSyncGeneration) {
+    arm(0.1);   // a missing property on a generation-aware driver is not a power boundary
+    return;
+  }
   const uint32_t panel = panelMilliNits(gBacklight);
   const int owned = flag(gBacklight, CFSTR("piano-backlight-auto-requested"));
   const int active = flag(gBacklight, CFSTR("piano-backlight-auto-active")), lit = flag(gBacklight, CFSTR("piano-backlight-lit"));
   const int64_t cb = coreBrightness();
   if (!panel || owned < 0 || active < 0 || lit < 0) {
-    pbs_decide(&gState, nowMs(), 0, 0, 0, 0, cb);
+    arm(1.0);
     return;
   }
   if (cb >= 0 && (!gLeaseMs || nowMs() - gLeaseMs >= kRenewMs)) {   // the lease only while CoreBrightness can be watched
-    const kern_return_t r = tell(@"piano-backlight-managed", kLeaseS);
-    if (!gLeaseMs || r != KERN_SUCCESS) os_log(gLog, "lease %u s: %#x", kLeaseS, r);
+    const kern_return_t r = tell(@"piano-backlight-managed", kLeaseS, 0);
+    if (r == KERN_SUCCESS && !gLeaseHeld) os_log(gLog, "lease %u s: %#x", kLeaseS, r);
+    if (r != KERN_SUCCESS && gLeaseMs) os_log_error(gLog, "lease renewal failed: %#x", r);
     gLeaseMs = r == KERN_SUCCESS ? nowMs() : 0;
     if (r == KERN_SUCCESS) gLeaseHeld = true;
   }
-  if (gLastSynced && cb >= 0 && pbs_matches((uint32_t)cb, gLastSynced)) {   // the last sync was taken
+  if (generation != syncGeneration(gBacklight)) {
+    arm(0.1);
+    return;
+  }
+  if (generation != gSyncGeneration) {
+    gSyncGeneration = generation;
+    gGuardedSync = gGuardedSync || flag(gBacklight, CFSTR("piano-backlight-sync-guarded")) == 1;
+    resetObservation();
+  }
+  if (owned && cb >= 0 && !gLeaseMs) {
+    arm(1.0);
+    return;
+  }
+  if (generation && owned && !lit) return;   // a power boundary has its own generation
+  if (!owned || !lit || cb < 0) gLastSynced = 0;
+  if (gLastSynced && pbs_matches((uint32_t)cb, gLastSynced)) {   // the last sync was taken
     ++gTaken;
     if (gTaken <= 8 || gTaken % 25 == 0) os_log(gLog, "CoreBrightness took %.3f nits (%u syncs, %u taken)", gLastSynced / 1000.0, gSyncs, gTaken);
     writeStatus(panel, cb, "taken");
     gLastSynced = 0;
   }
-  const enum pbs_action action = pbs_decide(&gState, nowMs(), panel, owned, active, lit, cb);
+  struct pbs_state next = gState;
+  const enum pbs_action action = pbs_decide(&next, nowMs(), panel, owned, active, lit, cb);
   if (action == PBS_MOVED) {
+    const kern_return_t told = tell(@"piano-backlight-moved", pbs_fixed((uint32_t)cb), generation);
+    if (told != KERN_SUCCESS) {
+      ++gFailed;
+      writeStatus(panel, cb, "move-refused");
+      arm(0.1);
+      return;
+    }
     ++gMoves;
-    const kern_return_t told = tell(@"piano-backlight-moved", pbs_fixed((uint32_t)cb));
-    os_log(gLog, "move %u: the user set CoreBrightness to %.3f nits while automatic mode owned the panel (%.3f): reported %#x", gMoves,
-           cb / 1000.0, panel / 1000.0, told);
-    if (told != KERN_SUCCESS) ++gFailed;
-    writeStatus(panel, cb, told == KERN_SUCCESS ? "moved" : "move-refused");
+    gLastSynced = 0;
+    if (gMoves <= 8 || gMoves % 25 == 0)
+      os_log(gLog, "move %u: the user set CoreBrightness to %.3f nits while automatic mode owned the panel (%.3f): reported %#x", gMoves,
+             cb / 1000.0, panel / 1000.0, told);
+    writeStatus(panel, cb, "moved");
     arm(1.0);
   } else if (action == PBS_SYNC) {
+    const kern_return_t told = tell(@"piano-backlight-sync", pbs_fixed(panel), generation);
+    // A slider move or an ALS/power update may arrive while the sync is being announced.
+    if (told == KERN_SUCCESS &&
+        (panel != panelMilliNits(gBacklight) || flag(gBacklight, CFSTR("piano-backlight-auto-active")) != 1 ||
+         coreBrightness() != cb || syncGeneration(gBacklight) != generation)) {
+      arm(0.1);
+      return;
+    }
     ++gSyncs;
-    const kern_return_t told = tell(@"piano-backlight-sync", pbs_fixed(panel));
     const BOOL set = told == KERN_SUCCESS && [client() setProperty:@((float)(panel / 1000.0)) withKey:@"DisplayNitsKey"];
     const int64_t after = set ? coreBrightness() : -1;
-    pbs_synced(&gState, set, after);
+    pbs_synced(&next, set, after);
     if (set) gLastSynced = panel; else ++gFailed;
-    if (gSyncs <= 8 || gSyncs % 25 == 0 || !set)
+    if (gSyncs <= 8 || gSyncs % 25 == 0)
       os_log(gLog, "sync %u: CoreBrightness %.3f -> the panel's %.3f nits (automatic): announce %#x, set %d, now %.3f", gSyncs, cb / 1000.0,
              panel / 1000.0, told, set, after / 1000.0);
     writeStatus(panel, after >= 0 ? after : cb, set ? "set" : told != KERN_SUCCESS ? "announce-refused" : "set-refused");
@@ -240,6 +296,7 @@ static void evaluate(void)
   } else if (action == PBS_WAIT) {
     arm(1.0);
   }
+  gState = next;
 }
 
 static void interest(void *refcon, io_service_t service, natural_t type, void *argument)
@@ -298,10 +355,13 @@ static int check(void)
   const int owned = flag(s, CFSTR("piano-backlight-auto-requested"));
   const int active = flag(s, CFSTR("piano-backlight-auto-active")), lit = flag(s, CFSTR("piano-backlight-lit"));
   const int64_t cb = coreBrightness();
+  const enum readiness ready = kextReady(s);
   printf("boot_args=%s\npanel_millinits=%u\nautomatic=%s\nrequested=%s\nmanaged=%s\nlit=%s\ncorebrightness_millinits=%lld\nin_step=%s\n",
-         kextReady(s) ? "yes" : "no", panel, active > 0 ? "yes" : "no", owned > 0 ? "yes" : "no",
+         ready ? "yes" : "no", panel, active > 0 ? "yes" : "no", owned > 0 ? "yes" : "no",
          flag(s, CFSTR("piano-backlight-managed")) > 0 ? "yes" : "no", lit > 0 ? "yes" : "no", cb,
          cb >= 0 && panel && pbs_matches((uint32_t)cb, panel) ? "yes" : "no");
+  printf("ready_source=%s\nsync_generation=%u\n", ready == registryReady ? "registry" : ready == bootArgsReady ? "boot-args" : "none",
+         syncGeneration(s));
   struct pbs_state probe;
   pbs_init(&probe);
   probe.level = panel;
@@ -335,14 +395,17 @@ static void unwatchSignal(dispatch_source_t source, int sig, const struct sigact
 static void releaseLease(void)
 {
   if (!gLeaseHeld) return;
-  const kern_return_t r = tell(@"piano-backlight-managed", 0);
+  const kern_return_t r = tell(@"piano-backlight-managed", 0, 0);
   if (r != KERN_SUCCESS) os_log_error(gLog, "lease release failed: %#x", r);
   gLeaseHeld = false;
 }
 
 static int runDaemon(void)
 {
-  pbs_init(&gState);
+  resetObservation();
+  gSyncGeneration = 0;
+  gGuardedSync = false;
+  gStatusPath = [kStatusDir stringByAppendingPathComponent:@"status"];
   gStartMs = nowMs();
   gExitStatus = 69;
   gPort = IONotificationPortCreate(kIOMainPortDefault);

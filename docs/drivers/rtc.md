@@ -49,7 +49,7 @@ times and logs all want a real date, and there is no network time natively yet.
 | Writable? | no `allow-set-time`: the count is not set, the date is count + the nvmem cell `offset` | same | verified (DT) |
 | Offset cell | `nvram@7100` (`qcom,spmi-sdam`) `rtc-offset@72`, 4 bytes; the same SDAM holds `reboot-reason@48` (k27 0057 writes that byte) | same | verified (DT) |
 | RTC_RW registers | +0x46 EN_CTL (bit 7 = running), +0x48..+0x4b RDATA (count, LE), +0x40 WDATA (never used here); ALARM at 0x6200 | Linux `rtc-pm8xxx.c` pmk8350 register set | inferred (source), needs-boot |
-| Consistent read | 4 bytes, then the low byte again; smaller than the first means a carry ran through: read the 4 again | `rtc-pm8xxx.c:pm8xxx_rtc_read_raw` | inferred (source) |
+| Consistent read | Read 4 bytes, then reread the low byte. A low-byte wrap discards that sample. Each retry is verified, with at most three attempts. | `rtc-pm8xxx.c:pm8xxx_rtc_read_raw`, bounded retry in `PmicRtc.h` | host-tested |
 | Date | count + offset modulo 2^32 (the driver adds them as u32) | `rtc-pm8xxx.c:pm8xxx_rtc_read_time` | inferred (source) |
 | Android's offset | `persist/time/ats_2`, 8 bytes LE milliseconds; UTC = count + ats_2 / 1000 (stock `time_daemon`, measured on piano) | `unixnu-research/Project-SunUEFI/docs/devel/hardware/sleep.md` | verified (theirs) |
 | SDAM cell content | Ubuntu v0.8.0: "the offset is stored in the PMIC ... correct across reboots and Android"; later Ubuntu docs: "the RTC cannot be written", `fake-hwclock` + chrony | `xiaomipad-8pro-mainline/packaging/release/changes/v0.8.0.md`, `docs/AGENT-GUIDE.en.md`, `.../50-piano-no-rtc.conf` | contradictory: needs-boot |

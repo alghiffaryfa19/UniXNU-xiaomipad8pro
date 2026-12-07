@@ -89,4 +89,6 @@ with tempfile.TemporaryDirectory() as tmp:
     assert check(wrong_size) == -2
 print('PASS: production AdtNode finds the generated placeholder and rejects truncated or mis-sized ADTs')
 PY
+patch -f -s -p1 < "$D/firmware/patches/darwinboot-audit/0003-DarwinBoot-audit-the-successful-EFI-map.patch"
+python3 "$D/tooling/firmware/check-darwinboot-efi-map.py" "$W"
 echo "RESULT PASS"

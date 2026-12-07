@@ -7,6 +7,7 @@
 // notifications, NTBs both ways (decoded by this file's own reading of NCM 1.0), the zero-length packet rule and the TX FIFO plan.
 //   c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined -I.. usb_gadget_host.cpp ../UsbIdentity.cpp -o /tmp/usb_gadget_host && /tmp/usb_gadget_host
 #include "Dwc3FakeHal.h"
+#include "UsbIdle.h"
 #include <cassert>
 #include <cstdio>
 #include <cstring>
@@ -19,7 +20,8 @@ using pianousb::test::FakeHal;
 using pianousb::test::setupBytes;
 
 static int failures;
-#define CHECK(c) do { if (!(c)) { std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++failures; } } while (0)
+static unsigned checks;
+#define CHECK(c) do { ++checks; if (!(c)) { std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++failures; } } while (0)
 
 using G = Gadget<FakeHal>;
 static void step(G &g) { while (g.poll()) {} g.pump(); g.tick(); }
@@ -975,10 +977,11 @@ static void wedgeScenarios(bool quiet)
     const size_t wedgedAt = h.cmds.size();
     CHECK(wedgedAt == mark + 1);
     h.tx[0] = "more";
+    h.tx[1] = "still queued";
     h.now += 1500000;
     step(g);
     step(g);
-    CHECK(h.cmds.size() == wedgedAt && g.stats.cmdSkipped >= 1);   // nothing on top of the stuck command
+    CHECK(h.cmds.size() == wedgedAt && h.tx[0] == "more" && h.tx[1] == "still queued");
     const unsigned resets = g.stats.resets, setups = g.stats.setups, links = h.linkEvents;
     uint32_t waited = 0;
     CHECK(g.recover(true, &waited));
@@ -1019,6 +1022,194 @@ static void wedgeScenarios(bool quiet)
   }
   std::printf("EP0 and the controller recovery: the e4 replay, a stale data stage, SETUP_PENDING, chg-fix1's lost SET_ADDRESS, a reset "
               "mid-transfer, a stuck command recovered by the soft reset, a silent wedge\n");
+}
+
+static void attachComposite(FakeHal &h, G &g)
+{
+  h.hostReset();
+  h.devEvent(DEVT_CONNECT_DONE);
+  step(g);
+  controlNoData(h, g, setupBytes(0, 5, 7, 0, 0));
+  controlNoData(h, g, setupBytes(0, 9, 1, 0, 0));
+  controlNoData(h, g, setupBytes(1, 11, 1, 2 * kPorts + 1, 0));
+  CHECK(g.configured() && h.linkUp && g.netLinkUp());
+}
+
+static void busSuspend(unsigned state)
+{
+  FakeHal h;
+  G g{};
+  g.bind(&h, kPorts, kProduct, 0, true);
+  CHECK(g.init() && g.run(10));
+  attachComposite(h, g);
+  const unsigned shellIn = physOf(bulkEp(kPortPipe), true), hidIn = physOf(bulkEp(kPortInput), true);
+  h.netTx.push_back(bytes(484, 50));
+  step(g);
+  CHECK(h.eps[kNetInPhys].active && (h.trb(kNetInPhys, 1)[3] & TRB_HWO));
+  sendSetup(h, g, setupBytes(0x80, 8, 0, 0, 1));
+  CHECK(g.ep0Active() && h.eps[1].active);
+  const auto commands = h.cmds.size();
+  const auto links = h.linkEvents;
+  CHECK(h.rd(DEVTEN) & DEVTEN_WAKEUP);
+  h.tx[kPortPipe] = "shell";
+  h.tx[kPortInput] = "hid";
+  h.netTx.push_back(bytes(80, 51));
+  h.regs[DSTS] = state << 18;
+  h.devEvent(DEVT_LINK_CHANGE, state);
+  h.complete(kNetOutPhys, hostNtb({bytes(64, 52)}, 0));
+  for (unsigned i = 0; i < 3; ++i) {
+    h.now += 5000000;
+    step(g);
+  }
+  CHECK(h.cmds.size() == commands && g.ep0Active() && h.eps[1].active && !g.stats.ep0Timeouts);
+  CHECK(h.eps[kNetInPhys].active && (h.trb(kNetInPhys, 1)[3] & TRB_HWO));
+  CHECK(!h.eps[kNetOutPhys].active && !h.eps[shellIn].active && !h.eps[hidIn].active);
+  CHECK(h.netRx == std::vector<std::string>{bytes(64, 52)} && h.netTx.size() == 1);
+  CHECK(h.linkEvents == links && g.configured() && g.netLinkUp());
+
+  // A live link sample resumes the work even with no link event pending.
+  h.now += 3000000;
+  h.regs[DSTS] = SPEED_HS;
+  step(g);
+  CHECK(h.eps[kNetOutPhys].active && h.eps[shellIn].active && h.eps[hidIn].active);
+  CHECK(h.complete(shellIn) == "shell" && h.complete(hidIn) == "hid");
+  const auto first = h.complete(kNetInPhys);
+  step(g);
+  const auto second = h.complete(kNetInPhys);
+  step(g);
+  std::vector<std::string> frames;
+  unsigned sequence = 99;
+  CHECK(deviceNtb(first, frames, &sequence) && sequence == 0 && frames == std::vector<std::string>{bytes(484, 50)});
+  frames.clear();
+  CHECK(deviceNtb(second, frames, &sequence) && sequence == 1 && frames == std::vector<std::string>{bytes(80, 51)});
+  h.now += 1000000;
+  step(g);
+  CHECK(g.ep0Active() && !g.stats.ep0Timeouts && h.linkEvents == links);
+  ++h.now;
+  step(g);
+  CHECK(!g.ep0Active() && g.stats.ep0Timeouts == 1 && h.trbType(0) == TRBCTL_CONTROL_SETUP);
+  CHECK(controlIn(h, g, setupBytes(0x80, 8, 0, 0, 1)) == std::string(1, '\1'));
+}
+
+static void eventRingRecovery(unsigned invalidCount, bool loanFirst = false)
+{
+  FakeHal h;
+  G g{};
+  g.bind(&h, kPorts, kProduct, 0, true);
+  CHECK(g.init() && g.run(10));
+  CHECK(h.rd(DEVTEN) & DEVTEN_OVERFLOW);
+  attachComposite(h, g);
+  const auto commands = h.cmds.size();
+  const auto connects = g.stats.connects;
+  h.devEvent(DEVT_CONNECT_DONE);   // the unsynchronized ring must not reconfigure EP0
+  if (invalidCount) h.regs[GEVNTCOUNT] = invalidCount;
+  else h.devEvent(DEVT_OVERFLOW);   // the marker can follow a completion it makes invalid
+  if (loanFirst) CHECK(!g.quiesceForHandoff());
+  else step(g);
+  CHECK(g.wedged() && g.stats.wedges == 1 && g.stats.overflows == unsigned(!invalidCount));
+  CHECK(h.rd(GEVNTCOUNT) == (invalidCount & 3) && h.cmds.size() == commands && g.stats.connects == connects);
+  CHECK(!g.quiesceForHandoff() && h.cmds.size() == commands);
+  uint32_t waited = 0;
+  CHECK(g.recover(true, &waited) && !g.wedged() && g.stats.recoveries == 1 && h.softResets == 1);
+  CHECK(!h.rd(GEVNTCOUNT) && g.stats.wedges == 1 && g.stats.overflows == unsigned(!invalidCount));
+  for (unsigned phys = 1; phys < kPhys; ++phys) CHECK(!h.eps[phys].active);
+  attachComposite(h, g);
+  CHECK(h.eps[kNetOutPhys].active && !g.stats.stale);
+}
+
+static void permanentEventFault()
+{
+  FakeHal h;
+  G g{};
+  UsbRecovery recovery;
+  g.bind(&h, kPorts, kProduct, 0, true);
+  CHECK(g.init() && g.run(10));
+  attachComposite(h, g);
+  h.regs[GEVNTCOUNT] = Layout::kEventBytes + 4;
+  h.stuckEventCount = h.stuckSoftReset = true;
+  const auto commands = h.cmds.size();
+  CHECK(g.poll() == 0 && g.wedged());
+  g.abandonSession();
+  CHECK(!g.configured() && !g.netLinkUp() && !h.linkUp);
+  uint32_t waited = 0;
+  for (unsigned pass = 0; pass < 64; ++pass) {
+    CHECK(g.poll() == 0);   // the persistent register must never cause a busy pass
+    if (const uint32_t ms = recovery.waitMs(h.now / 1000, true)) h.udelay(ms * 1000);
+    else {
+      const bool ok = g.recover(true, &waited);
+      CHECK(!ok && waited == 200000);
+      recovery.attempted(h.now / 1000, ok);
+    }
+  }
+  CHECK(h.softResets == 1 && recovery.attempts() == UsbRecovery::kTries && recovery.exhausted() && h.cmds.size() == commands);
+  CHECK(g.wedged() && !g.sleepDisconnect());
+  recovery.clear();   // the sleep park discards the prior session's backoff and budget
+  CHECK(!g.sleepConnect() && !recovery.waitMs(h.now / 1000, true));
+  h.stuckEventCount = h.stuckSoftReset = false;
+  CHECK(g.recover(true, &waited) && !g.wedged());
+  attachComposite(h, g);
+}
+
+static void pauseRecoveryForSleep(unsigned pauseAt)
+{
+  FakeHal h;
+  G g{};
+  g.bind(&h, kPorts, kProduct, 0, true);
+  CHECK(g.init() && g.run(10));
+  attachComposite(h, g);
+  h.devEvent(DEVT_OVERFLOW);
+  CHECK(!g.poll() && g.wedged());
+  unsigned checkpoints = 0;
+  uint32_t waited = 0;
+  CHECK(!g.recover(true, &waited, [&] { return ++checkpoints == pauseAt; }));
+  CHECK(checkpoints == pauseAt && h.softResets == unsigned(pauseAt > 1));
+  CHECK(g.wedged() && !h.linkUp && !(h.rd(DCTL) & DCTL_RUN_STOP));
+  CHECK(!g.sleepDisconnect() && !g.sleepConnect());
+  CHECK(g.recover(true, &waited) && !g.wedged());
+  attachComposite(h, g);
+}
+
+static void ncmStartFailure(unsigned rejections, bool timeout)
+{
+  FakeHal h;
+  G g{};
+  g.bind(&h, kPorts, kProduct, 0, true);
+  CHECK(g.init() && g.run(10));
+  attachComposite(h, g);
+  if (timeout) h.timeoutNextStartPhys = kNetInPhys;
+  else {
+    h.rejectNextStartPhys = kNetInPhys;
+    h.rejectStartCount = rejections;
+  }
+  h.netTx.push_back(bytes(484, 54));
+  step(g);
+  const bool sent = !timeout && rejections == 1;
+  CHECK(h.count(CMD_STARTTRANSFER, kNetInPhys) == (timeout ? 1u : 2u));
+  CHECK(g.stats.startErrors == rejections && g.stats.cmdTimeouts == unsigned(timeout));
+  CHECK(h.netTx.empty() && h.eps[kNetInPhys].active == sent && g.wedged() == timeout);
+  CHECK(g.netStats.txNtbs == unsigned(sent) && g.netStats.txFrames == unsigned(sent) && g.netStats.zlps == unsigned(sent));
+  CHECK(g.netStats.txStartDrops == unsigned(!sent) && g.netStats.txBytes == (sent ? 484u : 0u));
+  CHECK(h.count(CMD_ENDTRANSFER, kNetInPhys) == 0);
+  if (timeout) {
+    uint32_t waited = 0;
+    CHECK(g.recover(true, &waited) && !g.wedged());
+    attachComposite(h, g);
+  }
+  unsigned sequence = 99;
+  std::vector<std::string> frames;
+  if (sent) {
+    bool zlp = false;
+    const auto block = h.complete(kNetInPhys, {}, &zlp);
+    CHECK(zlp && deviceNtb(block, frames, &sequence) && sequence == 0 && frames == std::vector<std::string>{bytes(484, 54)});
+    frames.clear();
+  }
+  h.netTx.push_back(bytes(80, 55));
+  step(g);
+  CHECK(h.eps[kNetInPhys].active);
+  const auto block = h.complete(kNetInPhys);
+  CHECK(deviceNtb(block, frames, &sequence) && sequence == unsigned(sent) && frames == std::vector<std::string>{bytes(80, 55)});
+  step(g);
+  CHECK(!h.eps[kNetInPhys].active);
 }
 
 // The core outside the device role (C6: the host role at the takeover): every entry that would touch a device register refuses, and
@@ -1170,12 +1361,25 @@ int main(int argc, char **argv)
   sleepCycle(false, argc < 2);
   sleepCycle(true, argc < 2);
   wedgeScenarios(argc < 2);
+  busSuspend(3);
+  busSuspend(5);
+  eventRingRecovery(0);
+  eventRingRecovery(Layout::kEventBytes + 4);
+  eventRingRecovery(7);
+  eventRingRecovery(0, true);
+  eventRingRecovery(1, true);
+  permanentEventFault();
+  for (unsigned checkpoint = 1; checkpoint <= 3; ++checkpoint) pauseRecoveryForSleep(checkpoint);
+  ncmStartFailure(1, false);
+  ncmStartFailure(2, false);
+  ncmStartFailure(1, true);
+  std::puts("Host suspend/resume, event-ring recovery and NCM IN start faults: 14 scenarios");
   goldenDescriptors();
   unitIdentityTests(argc < 2);
   scenario(2, false, argc < 2);
   scenario(3, false, argc < 2);
   scenario(2, true, argc < 2);
   scenario(3, true, argc < 2);
-  std::printf("%s: %d failure(s)\n", failures ? "FAILED" : "ok", failures);
+  std::printf("%s: %u checks, %d failure(s)\n", failures ? "FAILED" : "ok", checks, failures);
   return failures ? 1 : 0;
 }

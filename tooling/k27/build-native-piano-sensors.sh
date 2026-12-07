@@ -5,12 +5,13 @@
 # guard, the policies, the client and the streams against a simulated hub, the pack loader on an mtools FAT32 image, the kernel's
 # no-FP/no-libc compile; then PianoAuto's, whose stream code is linked in), the copies checked against their originals, then the
 # objects in out/native-kexts/PianoSensors for tooling/k27/kext/PianoSensors.json. Inert without the boot argument piano-sensors
-# (docs/drivers/sensors.md). No pack, registry or vendor file is in the build: level 2 reads the owner's pack from the ESP at run time.
+# (docs/drivers/sensors.md). No pack, registry or vendor files are in the build. At runtime PianoSensors reads a pack from the addon
+# or ESP and, with piano-sensors-persist=1, preloads the registry using the read-only NativeUfs partition API.
 #   environment: PIANO_K27_TREE (the k27 tree, read only: its compile recipes), K27_OBJ (default k27-native-obj), CC (host compiler
 #                for the tests, default cc), K27_KERNEL (for the import check; skipped when absent)
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
-. "$D/tooling/k27/k27-tree.sh"; K=$PIANO_K27_TREE
+. "$D/tooling/k27/kext-inputs.sh"; K=$K27_KEXT_TREE
 P=$D/package/PianoSensors; O=$D/out/native-kexts/PianoSensors
 mkdir -p "$O"
 python3 "$P/tests/run-host-tests.py" > "$O/host-tests.log" 2>&1 \
@@ -29,8 +30,11 @@ diff <(tail -n +4 "$P/SmmuStream.h" | sed 's/namespace pianosensors/namespace pi
 python3 "$D/tooling/k27/build-native-kext.py" PianoSensors "$P/PianoSensors.cpp" "$D/tooling/k27/NativeKextGlue.cpp" \
   "$P/SensorsRpc.c" "$P/SensorsArena.c" "$P/SensorsPack.c" "$P/SensorsSsc.c" "$P/SensorsPb.c" "$P/SensorsClient.c" "$P/SensorsGuard.c" \
   "$P/SensorsPolicy.c" "$P/SensorsFixed.c" "$P/SensorsOrient.c" "$P/SensorsLoad.c" "$P/FatVolume.c" "$P/SensorsStream.c" "$P/SensorsAddon.c" \
+  "$P/SensorsExtra.c" \
   "$D/package/PianoAuto/AutoStream.c" "$D/package/PianoAuto/AutoLight.c" -I "$P" -I "$D/package/PianoAuto" \
   --obj "${K27_OBJ:-k27-native-obj}"
+# Leave room on the 16 KiB thread stack for the storage and kernel frames below the optional ext4 preload.
+python3 "$D/tooling/k27/check-kext-stack.py" "$O/PianoSensors.o" __ZN12PianoSensors3runEv --max 10240 --brief >&2
 KERNEL=${K27_KERNEL:-$K/out/k27/kernel-k27-0059-native.macho}
 # PianoPower's client contract (PianoAdspContract.h) and NativeUfs's partition reader come from those kexts (libraries in
 # PianoSensors.json, both linked before PianoSensors in configs/k27-native-kexts.txt), resolved by the KC link.

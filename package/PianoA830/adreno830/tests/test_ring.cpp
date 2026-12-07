@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /* The Gen8 ring over a software CP register peer (ARCHITECTURE 4.9, 4.10, 4.13; PLAN M4, M7, M10, M13 f). No GPU access.
  * host-test: NativeAdrenoRing.cpp */
+#include "../../../include/PianoDisplayProducer.h"
 #include "XnuMemoryFixture.h"
 #include "NativeAdrenoRing.h"
 #include "A830Profile.h"
@@ -373,13 +374,45 @@ int main()
         peer.dropped=1000;
         CHECK(r.submit(one,1,&fence)==kIOReturnTimeout && r.poisoned());   /* the WPTR write failed: recovery */
         peer.dropped=0;
+        pianodisplay::Epoch epoch;
+        pianodisplay::ProducerEpoch producer;
+        producer.change(true,0);
+        const auto sample=[&] {
+            return pianodisplay::Fence{epoch.read(),producer.read(),epoch.readFloor(),r.lastSubmitted(),memptrs[1]};
+        };
+        const auto failed=sample();
+        CHECK(failed.fresh() && !failed.covers(failed));
+        epoch.beginReset();
+        CHECK(!sample().fresh());
         uint32_t last=0;
+        peer.fail_barrier=peer.barriers+1;
+        CHECK(r.recover(&last)==kIOReturnIOError && r.poisoned() && memptrs[1]==1 && last==0);
+        CHECK(r.submit(one,1,&fence)==kIOReturnNotReady);
         CHECK(r.recover(&last)==kIOReturnSuccess && last==3 && !r.poisoned() && r.writeIndex()==0);
         CHECK(memptrs[0]==0 && memptrs[2]==0 && memptrs[1]==3 && memptrs[3]==3 && r.completedFence()==3 && r.outstanding()==0);
         for(uint32_t v:ring)CHECK(v==0);
         uint32_t observed=0;
         CHECK(r.wait(3,&clk,0,&observed)==NativeAdrenoRingFenceComplete);
         CHECK(r.submitFramed(one,1,&fence)==kIOReturnSuccess && fence==4 && op(ring[2])==0x14 && ring[6]==3);
+        // The ring's fabricated completion of fence 3 cannot certify the
+        // failed render or a swap first observed after recovery.
+        epoch.endReset(last);
+        const auto newRender=sample();
+        CHECK(newRender.fresh() && !newRender.covers(failed) && !newRender.covers(newRender));
+        auto fabricated=newRender;
+        fabricated.issued=fabricated.completed=last;
+        CHECK(!fabricated.fresh() && !newRender.covers(fabricated));
+        memptrs[1]=fence;
+        CHECK(sample().covers(newRender));
+
+        producer.change(false,fence);
+        CHECK(!sample().covers(newRender));
+        producer.change(true,fence);
+        CHECK(!sample().fresh());
+        CHECK(r.submitFramed(one,1,&fence)==kIOReturnSuccess && fence==5);
+        const auto fresh=sample();
+        memptrs[1]=fence;
+        CHECK(sample().covers(fresh) && !sample().covers(newRender));
         ++cases;
     }
     /* Stall state: the 22 Gen8 global registers in order, no aperture write; ibBefore finds the indirect buffer. */

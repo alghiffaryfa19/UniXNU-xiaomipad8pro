@@ -8,32 +8,45 @@
 #   tooling/k273/build-k273-image.sh            -> out/k27/kc-k27-native.bin, out/adt/piano-k27.adt, out/ram, out/ram-dump
 #
 # Environment (defaults in this checkout's out/):
-#   K273_TREE    the 27.3 line's k27 tree (tooling/k273/prepare-k27-tree.sh: a clone of PIANO_K27_TREE with patches/k273-kc and the
-#                27.3 segment addresses, its kernel relinked): out/k273/k27-tree
-#   K273_KERNEL  the relinked kernel (default the newest $K273_TREE/out/k27/kernel-k273-*-native.macho)
+#   K27_BUILD_ROOT   standalone build root used by prepare-k27-tree.sh (default out/kernel-build)
+#   K273_KERNEL      override the relinked kernel, with K27_RECIPE_DIR for the matching compile recipes
+#   K273_TREE        deprecated override selecting a prebuilt legacy relink checkout
 #   K273_INPUTS  the IPSW-derived inputs (tooling/k273/ipsw-members.py, decompress-kernelcache.py, make-*.sh): out/inputs/k273
+#   K273_KC      path to the pinned 27.3 collection (default $K273_INPUTS/kc/kc273-mac17j.bin)
 #   K273_ROOT    k273 (default): the 27.3 root image on linux_data (native-ufs-root-part=linux_data), its seed and trust cache from
 #                $K273_INPUTS/root; k27: the installed 27.0.1 root on linux_rootfs with its seed and trust cache (out/inputs), to
 #                test the 27.3 collection and identity without the 27.3 root
 #   K273_ROOT_PART  with K273_ROOT=k273: the partition NativeUfs takes that root from, linux_data (default, the first 27.3 line's
-#                and a second unit's first write: Ubuntu's root stays) or linux_rootfs (the whole-disk layout, persistent-boot.md §13.8)
+#                and a second unit's first write: Ubuntu's root stays), linux_rootfs (the whole-disk layout), or macos_root
+#                (Phase A, with data-store-part=macos_data). A persistent RAM build also needs the bound data-store-lba in PIANO_EXTRA_ARGS.
 # The rest is build-native-image.sh's (PIANO_GPU, PIANO_EXTRA_ARGS, PIANO_RESET_AFTER, ...). The Data disk is volatile
 # (PIANO_DATA_PERSIST=0) unless set: no 27.3 image opens the owner's store.
 # This writes the same out/ paths as the 27.0.1 line's builds: run it in its own checkout (worktree), or copy the results away
 # (out/ram-NAME) before the next build of the other line.
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd); cd "$D"
-T=${K273_TREE:-$D/out/k273/k27-tree}
 I=${K273_INPUTS:-$D/out/inputs/k273}
-[ -f "$T/k27/kc-build273-piano.py" ] || { echo "no 27.3 k27 tree at $T: tooling/k273/prepare-k27-tree.sh" >&2; exit 1; }
-[ -f "$I/kc/kc273-mac17j.bin" ] || { echo "no $I/kc/kc273-mac17j.bin: tooling/k273/decompress-kernelcache.py" >&2; exit 1; }
-# Turnip's Mesa tree sits next to the configured k27 tree (tooling/metal/build-turnip-a830.sh's default), not next to the clone.
-export TURNIP_K27_TREE=${TURNIP_K27_TREE:-$(. "$D/tooling/k27/k27-tree.sh"; echo "$PIANO_K27_TREE")}
-export TURNIP_TREE=${TURNIP_TREE:-$(dirname "$TURNIP_K27_TREE")/UniXNU-turnip}
-export PIANO_K27_TREE=$T
-export K27_KERNEL=${K273_KERNEL:-$(ls -t "$T"/out/k27/kernel-k273-*-native.macho | head -1)}
-export KC_BASE=$I/kc/kc273-mac17j.bin
-export KC_BUILDER=k27/kc-build273-piano.py
+KC=${K273_KC:-$I/kc/kc273-mac17j.bin}
+[ -f "$KC" ] || { echo "no $KC: tooling/k273/decompress-kernelcache.py" >&2; exit 1; }
+if [ -n "${K273_TREE:-}" ] && [ -z "${K27_RECIPE_DIR:-${K27_BUILD_ROOT:-}}" ]; then
+  export PIANO_K27_TREE=$K273_TREE
+  # Preserve the legacy newest-kernel default without a pipe that can fail on SIGPIPE.
+  if [ -n "${K273_KERNEL:-}" ]; then
+    K27_KERNEL=$K273_KERNEL
+  else
+    legacy_kernels=$(ls -t "$K273_TREE"/out/k27/kernel-k273-*-native.macho)
+    K27_KERNEL=${legacy_kernels%%$'\n'*}
+  fi
+  export K27_KERNEL
+else
+  export K27_BUILD_ROOT=${K27_BUILD_ROOT:-$D/out/kernel-build}
+  K27_KERNEL=${K273_KERNEL:-$(bash tooling/k273/prepare-k27-tree.sh --kernel-path)}
+  export K27_KERNEL K27_RECIPE_DIR=${K27_RECIPE_DIR:-$(dirname "$K27_KERNEL")}
+  export IOMFB_ABI_REFERENCE_KC=${IOMFB_ABI_REFERENCE_KC:-${K27_KC:-$D/out/inputs/k27/kc27.bin}}
+fi
+[ -f "$K27_KERNEL" ] || { echo "no $K27_KERNEL: tooling/k273/prepare-k27-tree.sh" >&2; exit 1; }
+export KC_BASE=$KC
+export KC_LINE=k273
 export KC_COMPACT_LINKEDIT=${KC_COMPACT_LINKEDIT:-1}
 export PIANO_ADT_IDENTITY=configs/k273-adt.toml
 export PIANO_VMM_PRESENT=${PIANO_VMM_PRESENT:-0}
@@ -47,7 +60,17 @@ case ${K273_ROOT:-k273} in
     export PIANO_ROOT_VOLUME_UUID=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["os_volume_uuid"])' "$R/root.json")
     export PIANO_SYSTEMOS_UUID=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["systemos_volume_uuid"])' "$R/root.json")
     export PIANO_BASE_SEED=$R/scratch-data.img PIANO_BASE_TRUST=$R/kernel.macho.trustcache
-    case ${K273_ROOT_PART:=linux_data} in linux_data|linux_rootfs) ;; *) echo "K273_ROOT_PART must be linux_data or linux_rootfs" >&2; exit 2 ;; esac
+    case ${K273_ROOT_PART:=linux_data} in
+      linux_data|linux_rootfs) ;;
+      macos_root)
+        case " ${PIANO_EXTRA_ARGS:-} " in
+          *" data-store-part=macos_data "*) ;;
+          *" data-store-part="*) echo "macos_root requires data-store-part=macos_data" >&2; exit 2 ;;
+          *) export PIANO_EXTRA_ARGS="data-store-part=macos_data ${PIANO_EXTRA_ARGS:-}" ;;
+        esac
+        ;;
+      *) echo "K273_ROOT_PART must be linux_data, linux_rootfs or macos_root" >&2; exit 2 ;;
+    esac
     export PIANO_EXTRA_ARGS="native-ufs-root-part=$K273_ROOT_PART ${PIANO_EXTRA_ARGS:-}"
     ;;
   k27)
@@ -56,6 +79,6 @@ case ${K273_ROOT:-k273} in
     ;;
   *) echo "K273_ROOT must be k273 or k27" >&2; exit 2 ;;
 esac
-echo "27.3 line: tree $T, kernel $(basename "$K27_KERNEL"), root ${K273_ROOT:-k273} (OS $PIANO_ROOT_VOLUME_UUID, SystemOS $PIANO_SYSTEMOS_UUID)" >&2
+echo "27.3 line: kernel $(basename "$K27_KERNEL"), root ${K273_ROOT:-k273} (OS $PIANO_ROOT_VOLUME_UUID, SystemOS $PIANO_SYSTEMOS_UUID)" >&2
 mkdir -p out/k27
 exec bash tooling/k27/build-native-image.sh

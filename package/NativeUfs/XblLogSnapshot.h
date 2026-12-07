@@ -89,7 +89,7 @@ static void captureXblLog ()
   gXblSnapshot = snapshot;
   gXblOid.oid_parent = &sysctl__machdep_children;
   gXblOid.oid_number = OID_AUTO;
-  gXblOid.oid_kind = CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2;
+  gXblOid.oid_kind = static_cast<int> (CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2);
   gXblOid.oid_name = "native_xbl_sc_logs";
   gXblOid.oid_handler = xblSnapshotSysctl;
   gXblOid.oid_fmt = "S,xbl_sc_logs";

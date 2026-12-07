@@ -1,0 +1,172 @@
+diff --git a/package/UniXNUPkg/Library/UniXNULib/Internal.h b/package/UniXNUPkg/Library/UniXNULib/Internal.h
+--- a/package/UniXNUPkg/Library/UniXNULib/Internal.h
++++ b/package/UniXNUPkg/Library/UniXNULib/Internal.h
+@@ -595,6 +595,11 @@ UniXNUPickerMenuRun (
+   OUT    UINTN          *Selected
+   );
+ 
++VOID
++UniXNUPickerShutdown (
++  VOID
++  );
++
+ UINTN
+ UniXNUMenuRun (
+   IN UNIXNU_UI      *Ui,
+diff --git a/package/UniXNUPkg/Library/UniXNULib/Main.c b/package/UniXNUPkg/Library/UniXNULib/Main.c
+--- a/package/UniXNUPkg/Library/UniXNULib/Main.c
++++ b/package/UniXNUPkg/Library/UniXNULib/Main.c
+@@ -164,6 +164,7 @@ UniXNURun (
+ 
+     Status = UniXNUBootEntry (ImageHandle, &Config, &BootCopy);
+     if ((Entry->Type == UniXNUEntryAction) && (Entry->Action == UniXNUActionExit)) {
++      UniXNUPickerShutdown ();
+       return EFI_SUCCESS;
+     }
+ 
+diff --git a/package/UniXNUPkg/Library/UniXNULib/Menu.c b/package/UniXNUPkg/Library/UniXNULib/Menu.c
+--- a/package/UniXNUPkg/Library/UniXNULib/Menu.c
++++ b/package/UniXNUPkg/Library/UniXNULib/Menu.c
+@@ -12,6 +12,7 @@
+ **/
+ 
+ #include "Internal.h"
++#include "PianoPicker/pogo_uefi_platform.h"
+ #include "PianoPicker/uefi_picker_disk_detect.h"
+ #include "PianoPicker/uefi_picker_glue.h"
+ 
+@@ -63,6 +64,16 @@ CountInputDevices (
+ // Bind tiles to real entries so launch, confirmation, Tools and return
+ // handling all go through Main.c. Escape exposes the complete config menu.
+ //
++STATIC struct pogo_uefi_session  mPogoSession;
++
++VOID
++UniXNUPickerShutdown (
++  VOID
++  )
++{
++  pogo_uefi_session_shutdown (&mPogoSession);
++}
++
+ BOOLEAN
+ UniXNUPickerMenuRun (
+   IN     UNIXNU_UI      *Ui,
+@@ -71,17 +82,19 @@ UniXNUPickerMenuRun (
+   OUT    UINTN          *Selected
+   )
+ {
+-  UINTN                Targets[PICKER_RESTART + 1];
+-  UINTN                Index;
+-  unsigned             Available;
+-  unsigned             Options;
+-  unsigned             Bound;
+-  INTN                 Seconds;
+-  enum picker_item     Preferred;
+-  enum picker_item     Default;
+-  enum picker_action   Action;
+-  EFI_STATUS           Status;
+-  UNIXNU_ENTRY         *Entry;
++  UINTN                       Targets[PICKER_RESTART + 1];
++  UINTN                       Index;
++  unsigned                    Available;
++  unsigned                    Options;
++  unsigned                    Bound;
++  INTN                        Seconds;
++  enum picker_item            Preferred;
++  enum picker_item            Default;
++  enum picker_action          Action;
++  enum pogo_uefi_prep_status  PogoPrep;
++  struct pogo_sm8750_backend  *PogoBackend;
++  EFI_STATUS                  Status;
++  UNIXNU_ENTRY                *Entry;
+ 
+   if ((Ui->Mode != UniXNUUiGraphics) || (Ui->Notice[0] != L'\0') ||
+       (Config->Error[0] != '\0') ||
+@@ -148,11 +161,25 @@ UniXNUPickerMenuRun (
+     }
+   }
+ 
++  PogoPrep = pogo_uefi_session_prepare (&mPogoSession, Config->Volume);
++  UniXNULog (
++    "picker: pogo %a (%a)",
++    (PogoPrep == POGO_UEFI_PREP_READY) ? "ready" :
++    (PogoPrep == POGO_UEFI_PREP_FALLBACK) ? "fallback" : "stop-failed",
++    (mPogoSession.reason != NULL) ? mPogoSession.reason : "?"
++    );
++  if (PogoPrep == POGO_UEFI_PREP_STOP_FAILED) {
++    *Countdown = FALSE;
++    UnicodeSPrint (Ui->Notice, sizeof (Ui->Notice), L"Pogo keyboard teardown failed");
++    return FALSE;
++  }
++
+   // An unattended boot uses the existing headless timeout for verified targets.
+   // Keep a confirmation entry and the Options-only picker interactive.
+   if ((Seconds < 0) && (Default != PICKER_OPTIONS) &&
+       (Config->Entries[Targets[PICKER_BOOT_MACOS + Default]].Confirm == NULL) &&
+-      (CountInputDevices () == 0))
++      (CountInputDevices () == 0) &&
++      (PogoPrep != POGO_UEFI_PREP_READY))
+   {
+     Seconds = Config->FallbackTimeout;
+   }
+@@ -163,14 +190,23 @@ UniXNUPickerMenuRun (
+ #else
+   UniXNULog ("picker: neutral sprites");
+ #endif
+-  Status = uefi_picker_run (
+-             Ui->Gop,
+-             Preferred,
+-             Available,
+-             Options,
+-             (UINT32)(Seconds > 0 ? MIN (Seconds, PICKER_MAX_COUNTDOWN_MS / 1000) * 1000 : 0),
+-             &Action
+-             );
++  PogoBackend = (PogoPrep == POGO_UEFI_PREP_READY) ? &mPogoSession.backend : NULL;
++  Status = uefi_picker_run_with_sm8750 (
++             Ui->Gop,
++             Preferred,
++             Available,
++             Options,
++             (UINT32)(Seconds > 0 ? MIN (Seconds, PICKER_MAX_COUNTDOWN_MS / 1000) * 1000 : 0),
++             &Action,
++             PogoBackend
++             );
++  if ((Status == EFI_DEVICE_ERROR) && (mPogoSession.backend.state == POGO_SM8750_STOP_FAILED)) {
++    UniXNULog ("picker: pogo teardown failed; blocking auto-boot");
++    *Countdown = FALSE;
++    UnicodeSPrint (Ui->Notice, sizeof (Ui->Notice), L"Pogo keyboard teardown failed");
++    return FALSE;
++  }
++
+   if (Status == EFI_ABORTED) {
+     *Countdown = FALSE;
+     return FALSE;
+diff --git a/package/UniXNUPkg/Library/UniXNULib/UniXNULib.inf b/package/UniXNUPkg/Library/UniXNULib/UniXNULib.inf
+--- a/package/UniXNUPkg/Library/UniXNULib/UniXNULib.inf
++++ b/package/UniXNUPkg/Library/UniXNULib/UniXNULib.inf
+@@ -35,6 +35,8 @@
+   Slice.c
+   PianoPicker/pogo_sm8750_backend.c
+   PianoPicker/pogo_sm8750_backend.h
++  PianoPicker/pogo_uefi_platform.c
++  PianoPicker/pogo_uefi_platform.h
+   Toml.c
+   Ui.c
+   Volume.c
+@@ -51,6 +53,7 @@
+   DebugLib
+   DevicePathLib
+   FdtLib
++  IoLib
+   MemoryAllocationLib
+   PcdLib
+   PrintLib
+@@ -60,6 +63,7 @@
+   UefiRuntimeServicesTableLib
+ 
+ [Guids]
++  gEfiEventExitBootServicesGuid   ## SOMETIMES_CONSUMES
+   gEfiFileInfoGuid                ## CONSUMES
+   gFdtTableGuid                   ## SOMETIMES_CONSUMES ## SOMETIMES_PRODUCES
+   gLinuxEfiInitrdMediaGuid        ## SOMETIMES_PRODUCES

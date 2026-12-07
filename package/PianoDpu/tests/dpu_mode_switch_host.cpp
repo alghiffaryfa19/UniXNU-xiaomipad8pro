@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Host test of PianoDpu M3 (DpuModeSwitch.h): every directed switch, 100 back-to-back switches, refusals and rollback.
-//   c++ -std=c++20 -Wall -Wextra -Werror -I.. dpu_mode_switch_host.cpp -o /tmp/dpu_mode_switch_host && /tmp/dpu_mode_switch_host
+//   c++ -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -I.. dpu_mode_switch_host.cpp -o /tmp/dpu_mode_switch_host && /tmp/dpu_mode_switch_host
 #include "DpuModeSwitch.h"
 #include "DpuBandwidth.h"
 #include "DpuFlip.h"
@@ -531,6 +531,217 @@ void nightShiftAndCleanEpochs()
   CHECK(invalidations == 3 && replays == 2 && !flipper.cleanEpochs[0].initialized);
 }
 
+struct RuntimeIo : model::Dpu {
+  unsigned largestSleepMs = 0;
+  bool hideTimingWindow = false;
+
+  explicit RuntimeIo(unsigned fetchLines = 67) : model::Dpu(model::modeSwitchFixture())
+  {
+    for (unsigned i = 1; i <= 2; ++i) {
+      intf[i].fetch = regs[intfReg(i, kIntfProgFetch)] = (2310 - fetchLines) * 576 + 1;
+      intf[i].counting = true;
+      regs[intfReg(i, kIntfCountEn)] = 3;
+    }
+  }
+  void sleepMs(uint32_t ms)
+  {
+    if (ms > largestSleepMs) largestSleepMs = ms;
+    model::Dpu::sleepMs(ms);
+  }
+  uint32_t rd(uint64_t address)
+  {
+    const uint32_t value = model::Dpu::rd(address);
+    if (hideTimingWindow && (address == intfReg(1, kIntfLineCount) || address == intfReg(2, kIntfLineCount)))
+      return 2000 + value % 100;
+    return value;
+  }
+};
+
+constexpr m::Options kRuntime{.fixedHz = 120, .runtime = true};
+
+void runtimeRoundTrips()
+{
+  const auto db = refresh::dbWords(kRuntime.db);
+  const uint64_t expectedWrites[] = {
+    kMdp + kTopIntrClear,
+    dsiReg(0, db.mode), dsiReg(0, kDsiTotal), dsiReg(0, db.flush),
+    dsiReg(1, db.mode), dsiReg(1, kDsiTotal), dsiReg(1, db.flush),
+    intfReg(1, kIntfProgFetch), intfReg(1, kIntfVsyncPeriod),
+    intfReg(2, kIntfProgFetch), intfReg(2, kIntfVsyncPeriod),
+    ctlReg(0, kCtlIntfFlush), ctlReg(0, kCtlFlush), dsiReg(0, db.mode), dsiReg(1, db.mode)
+  };
+  for (unsigned fetchLines : {67u, 24u}) {
+    RuntimeIo io(fetchLines);
+    io.intf[1].frames = io.intf[2].frames = UINT32_MAX - 2;
+    unsigned invalidations = 0, replays = 0;
+    for (unsigned trip = 0; trip < 100; ++trip) {
+      for (unsigned hz : {60u, 120u}) {
+        const unsigned oldHz = hz == 60 ? 120 : 60;
+        // Vary entry across the frame, including just after the timing window.
+        io.delayUs((trip * 379) % (1000000 / oldHz));
+        const auto start = io.nowUs();
+        io.stores.clear();
+        io.largestSleepMs = 0;
+        auto options = kRuntime;
+        options.previousHz = oldHz;
+        const auto result = m::switchRuntime(io, hz, options, [&] { ++invalidations; }, [&] {
+          ++replays;
+          return m::ColorReplay::verified;
+        });
+        if (result.why)
+          std::printf("runtime %u lines trip %u %u -> %u: %s (restore: %s, rate %llu mHz, elapsed %llu us)\n",
+                      fetchLines, trip, result.from, hz, result.why, result.restoreWhy ? result.restoreWhy : "none",
+                      (unsigned long long)result.rate.milliHz, (unsigned long long)(io.nowUs() - start));
+        CHECK(!result.why && !result.reverted && result.timingTouched);
+        CHECK(!result.counters.sampled && result.rate.lockstep && result.rate.frames[0] == 1 && result.rate.frames[1] == 1);
+        CHECK(result.rate.milliHz > hz * 980 && result.rate.milliHz < hz * 1020);
+        CHECK(io.nowUs() - start <= 2 * (m::frameBudgetUs(oldHz) + m::frameBudgetUs(hz)) + 1200);
+        CHECK(io.largestSleepMs < 18);
+        CHECK(io.stores.size() == sizeof expectedWrites / sizeof expectedWrites[0]);
+        for (size_t i = 0; i < io.stores.size() && i < sizeof expectedWrites / sizeof expectedWrites[0]; ++i)
+          CHECK(io.stores[i].pa == expectedWrites[i]);
+        const unsigned vtotal = hz == 60 ? 4620 : 2310;
+        for (unsigned l = 0; l < 2; ++l) {
+          CHECK(io.intf[l + 1].fetch == (vtotal - fetchLines) * 576 + 1 && io.intf[l + 1].cur == vtotal * 576);
+          CHECK(io.dsi[l].total == ((vtotal - 1) << 16 | 575) && !io.dsi[l].db && !io.dsi[l].armed);
+        }
+        CHECK(!io.ctlFlush && io.dcs.empty() && io.bandwidthVotes.empty() && !io.modeUnderruns());
+      }
+    }
+    CHECK(io.glitches == 0 && io.refused.empty() && invalidations == 200 && replays == 200);
+  }
+}
+
+void runtimeRefusalsAndRollback()
+{
+  const auto unexpected = [] { CHECK(false); };
+  RuntimeIo io;
+  constexpr m::Options fixed120{.fixedHz = 120};
+  CHECK(m::switchTo(io, 60, fixed120, unexpected, unexpected).why && io.stores.empty());
+  for (unsigned hz : {0u, 90u, 144u, UINT32_MAX})
+    CHECK(m::switchTo(io, hz, kRuntime, unexpected, unexpected).why && io.stores.empty());
+  const auto start = io.nowUs();
+  CHECK(!m::switchTo(io, 120, kRuntime, unexpected, unexpected).why && io.stores.empty() && io.nowUs() - start < 200);
+  auto sleeping = kRuntime;
+  sleeping.panelUnavailable = true;
+  CHECK(m::switchTo(io, 60, sleeping, unexpected, unexpected).why && io.stores.empty());
+  io.ctlFlush = kFlushIntf;
+  const auto busy = m::switchTo(io, 60, kRuntime, unexpected, unexpected);
+  CHECK(busy.pendingFlush == kFlushIntf && io.stores.empty());
+
+  io = RuntimeIo{};
+  io.hideTimingWindow = true;
+  const auto timedOut = m::switchTo(io, 60, kRuntime, unexpected, unexpected);
+  CHECK(timedOut.why && timedOut.timedOut && !timedOut.timingTouched && !timedOut.reverted);
+  CHECK(io.stores.empty() && io.nowUs() <= m::frameBudgetUs(120) + 200 && io.largestSleepMs < 18);
+
+  for (unsigned fault = 0; fault < 4; ++fault) {
+    io = RuntimeIo{};
+    if (fault == 0) {
+      io.dropStore = dsiReg(1, kDsiTotal);
+      io.dropValue = 0x120b023f;
+      io.dropCount = 1;
+    } else if (fault == 1) {
+      io.dsiTimingDelay[1] = 1;
+    } else if (fault == 2) {
+      io.timingFlushDelay = 1;
+    } else {
+      io.flushStuck = true;
+    }
+    unsigned invalidations = 0, replays = 0;
+    io.handleUnderrunIrq = true;
+    const auto failure = m::switchRuntime(io, 60, kRuntime, [&] { ++invalidations; }, [&] {
+      ++replays;
+      return m::ColorReplay::verified;
+    });
+    CHECK(failure.why && failure.timingTouched && failure.reverted && invalidations == 1);
+    CHECK(io.nowUs() < 8 * m::frameBudgetUs(60) && io.largestSleepMs < 18);
+    if (fault == 3) {
+      CHECK(failure.restoreWhy && replays == 0);
+    } else {
+      CHECK(!failure.restoreWhy && replays == 1);
+      CHECK(failure.restoreTransitionUnderruns && !io.modeUnderruns());
+      checkMode(io, 120);
+    }
+    CHECK(io.dcs.empty() && io.bandwidthVotes.empty());
+  }
+}
+
+void runtimeSettlesPendingFlush()
+{
+  auto options = kRuntime;
+  options.previousHz = 120;
+  for (bool stuck : {false, true}) {
+    RuntimeIo io;
+    io.ctlFlush = kFlushDspp;  // the previous color transaction still owns this frame
+    io.flushStuck = stuck;
+    unsigned invalidations = 0;
+    const auto result = m::switchRuntime(io, 60, options, [&] { ++invalidations; }, m::noColorReplay);
+    if (stuck) {
+      CHECK(m::outcome(result) == m::ModeOutcome::unverified);
+      CHECK(result.pendingFlush == kFlushDspp && !invalidations && io.stores.empty());
+      CHECK(io.nowUs() < m::frameBudgetUs(120) + 1200);
+    } else {
+      CHECK(m::outcome(result) == m::ModeOutcome::committed && invalidations == 1);
+      CHECK(!io.ctlFlush && io.stores.front().ns >= 8000000);
+      checkMode(io, 60);
+    }
+  }
+  RuntimeIo drifted;
+  options.previousHz = 60;
+  const auto result = m::switchRuntime(drifted, 120, options, [] { CHECK(false); }, m::noColorReplay);
+  CHECK(m::outcome(result) == m::ModeOutcome::unverified && result.from == 120 && drifted.stores.empty());
+}
+
+void runtimePccProof()
+{
+  auto options = kRuntime;
+  options.previousHz = 120;
+  enum class Fault { none, replay, restorePcc, pendingPcc, pccAfterTimingRollback };
+  for (Fault fault : {Fault::none, Fault::replay, Fault::restorePcc, Fault::pendingPcc, Fault::pccAfterTimingRollback}) {
+    RuntimeIo io;
+    pcc::PanelPcc base;
+    auto path = readPath(io);
+    CHECK(pcc::capturePanelPcc(io, path, base));
+    pcc::NightShift warm;
+    warm.setCorrection(pcc::kOne / 2);
+    const auto last = pcc::nightShiftPrograms(base, warm);
+    CHECK(pcc::applyPrograms(io, path, last.dspp).ok);
+    io.resetPccOnTimingChange = true;
+    if (fault == Fault::pccAfterTimingRollback) {
+      io.dropStore = dsiReg(1, kDsiTotal);
+      io.dropValue = 0x120b023f;
+      io.dropCount = 1;
+    }
+    unsigned invalidations = 0, replays = 0;
+    const auto result = m::switchRuntime(io, 60, options, [&] { ++invalidations; }, [&] {
+      if (++replays == 1) {
+        if (fault == Fault::pendingPcc) {
+          io.flushStuck = true;
+        } else if (fault != Fault::none) {
+          io.dropStore = pccReg(1, kPccCoef[2][2]);
+          io.dropValue = last.dspp[1].words.w[2][2];
+          io.dropCount = fault == Fault::replay ? 1 : 2;
+        }
+      }
+      return m::replayModePcc(io, readPath(io), last, m::frameBudgetUs(60));
+    });
+    CHECK(invalidations == 1);
+    if (fault == Fault::none || fault == Fault::replay) {
+      CHECK(m::outcome(result) == (fault == Fault::none ? m::ModeOutcome::committed : m::ModeOutcome::rolledBack));
+      CHECK(replays == (fault == Fault::none ? 1u : 2u) && !io.ctlFlush);
+      checkMode(io, fault == Fault::none ? 60 : 120);
+      pcc::PanelPcc active;
+      CHECK(pcc::capturePanelPcc(io, readPath(io), active) && pcc::same(active, last));
+    } else {
+      CHECK(m::outcome(result) == m::ModeOutcome::unverified && result.restoreWhy && replays == 1);
+      CHECK(result.reverted == (fault == Fault::pccAfterTimingRollback));
+      if (fault == Fault::pendingPcc) CHECK(io.ctlFlush == kFlushDspp);
+    }
+    CHECK(io.dcs.empty() && io.bandwidthVotes.empty());
+  }
+}
+
 }  // namespace
 
 int main()
@@ -546,6 +757,10 @@ int main()
   fixed144Boot();
   sleepAndFetch();
   nightShiftAndCleanEpochs();
+  runtimeRoundTrips();
+  runtimeRefusalsAndRollback();
+  runtimeSettlesPendingFlush();
+  runtimePccProof();
   std::printf("PianoDpu M3 mode switch: %u checks, %u failures\n", checks, failures);
   return failures != 0;
 }

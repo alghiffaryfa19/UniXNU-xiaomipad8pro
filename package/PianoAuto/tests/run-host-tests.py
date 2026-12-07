@@ -9,8 +9,8 @@
            from its own package, unchanged
   ambient  tests/ambient_host.cpp: AmbientBacklight.h (PianoBacklight's automatic mode) against PianoBacklight's own Ktz8866.h step
            ladder (included read only) and end to end from lux through AutoLight.c
-  daemon   daemon/piano-rotated.m compiles for arm64 macOS and runs with synthetic boot args and displays on a Mac with xcrun
-           shell boot-argument reader tested with a stub sysctl
+  daemon   daemon/piano-rotated.m compiles for arm64 macOS and runs with synthetic boot args, preferences, display and cover
+           LaunchAgent exit/restart settings and the shell boot-argument reader with a stub sysctl
   kernel   every part a kernel driver includes compiles freestanding with AArch64 general registers only (no C library, no floating
            point): AutoStream.c, AutoLight.c, TouchRotation.h in C and C++, AmbientBacklight.h in C++ (no exceptions, no RTTI),
            AutoRotate.c (portable, though only piano-rotated uses it)
@@ -18,6 +18,7 @@
 Synthetic inputs only; nothing here talks to a display, a sensor or a driver."""
 import argparse
 import os
+import plistlib
 import subprocess
 import sys
 import tempfile
@@ -68,6 +69,13 @@ def ambient_tests(out):
 
 
 def daemon_check(out):
+    with (PKG / 'daemon/com.unixnu.piano-rotated.plist').open('rb') as f:
+        job = plistlib.load(f)
+    assert job['Label'] == 'com.unixnu.piano-rotated'
+    assert job['ProgramArguments'] == ['/usr/local/libexec/piano-rotated']
+    assert set(job['LimitLoadToSessionType']) == {'LoginWindow', 'Aqua'}
+    assert job['RunAtLoad'] is True and job['KeepAlive'] == {'SuccessfulExit': False}
+    print('PASS LaunchAgent: runs at load and only restarts after failure')
     if sys.platform != 'darwin' or subprocess.run(['xcrun', '--show-sdk-path'], capture_output=True).returncode:
         print('SKIP daemon: macOS SDK unavailable')
         return

@@ -1,0 +1,9 @@
+diff --git a/ArmDTPlatform.cpp b/ArmDTPlatform.cpp
+--- a/ArmDTPlatform.cpp
++++ b/ArmDTPlatform.cpp
+@@ -54,4 +54,4 @@
+ const char *ArmDTPlatform::excludeList (void)
+ {
+-  return "()";
++  return "('options')";
+ }

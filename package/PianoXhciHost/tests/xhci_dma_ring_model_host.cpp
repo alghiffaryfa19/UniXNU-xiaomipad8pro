@@ -338,8 +338,11 @@ struct Controller {
     }
     if (resetAt <= elapsed) {
       command &= ~kUsbCmdHcrst;
+      registers[kAt.op + kOpConfig] = 0;
+      registers[kAt.rt + kRtIr0 + kIrIman] = 0;
+      registers[kAt.rt + kRtIr0 + kIrErstsz] = 0;
       for (const auto offset : kPointerRegs) {
-        if (fault != Fault::stalePointer || offset != kCrcr) {
+        if (fault != Fault::stalePointer || offset != kDcbaap) {
           registers.at(offset) = 0;
           registers.at(offset + 4) = 0;
         }
@@ -436,7 +439,7 @@ void testLoanReturn()
     {Fault::halt,       100000, 1, 0, false, false},
     {Fault::reset,     1001200, 1, 1, false, false},
     {Fault::postCnr,   1002200, 1, 1, false, true},
-    {Fault::stalePointer, 6200, 1, 1, true,  false},
+    {Fault::stalePointer, 6200, 1, 1, false, false},
   };
   for (const auto &s : cases) {
     Controller c(s.fault);

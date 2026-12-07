@@ -111,7 +111,7 @@ free=$(df -k "$PIANO_BACKUP_DIR" | awk 'NR==2 {print $4}')
 need=$(json "$ROOT_JSON" 'sum(w["size"] for w in d["windows"]) // 1024 + (1 << 20)')   # KiB: both windows + 1 GiB
 [ "${free:-0}" -ge "$need" ] || refuse "PIANO_BACKUP_DIR has $(( ${free:-0} / 1024 / 1024 )) GiB free, the capture needs $(( need / 1024 / 1024 )) GiB"
 NEED=$(pool_gate_args) || refuse 'set POOL_BASE_GATE_SPEC and POOL_PROFILE_ARGS for the verified base'
-say "  base: $BASE_IMG ${BASE_SHA:0:16}; root image record $ROOT_JSON; profile $POOL_PROFILE_ARGS"
+say "  base: $BASE_IMG ${BASE_SHA:0:16}; root image record $ROOT_JSON; gate args $NEED"
 python3 "$MAINT" --session "$MSESSION.dry" --esp "$BASE_IMG" --root-json "$ROOT_JSON" --dry-run maint-boot map window-capture maint-exit \
     > "$ROUND/dry-run.log" 2>&1 || refuse "the session's dry run (dry-run.log): $(tail -2 "$ROUND/dry-run.log" | tr '\n' ' ')"
 if [ "$PREFLIGHT_ONLY" = 1 ]; then say 'PREFLIGHT ONLY: every host-side gate passed (nothing sent to the tablet)'; phase done; FINISHED=1; exit 0; fi

@@ -6,21 +6,19 @@
 #   build-kc-k27.sh KERNEL OUTPUT.bin [DESCRIPTOR.json ...]
 #
 # Environment:
-#   PIANO_K27_TREE  the k27 tree (environment or ~/.config/piano/env, tooling/k27/k27-tree.sh): its KC builder, KC base and
-#              layout are read, nothing is written there
-#   NATIVE     whitespace-separated native kext JSONs when no descriptors are given on the command line
-#   KC_BASE    the Apple 27.0.1 (26A434) vma2 kernelcache the KC is built from (default $PIANO_K27_TREE/out/kc/kc27.bin)
-#   KC_BUILDER the tree's builder (default k27/kc-build27-piano.py; the 27.3 line: k27/kc-build273-piano.py of its tree,
-#              tooling/k273/prepare-k27-tree.sh)
-#   KC_NATIVE_PLACEMENT  best-fit (the default here): the native kexts' segments largest first into the smallest gaps that hold
-#              them, with patches/k27-kc/0001 applied to the tree's builder (without it: first fit in link order, and a note);
-#              first-fit: as the unpatched builder. KC_NATIVE_CONST_TO_TEXT=1 (patches/k27-kc/0002): relocation-free constant
-#              data of a native kext in its __TEXT instead of __DATA_CONST. docs/kc-space.md.
+#   KC_BASE    the Apple fileset KC (defaults to the selected line's pinned input, K27_KC or K273_KC)
+#   KC_LINE    k27 (default, vma2) or k273 (mac17j)
+#   KC_BUILDER explicit Python builder override. Legacy wrappers use an explicit PIANO_K27_TREE.
+#   NATIVE     whitespace-separated native descriptors when none are given on the command line
+#   KC_NATIVE_PLACEMENT  best-fit (default) or first-fit. KC_NATIVE_CONST_TO_TEXT=1 moves
+#              relocation-free constants to __TEXT (docs/kc-space.md).
 # Output: OUTPUT.bin, OUTPUT.natives.json, OUTPUT.log, OUTPUT.nm (llvm-nm -n of KERNEL), OUTPUT.sha256; the headroom left per
 # segment kind (tooling/k27/kc-space.py --brief) on stdout.
 # No password, no ssh: copying the KC anywhere is the caller's business.
 set -euo pipefail
-PIANO_REPO=$(cd "$(dirname "$0")/../.." && pwd)   # before any cd
+PIANO_REPO=$(cd "$(dirname "$0")/../.." && pwd)
+KC_TOOLS=$PIANO_REPO/tooling/kc
+. "$KC_TOOLS/kc-inputs.sh"
 [ "$#" -ge 2 ] || { echo "usage: $0 KERNEL OUTPUT.bin [DESCRIPTOR.json ...]" >&2; exit 2; }
 KERNEL=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
 OUT=$(mkdir -p "$(dirname "$2")" && cd "$(dirname "$2")" && pwd)/$(basename "$2")
@@ -31,36 +29,64 @@ if [ "$#" -eq 0 ]; then
   set -- ${descriptors[@]+"${descriptors[@]}"}
 fi
 [ "$#" -gt 0 ] || { echo "native kext descriptors are required (configs/k27-native-kexts.txt)" >&2; exit 2; }
-# shellcheck source=/dev/null
-. "$PIANO_REPO/tooling/k27/k27-tree.sh"
-T=$PIANO_K27_TREE
-KC_BASE=${KC_BASE:-$T/out/kc/kc27.bin}
+kc_select_line
+BUILDER=${KC_BUILDER:-$KC_TOOLS/kc-build.py}
+KEEP=$KC_TOOLS/kc-keep.txt
+LAYOUT=$KC_TOOLS/kc_layout.py
+CHECK_KC=$KC_TOOLS/check-kc-output.py
 NM=${LLVM_NM:-/opt/homebrew/opt/llvm/bin/llvm-nm}
-cd "$T"
-# The kernel was linked at the segment addresses of k27/segaddrs.sh; the KC layout must agree (else relink after --write).
-layout=$(python3 k27/kc27-layout.py "$KC_BASE" "$KERNEL") || exit 1
-if [[ $layout == *CONFLICT* ]]; then
-  echo "layout CONFLICT: run k27/kc27-layout.py $KC_BASE $KERNEL --write k27/segaddrs.sh and link again" >&2; exit 1
+LEGACY=${KC_BUILDER:-}
+# An explicit tree override retains the original working directory, layout
+# and keep list. An absolute standalone override can use the owned layout.
+legacy_tree=
+if [ -n "$LEGACY" ] && [ -n "${PIANO_K27_TREE:-}" ]; then
+  . "$PIANO_REPO/tooling/k27/k27-tree.sh"
+  legacy_tree=$PIANO_K27_TREE
 fi
-DI="com.apple.driver.DiskImages com.apple.driver.DiskImages.FileBackingStore com.apple.driver.DiskImages.KernelBacked com.apple.driver.DiskImages.RAMBackingStore com.apple.driver.DiskImages.ReadWriteDiskImage com.apple.driver.DiskImages.UDIFDiskImage"
-# The native kext rule: only this repository's kexts in a native collection (tooling/k27/check-native-kexts.py, which first
-# proves on synthetic descriptors that it still refuses the VM-era kexts; docs/bringup-debugging.md §5).
-python3 "$PIANO_REPO/tooling/k27/check-native-kexts.py" --self-test >&2 || exit 2
-python3 "$PIANO_REPO/tooling/k27/check-native-kexts.py" "$PIANO_REPO" "$@" >&2 || exit 2
+if [ -n "$LEGACY" ] && [ -z "$legacy_tree" ]; then
+  case ${BUILDER##*/} in
+    kc-build27-piano.py|kc-build273-piano.py)
+      echo 'the legacy wrapper requires an explicit PIANO_K27_TREE for serializer preflight' >&2
+      exit 2 ;;
+  esac
+fi
+if [ -n "$legacy_tree" ]; then
+  cd "$legacy_tree"
+  if [ -f configs/kc-keep.txt ]; then KEEP=configs/kc-keep.txt; fi
+  if [ -f k27/kc27-layout.py ]; then LAYOUT=k27/kc27-layout.py; fi
+fi
+kc_resolve_base "$PIANO_REPO"
+if [ -n "$legacy_tree" ] && { [ -f scripts/kc-build.py ] ||
+     [[ ${BUILDER##*/} == kc-build27-piano.py || ${BUILDER##*/} == kc-build273-piano.py ]]; }; then
+  python3 "$CHECK_KC" --tree .
+fi
+if [ "$LAYOUT" = "$KC_TOOLS/kc_layout.py" ]; then
+  python3 "$LAYOUT" "$KC_BASE" "$KERNEL" --check-linked --native "$@"
+else
+  layout=$(python3 "$LAYOUT" "$KC_BASE" "$KERNEL")
+  if [[ $layout == *CONFLICT* ]]; then
+    echo "layout CONFLICT: regenerate the segment addresses with $LAYOUT and relink the kernel" >&2
+    exit 1
+  fi
+fi
+DI=(com.apple.driver.DiskImages com.apple.driver.DiskImages.{FileBackingStore,KernelBacked,RAMBackingStore,ReadWriteDiskImage,UDIFDiskImage})
+read -r -a roots <<< "$(tr '\n' ' ' < "$KEEP")"
+python3 "$PIANO_REPO/tooling/k27/check-native-kexts.py" --self-test >&2
+python3 "$PIANO_REPO/tooling/k27/check-native-kexts.py" "$PIANO_REPO" "$@" >&2
 export KC_NATIVE_PLACEMENT=${KC_NATIVE_PLACEMENT:-best-fit}
-# The macOS 27.3 USB consumer interface has no fileset executable but carries an
-# INT64_MAX placeholder. Normalize its metadata in this task's output directory;
-# the pinned input and kernel tree stay untouched. The linker then retains the
-# actual codeless library, including the native descriptor's personality gates.
-KC_LINK_INPUT="$OUT.input.bin"
-python3 "$PIANO_REPO/tooling/k27/normalize-bluetooth-codeless.py" "$KC_BASE" "$KC_LINK_INPUT"
-# shellcheck disable=SC2046,SC2086
-python3 "${KC_BUILDER:-k27/kc-build27-piano.py}" "$KC_LINK_INPUT" "$KERNEL" "$OUT" --keep $(cat configs/kc-keep.txt) $DI --native "$@" > "${OUT%.bin}.log" 2>&1 \
+KC_LINK_INPUT=$KC_BASE
+if [ -n "$LEGACY" ]; then
+  scratch=$(mktemp -d)
+  KC_LINK_INPUT=$scratch/base.bin
+  trap 'for f in "$KC_LINK_INPUT" "$KC_LINK_INPUT.new"; do if [ -f "$f" ]; then unlink "$f"; fi; done; rmdir "$scratch"' EXIT
+  python3 "$PIANO_REPO/tooling/k27/normalize-bluetooth-codeless.py" "$KC_BASE" "$KC_LINK_INPUT"
+fi
+python3 "$BUILDER" "$KC_LINK_INPUT" "$KERNEL" "$OUT" --keep ${roots[@]+"${roots[@]}"} "${DI[@]}" --native "$@" > "${OUT%.bin}.log" 2>&1 \
   || { tail -20 "${OUT%.bin}.log"; exit 1; }
 grep -E "problem|wrote" "${OUT%.bin}.log" | cut -c1-120
-grep -q "^native placement ($KC_NATIVE_PLACEMENT)" "${OUT%.bin}.log" \
-  || echo "note: the k27 tree's KC builder lacks patches/k27-kc/0001: native kexts placed first fit in link order (patches/k27-kc/README.md)"
-python3 "$PIANO_REPO/tooling/k27/kc-space.py" "$OUT" --brief || true
+if [ -n "$LEGACY" ] && ! grep -q "^native placement ($KC_NATIVE_PLACEMENT)" "${OUT%.bin}.log"; then
+  echo "note: external KC builder may use first-fit placement (patches/k27-kc/README.md)"
+fi
 python3 "$PIANO_REPO/tooling/k27/check-native-kexts.py" "$PIANO_REPO" --kc-log "${OUT%.bin}.log" || { rm -f "$OUT"; exit 2; }
 # KC_COMPACT_LINKEDIT=1 (the 27.3 line: tooling/k273/build-k273-image.sh): only the kept entries' symbols in __LINKEDIT
 # (tooling/k273/compact-kc-linkedit.py; 27.3's mac17j base carries the symbols of 370 kexts, 21 MB more than ours keeps).
@@ -70,5 +96,8 @@ if [ "${KC_COMPACT_LINKEDIT:-0}" = 1 ]; then
     exit 1
   fi
 fi
+# XNU needs XML prelink metadata. Check the final artifact before hashing it.
+python3 "$CHECK_KC" "$OUT" "$@" || { rm -f "$OUT"; exit 2; }
+python3 "$PIANO_REPO/tooling/k27/kc-space.py" "$OUT" --brief || true
 "$NM" -n "$KERNEL" > "${OUT%.bin}.nm"
 shasum -a 256 "$KERNEL" "$OUT" | tee "${OUT%.bin}.sha256"

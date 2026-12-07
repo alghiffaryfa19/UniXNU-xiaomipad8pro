@@ -10,6 +10,7 @@
 #include "UcsiClient.h"
 #include "PortRole.h"
 #include "ControllerLoan.h"
+#include "UsbHostLog.h"
 #include "../../PianoPower/UsbcObservation.h"
 #include <cstdio>
 #include <cstring>
@@ -712,6 +713,8 @@ static void sharedConnector() {
   CHECK(loan.end(60200,false,false,false,false)==pianousbhost::LoanEnd::timeout);
   put32(s.status,0); CHECK(pianousbhost::observePort(w,s,300));
   v=pianousbhost::portView(w); CHECK(v.known && !v.connected && !v.orientationKnown);
+  CHECK(v.role.role == Role::device && v.vbus == -1);
+  CHECK(!pianousbhost::hostGate(true, v, false) && !pianousbhost::hostGate(true, v, true));
   put32(s.status,0x202d5804); s.ucsi_version=0x200; s.status_bytes=11;
   w.gpioRead=false;
   for(unsigned reverse=0;reverse<2;++reverse) {
@@ -723,7 +726,7 @@ static void sharedConnector() {
     auto b=s;
     switch(bad) {case 0:b.valid=0;break;case 1:b.ready=0;break;case 2:b.owned=0;break;
       case 3:b.connector=2;break;case 4:b.status_bytes=8;break;
-      case 5:b.version=2;break;case 6:b.expires_ms=399;break;}
+      case 5:b.version=PIANO_USBC_OBSERVATION_VERSION-1;break;case 6:b.expires_ms=399;break;}
     CHECK(!pianousbhost::observePort(w,b,400));
     v=pianousbhost::portView(w);
     CHECK(!v.known && v.role.role!=Role::host && !w.ucsi.valid);
@@ -887,12 +890,14 @@ static void testSharedVbusHandoff()
   // The owner publishes provider status while sourcing VBUS for the UFP.
   put32(contract.status_raw, ufp | 1u << 20);
   CHECK(gate(now, false));
-  // A pending power-role change withdraws that witness even with an attached port notification.
+  // A confirmed connector change withdraws that witness even with an attached port notification.
   w.panSeen = true;
   w.pan.mux = kMuxUsb3;
-  contract.notify_pending = 1;
+  contract.connector_event = 1;
+  piano_contract_invalidate(&contract, PIANO_CONTRACT_CHANGED, 1);
   CHECK(!gate(now, true) && pianousbhost::portView(w).connected && !w.ucsi.valid);
-  contract.notify_pending = 0;
+  contract.connector_event = 0;
+  contract.status_valid = 1;
   contract.sink = 1;
   put32(contract.status_raw, ufp);
   CHECK(!gate(now, false) && gate(now, true));
@@ -902,9 +907,112 @@ static void testSharedVbusHandoff()
   CHECK(!pianousbhost::hostGate(w.ucsiReady, pianousbhost::portView(w), true));
 }
 
+static void testSharedLoanNotify()
+{
+  using pianousbhost::ControllerLoan;
+  using pianousbhost::LoanEnd;
+  using pianousbhost::LoanPhase;
+  auto exchange = [](PianoChargeContract &c, Ppm &ppm, uint64_t at) {
+    uint8_t request[PIANO_CONTRACT_REQUEST_MAX];
+    if (const auto length = piano_contract_next(&c, at, request)) ppm.receive(request, length);
+    while (!ppm.out.empty()) {
+      const auto &message = ppm.out.front();
+      CHECK(piano_contract_receive(&c, at, message.data(), uint32_t(message.size())) > 0);
+      ppm.out.pop_front();
+    }
+  };
+  auto sample = [](ControllerLoan &loan, const PianoUsbcObservation &snapshot, uint64_t at) {
+    PortWitnesses witnesses;
+    const bool fresh = pianousbhost::observePort(witnesses, snapshot, at);
+    const auto view = pianousbhost::portView(witnesses);
+    return loan.end(at, fresh, view.connected, pianousbhost::hostGate(fresh, view, false), true);
+  };
+  PianoChargeContract contract;
+  piano_contract_init(&contract);
+  piano_contract_link(&contract, 1);
+  Ppm ppm;
+  ppm.plug(kPartnerUfp, true);
+  const uint64_t start = 1000;
+  for (uint64_t at = 20; !contract.status_valid && at < start; at += 20) exchange(contract, ppm, at);
+  CHECK(contract.status_valid && !contract.connector_event);
+  ControllerLoan loan;
+  CHECK(loan.begin(start, 30000, false));
+  loan.started();
+  for (uint64_t elapsed = 0; elapsed <= 26000; elapsed += 1000) {
+    const uint64_t poll = start + elapsed;
+    const bool refresh = elapsed != 0 && elapsed % 5000 == 0;
+    const auto seq = contract.seq;
+    if (refresh) {
+      piano_contract_refresh(&contract);
+      exchange(contract, ppm, poll - 20);
+      CHECK(ppm.lastControl == 0x10012 && contract.notify_pending && !contract.connector_event);
+    }
+    CHECK(sample(loan, piano_usbc_observe(&contract, 1, 1, poll), poll) == LoanEnd::none);
+    if (refresh) {
+      exchange(contract, ppm, poll + 20); // CCI resolves the 40 ms NOTIFY window
+      CHECK(!contract.notify_pending);
+      exchange(contract, ppm, poll + 40); // ACK write and its completion NOTIFY
+      exchange(contract, ppm, poll + 60); // ACK read commits refreshed status
+      CHECK(contract.seq == seq + 1 && !contract.notify_pending);
+    }
+  }
+
+  const uint64_t at = start + 27000;
+  for (const bool stalled : {false, true}) {
+    auto interrupted = loan;
+    auto owner = contract;
+    auto wire = ppm;
+    if (stalled) {
+      piano_contract_refresh(&owner);
+      exchange(owner, wire, at);
+    } else {
+      wire.unplug();
+      exchange(owner, wire, at); // deliver the unplug NOTIFY before reading CCI
+    }
+    CHECK(owner.notify_pending && !owner.connector_event);
+    const auto last = piano_usbc_observe(&owner, 1, 1, at);
+    CHECK(sample(interrupted, last, at) == LoanEnd::none);
+    if (stalled) {
+      CHECK(sample(interrupted, last, last.expires_ms) == LoanEnd::none);
+      CHECK(sample(interrupted, last, last.expires_ms + 1) == LoanEnd::relay);
+    } else {
+      exchange(owner, wire, at + 40);
+      CHECK(owner.connector_event && !owner.status_valid);
+      CHECK(sample(interrupted, piano_usbc_observe(&owner, 1, 1, at + 40), at + 40) == LoanEnd::relay);
+    }
+    CHECK(interrupted.returning());
+    interrupted.returned(true, true, true);
+    CHECK(interrupted.phase == LoanPhase::device && !interrupted.canBegin());
+  }
+  for (uint64_t poll = at; poll < loan.deadline; poll += 1000)
+    CHECK(sample(loan, piano_usbc_observe(&contract, 1, 1, poll), poll) == LoanEnd::none);
+  CHECK(loan.phase == LoanPhase::host);
+  CHECK(sample(loan, piano_usbc_observe(&contract, 1, 1, loan.deadline - 1), loan.deadline - 1) == LoanEnd::none);
+  CHECK(sample(loan, piano_usbc_observe(&contract, 1, 1, loan.deadline), loan.deadline) == LoanEnd::timeout);
+}
+
+static void testRealLoanArmedLog()
+{
+  using namespace pianousbhost;
+  for (const unsigned sinkHost : {0u, 1u}) {
+    char body[kUsbHostLogLimit + 1];
+    const int formatted = std::snprintf(body, sizeof body, kRealLoanArmedFormat, unsigned(UINT32_MAX), sinkHost);
+    CHECK(formatted > 0 && formatted < int(sizeof body));
+    char line[sizeof kUsbHostLogPrefix + sizeof body];
+    const int bytes = std::snprintf(line, sizeof line, "%s%s\n", kUsbHostLogPrefix, body);
+    CHECK(bytes > 0 && bytes <= 220);
+    CHECK(std::strstr(line, "PianoUsbHost: usb-host2: real loan armed: ") == line);
+    CHECK(std::strstr(line, "piano-usbhost-back=4294967295 s"));
+    CHECK(std::strstr(line, sinkHost ? "piano-usbhost-sinkhost=1" : "piano-usbhost-sinkhost=0"));
+    CHECK(std::strstr(line, "no VBUS write [PianoUsbHost2V1]\n"));
+  }
+}
+
 int main()
 {
   testSharedVbusHandoff();
+  testSharedLoanNotify();
+  testRealLoanArmedLog();
   testIncompleteWitnesses();
   hostGateCases();
   sharedConnector();

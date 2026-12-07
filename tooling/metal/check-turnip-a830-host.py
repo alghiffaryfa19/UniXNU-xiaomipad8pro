@@ -10,7 +10,7 @@ the plugin names (TU_DARWIN_SERVICE=AGXAccelerator; the shim's iOS IOAccelerator
 0x4147 only, every ABI method through the NTNL tunnel of one admitted selector, CPU views through IOConnectMapMemory64. No GPU is
 used and no shader runs: the software CP retires every submission at once.
 
-    check-turnip-a830-host.py [--library DYLIB] [--out DIR] [--no-plugin-smoke]
+    check-turnip-a830-host.py [--library DYLIB] [--out DIR] [--no-plugin-smoke] [--feedback-regressions]
 
 Runs, each must pass:
   1. vulkan_smoke (Adreno830 tests/hostsim/vulkan_smoke.c): instance, the one physical device (Adreno 830, chip 0x44050001),
@@ -44,6 +44,7 @@ Sources are read from this repository's package/PianoA830/adreno830 (or ADRENO83
 changed; everything built goes to out/turnip-a830/hostsim."""
 import argparse
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -109,18 +110,60 @@ def smoke_shaders(out):
     return header
 
 
+def feedback_packet_test(stage, out):
+    """Compile the staged Mesa functions with a command-stream recorder."""
+    vulkan = stage / 'mesa/src/freedreno/vulkan'
+    cmd = (vulkan / 'tu_cmd_buffer.cc').read_text()
+    functions = {
+        'tu_util.h': ['tu_get_fb_drain_policy'],
+        'tu_pass.cc': ['tu_subpass_has_ordered_color_feedback'],
+        'tu_cmd_buffer.cc': ['tu_flush_dynamic_input_attachments', 'tu_draw_reads_own_attachments',
+                             'tu_can_skip_fb_drain', 'tu_sysmem_feedback_flush', 'tu_draw_fb_drain'],
+    }
+
+    def extract(pattern, source):
+        match = re.search(pattern, source, re.M)
+        if not match:
+            raise SystemExit(f'staged Mesa feedback packet fixture cannot find {pattern}')
+        return match[0]
+
+    header = out / 'feedback_packets_mesa.h'
+    definitions = [extract(r'^enum tu_fb_drain_policy \{[^}]+\};', (vulkan / 'tu_util.h').read_text())]
+    for name, symbols in functions.items():
+        source = (vulkan / name).read_text()
+        for symbol in symbols:
+            definitions.append(extract(r'^(?:template <chip CHIP>\n)?static (?:inline )?[^\n]+\n'
+                                       rf'{symbol}\([^{{]+\{{[\s\S]*?^\}}', source))
+    draw = extract(r'^   if \(cmd->state.dirty & TU_CMD_DIRTY_FS\)\n'
+                   r'      tu_flush_dynamic_input_attachments\(cmd\);\s+'
+                   r'   tu_emit_cache_flush_renderpass<CHIP>\(cmd\);\s+'
+                   r'   tu_draw_fb_drain<CHIP>\(cmd, cs\);', cmd)
+    definitions.append('template <chip CHIP>\nvoid record_draw(tu_cmd_buffer *cmd, tu_cs *cs)\n{\n' + draw + '\n}')
+    header.write_text('\n\n'.join(definitions) + '\n')
+    fixture = D / 'tooling/metal/turnip-a830/feedback_packets.cpp'
+    binary = out / 'feedback_packets'
+    run(['xcrun', 'clang++', *ARCH, '-std=c++17', '-Wall', '-Wextra', '-Werror',
+         '-I', stage / 'mesa/include', '-I', out, fixture, '-o', binary])
+    print(run([binary]).stdout.strip())
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--stage', type=Path, default=D / 'out/turnip-a830', help='staged bundle, ABI and Mesa headers')
     p.add_argument('--library', type=Path)
     p.add_argument('--out', type=Path, default=D / 'out/turnip-a830/hostsim')
     p.add_argument('--no-plugin-smoke', action='store_true')
+    p.add_argument('--bridge-regressions', action='store_true', help='test sustained/reset and drawable paths with the latest patches')
+    p.add_argument('--feedback-regressions', action='store_true',
+                   help='check patch 0017 packet recording and device policy with the staged Mesa')
     a = p.parse_args()
     library = (a.library or a.stage / 'NativeAdrenoMetal.bundle/Contents/MacOS/libvulkan_freedreno.dylib').resolve()
     if not library.is_file():
         raise SystemExit(f'{library}: build it first (tooling/metal/build-turnip-a830.sh)')
     out = a.out
     out.mkdir(parents=True, exist_ok=True)
+    if a.feedback_regressions:
+        feedback_packet_test(a.stage, out)
     vulkan = a.stage / 'mesa/include'   # Khronos headers as Mesa ships them
     abi = a.stage / 'abi'               # the ABI Turnip was built with (the kernel header + compat)
     paged = PACKAGE / 'kits/ArmSmmu4K'
@@ -184,13 +227,15 @@ def main():
     smoke = out / 'vulkan_smoke'
     if stale(smoke, SIM / 'vulkan_smoke.c'):
         run(['xcrun', 'clang', *ARCH, '-std=c11', '-O1', '-I', vulkan, SIM / 'vulkan_smoke.c', '-o', smoke])
-    deferred = out / 'deferred_bo'
+    deferred = out / ('deferred_bo_sanitized' if a.bridge_regressions else 'deferred_bo')
+    sanitizers = ['-g', '-fsanitize=address,undefined', '-fno-sanitize-recover=all'] if a.bridge_regressions else []
     if stale(deferred, SIM / 'deferred_bo.cpp', abi / 'NativeAdrenoABI.v2.h'):
         run(['xcrun', 'clang++', *ARCH, '-std=c++23', '-O1', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter',
-             '-I', vulkan, '-I', abi, SIM / 'deferred_bo.cpp', '-o', deferred])
+             *sanitizers, '-I', vulkan, '-I', abi, SIM / 'deferred_bo.cpp', '-o', deferred])
 
     env = dict(os.environ, DYLD_INSERT_LIBRARIES=str(shim), HOSTSIM_GPU='a830', TU_DARWIN_SERVICE='AGXAccelerator', MESA_LOG='')
-    for key in [k for k in env if k.startswith(('TU_DEBUG', 'TU_DARWIN_VIRTGPU', 'HOSTSIM_STALL', 'HOSTSIM_FAIL'))]:
+    for key in [k for k in env if k.startswith(('TU_DEBUG', 'TU_DARWIN_VIRTGPU', 'HOSTSIM_STALL', 'HOSTSIM_FAIL',
+                                                'HOSTSIM_FENCE_START', 'HOSTSIM_SHORT_'))]:
         env.pop(key)
     failures = []
 
@@ -203,20 +248,48 @@ def main():
         if not ok:
             failures.append(f'{label}: exit {result.returncode}, see {log}\n{(result.stdout + result.stderr)[-2500:]}')
 
-    def smoke_verdict(result):
+    def smoke_verdict(result, gpu='830'):
         lines = result.stdout.splitlines()
         device = next((l for l in lines if l.startswith('device: ')), 'no device line')
-        ok = result.returncode == 0 and 'PASS' in lines and 'Adreno' in device and '830' in device
+        ok = result.returncode == 0 and 'PASS' in lines and 'Adreno' in device and gpu in device
         return ok, f'{device}; ' + '; '.join(l for l in lines if l.startswith(('fill-buffer', 'device destroyed')))
 
     check('vulkan_smoke-16k', [smoke, library], {}, smoke_verdict)
     check('vulkan_smoke-4k', [smoke, library], {'HOSTSIM_PAGE_SIZE': '4096'}, smoke_verdict)
-    for mode in ['normal', 'busy', 'fence-error', 'free-error', 'lease-error', 'view-error', 'map-cleanup-error']:
-        def deferred_verdict(result):
-            lines = [l for l in result.stdout.splitlines() if l.startswith('PASS:')]
-            return result.returncode == 0 and bool(lines), lines[0] if lines else 'no PASS line'
+    if a.feedback_regressions:
+        for label, flags, gpu, policy in (
+            ('default', '', '830', 'default'),
+            ('a830fbcoherent', 'a830fbcoherent', '830', 'a830fbcoherent'),
+            ('fbflushall', 'a830fbcoherent,fbflushall', '830', 'fbflushall'),
+            ('nofbflush', 'a830fbcoherent,fbflushall,nofbflush', '830', 'nofbflush'),
+            ('non-a830', 'a830fbcoherent', '740', 'default'),
+        ):
+            chip, eligible = ('0x44050001', 1) if gpu == '830' else ('0x43050a01', 0)
+            expected = f'policy={policy} transport=native chip={chip} eligible_device={eligible}'
+
+            def feedback_verdict(result, gpu=gpu, expected=expected):
+                ok, line = smoke_verdict(result, gpu)
+                logged = any('0007 fb-drain pid=' in entry and entry.endswith(expected)
+                             for entry in result.stderr.splitlines())
+                return ok and logged, expected if logged else f'{line}; missing {expected}'
+
+            check(f'feedback-policy-{label}', [smoke, library],
+                  {'TU_DEBUG': ','.join(filter(None, ('a830fbtrace', flags))), 'HOSTSIM_GPU': f'a{gpu}',
+                   'MESA_LOG_LEVEL': 'info'}, feedback_verdict)
+    deferred_modes = ['normal', 'busy', 'fence-error', 'free-error', 'lease-error', 'view-error', 'map-cleanup-error']
+    if a.bridge_regressions:
+        deferred_modes.extend(['short-view', 'short-reply'])
+    def deferred_verdict(result):
+        lines = [l for l in result.stdout.splitlines() if l.startswith('PASS:')]
+        return result.returncode == 0 and bool(lines), lines[0] if lines else 'no PASS line'
+
+    for mode in deferred_modes:
         check(f'deferred_bo-{mode}', [deferred, library, mode], {'TU_DARWIN_RETIRE_TRACE': '1', 'TU_DARWIN_BO_CACHE': '0'},
               deferred_verdict)
+    if a.bridge_regressions:
+        for label, start in [('upper-half', '0x7ffffff0'), ('rollover', '0xffffff80')]:
+            check(f'deferred_bo-sustained-reset-{label}', [deferred, library, 'sustained-reset'],
+                  {'TU_DARWIN_BO_CACHE': '0', 'HOSTSIM_FENCE_START': start}, deferred_verdict)
 
     def growth_verdict(result):
         # 256 frees under a pending fence: none reached the kernel (the test's own checks up to there); the 257th did not wait for
@@ -261,6 +334,8 @@ def main():
 
     # 4. The plugin binary itself (tooling/metal/turnip-a830/plugin_host.mm): frontend and bridge over this Turnip.
     executable = library.parent / 'NativeAdrenoMetal'
+    if a.bridge_regressions and not executable.is_file():
+        raise SystemExit('--bridge-regressions requires the patched NativeAdrenoMetal executable next to the Turnip library')
     if executable.is_file():
         host = out / 'plugin_host'
         source = D / 'tooling/metal/turnip-a830/plugin_host.mm'
@@ -287,6 +362,9 @@ def main():
             check(label, [host, executable, library, cache], extra, plugin_host_verdict)
         # The kernel as piano's kext builds it (2026-11-12): the per-object limit is the window, and the 16 GiB aperture's windows.
         macos = {'DYLD_INSERT_LIBRARIES': str(macos_shim), 'HOSTSIM_PAGE_SIZE': '4096', 'HOSTSIM_VA': '16'}
+        if a.bridge_regressions:
+            check('plugin_host-drawable-completion', [host, executable, library, cache],
+                  dict(macos, PIANO_TEST_DRAWABLE_COMPLETION='1'), plugin_host_verdict)
         for label, extra in [('plugin_host-macos', {}), ('plugin_host-macos-scatter', {'HOSTSIM_SCATTER': '1'}),
                              ('plugin_host-macos-pool', {'HOSTSIM_POOL_MIB': '1536'}), ('plugin_host-macos-slot4', {'HOSTSIM_SLOT': '4'})]:
             check(label, [host, executable, library, cache], dict(macos, **extra), plugin_host_verdict)

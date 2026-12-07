@@ -62,14 +62,19 @@ struct FlowHal : FakeHal {
     }
   }
 
-  void service()
+  void service(bool flapDuringFlush = false)
   {
     if (gate.needsReset()) {
+      const auto epoch = gate.resetEpoch();
       CHECK(!gate.takeRestart());
       flushed += unsigned(pending.size());
       pending.clear();
       stalled = false;
-      gate.resetDone();
+      if (flapDuringFlush) {
+        netLink(false, 0);
+        netLink(true, 480000000);
+      }
+      gate.resetDone(epoch);
     } else if (gate.takeRestart()) {
       CHECK(stalled && toHost.space() >= kRingBytes / 2);
       stalled = false;
@@ -204,7 +209,7 @@ struct Session {
     return data;
   }
 
-  void enumerate()
+  void enumerate(bool notificationReady = true)
   {
     h.devEvent(DEVT_CONNECT_DONE);
     step();
@@ -212,7 +217,7 @@ struct Session {
     control(0x00, 9, 1, 0);            // SET_CONFIGURATION
     control(0x01, 11, 1, comm + 1);    // SET_INTERFACE, NCM data alternate 1
     CHECK(g.stats.address == 7 && g.netLinkUp() && h.linkUp);
-    CHECK(h.eps[kNetOutPhys].active && h.eps[kNetNotifyPhys].active);
+    CHECK(h.eps[kNetOutPhys].active && h.eps[kNetNotifyPhys].active == notificationReady);
   }
 
   void ack(uint16_t sequence, auto &&sink)
@@ -269,7 +274,9 @@ static void sustainedTx()
   const std::string retained = h.pending.front();
   fill();
   CHECK(h.pending.size() == kPendingPackets && !h.submit(packet(kMaxFrame, next)));
+  h.rejectNextStartPhys = kNetInPhys;
   s.step();
+  CHECK(h.count(CMD_STARTTRANSFER, kNetInPhys) == 2 && s.g.stats.startErrors == 1 && !s.g.netStats.txStartDrops);
   const auto starts = h.cmds.size();
   const auto used = h.toHost.used();
   for (unsigned pause = 0; pause < 16; ++pause) s.step();
@@ -279,7 +286,6 @@ static void sustainedTx()
   CHECK(h.toHost.space() < kRingBytes / 2 && !h.gate.needsService());
   s.ack(sequence++, verify);
   CHECK(h.toHost.space() >= kRingBytes / 2 && h.gate.needsService());
-  h.service();
   h.service();
   CHECK(h.restarts == 1 && !h.stalled && h.pending.front() == retained);
 
@@ -380,6 +386,16 @@ static void framing()
   CHECK(s.g.netStats.badDatagrams == 1 && s.readFrame().empty());
   s.receive(good.substr(0, good.size() - 1));
   CHECK(s.g.netStats.ntbErrors == 1 && s.readFrame().empty());
+
+  // The controller assembles USB packets in a single OUT TRB. A packet
+  // boundary in the Ethernet frame must not trigger premature delivery.
+  const auto fullFrame = packet(kMaxFrame, id++);
+  const auto acrossPackets = pack({fullFrame}, 257);
+  std::memcpy(s.h.dma() + Layout::kNetOut, acrossPackets.data(), 512);
+  s.step();
+  CHECK(s.h.eps[kNetOutPhys].active && s.readFrame().empty());
+  s.receive(acrossPackets);
+  CHECK(s.readFrame() == fullFrame && s.readFrame().empty());
 }
 
 constexpr unsigned kChainedFrame = 484, kQueuedFrames = 64;
@@ -406,6 +422,52 @@ static void postStaleCompletions(FlowHal &h)
   for (auto phys : kNetEndpoints) h.epEvent(phys, EPT_XFER_COMPLETE);
 }
 
+static void chainedCompletionAndInterruptedAlt()
+{
+  Session s;
+  prime(s);
+  const auto starts = s.h.count(CMD_STARTTRANSFER, kNetInPhys);
+  s.h.trb(kNetInPhys)[3] &= ~TRB_HWO;   // payload retired, terminal ZLP still owned
+  s.h.epEvent(kNetInPhys, EPT_XFER_COMPLETE);
+  s.step();
+  CHECK(s.g.stats.stale == 1 && s.h.count(CMD_STARTTRANSFER, kNetInPhys) == starts);
+  CHECK(s.h.trb(kNetInPhys, 1)[3] & TRB_HWO);
+
+  CHECK(s.h.hostSetup(setupBytes(1, 0x0b, 0, Session::comm + 1, 0)));
+  s.step();   // the host abandons the status stage
+  CHECK(!s.g.netLinkUp() && !s.h.linkUp && !s.h.toHost.used() && !s.h.fromHost.used());
+  CHECK(!s.h.eps[kNetInPhys].active && s.h.gate.needsReset());
+  CHECK(!(s.h.trb(kNetInPhys, 1)[3] & TRB_HWO));
+  s.h.now += 1000001;
+  s.g.tick();
+  CHECK(s.h.eps[0].active && !s.g.wedged());
+  s.control(1, 0x0b, 1, Session::comm + 1);
+  s.h.service();
+  CHECK(s.g.netLinkUp() && !s.h.gate.needsReset() && s.h.pending.empty());
+  const auto fresh = packet(61, kFreshId);
+  CHECK(s.h.submit(fresh));
+  s.h.offerPending();
+  s.step();
+  unsigned received = 0;
+  s.ack(0, [&](std::string_view wire) { CHECK(wire == fresh); ++received; });
+  CHECK(received == 1);
+}
+
+static void retryNotification()
+{
+  Session s;
+  s.h.rejectNextStartPhys = kNetNotifyPhys;
+  s.enumerate(false);
+  CHECK(s.g.stats.startErrors == 1 && s.g.netStats.notifications == 0 && !s.h.eps[kNetNotifyPhys].active);
+  CHECK(s.h.count(CMD_ENDTRANSFER, kNetNotifyPhys) == 0);
+  s.step();
+  const auto speed = s.h.complete(kNetNotifyPhys);
+  CHECK(speed.size() == 16 && bytes(speed)[1] == kSpeedChange);
+  s.step();
+  const auto connected = s.h.complete(kNetNotifyPhys);
+  CHECK(connected.size() == 8 && bytes(connected)[1] == kNetworkConnection);
+}
+
 static void expectTransfersRetired(Session &s)
 {
   CHECK(!s.g.configured() && !s.g.netLinkUp() && !s.g.stats.address && s.h.rd(DALEPENA) == 3);
@@ -423,6 +485,9 @@ static void reconnectWithPendingReset(Session &s)
   // Re-enumeration can beat the network thread. Admission stays closed until the old mbufs are flushed.
   s.enumerate();
   CHECK(!h.eps[kNetInPhys].active);
+  CHECK(h.gate.offer(h.toHost, kMaxFrame, h.linkUp, true, [](auto...) { CHECK(false); return false; }) == TxGate::Result::drop);
+  h.service(true);
+  CHECK(h.gate.needsReset());
   CHECK(h.gate.offer(h.toHost, kMaxFrame, h.linkUp, true, [](auto...) { CHECK(false); return false; }) == TxGate::Result::drop);
   h.service();
   CHECK(h.flushed == pending && !h.restarts && h.pending.empty() && !h.stalled && !h.gate.needsService());
@@ -557,6 +622,8 @@ int main()
 {
   sustainedTx();
   framing();
+  chainedCompletionAndInterruptedAlt();
+  retryNotification();
   resetOrUnplug(false);
   resetOrUnplug(true);
   sleepWake(true);

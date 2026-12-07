@@ -5,6 +5,12 @@ while the cover is closed). The design and boot arguments are at the top of Pian
 machine in Ktz8866.h, the interface for other drivers in PianoBacklightClient.h; the page is docs/drivers/backlight.md; provenance
 in UPSTREAM. Build: tooling/k27/build-native-piano-backlight.sh (host tests, then the objects); it is in configs/k27-native-kexts.txt.
 
+With `piano-backlight-auto=1`, `piano-backlight-auto-min=CODE` sets the minimum of the base ALS curve in 11-bit KTZ8866 codes.
+The default is the Android reference code for about 30 nits. The low end rejoins the original curve at the reference code for
+30 lux (97 nits), or at the configured auto minimum if it is higher. The effective minimum is bounded by the lit code range.
+Set `piano-backlight-auto-min=0` to use the original curve. The slider retains its full range, and the owner's slider trim and
+key offset can bring automatic brightness down to the lit floor.
+
 | File | What |
 |---|---|
 | `PianoBacklight.cpp` | the IOService on IOPlatformExpertDevice: pins, the two software buses, the thread, the callouts, the properties |

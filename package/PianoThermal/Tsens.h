@@ -295,6 +295,13 @@ class Monitor {
       if (usable_[c]) return true;
     return false;
   }
+
+  bool anyFresh() const
+  {
+    for (const auto mask : fresh_)
+      if (mask) return true;
+    return false;
+  }
   bool usable(unsigned c, unsigned s) const { return c < kControllers && s < kMaxSensors && (usable_[c] & (1u << s)); }
   bool fresh(unsigned c, unsigned s) const { return c < kControllers && s < kMaxSensors && (fresh_[c] & (1u << s)); }
   bool allFresh() const

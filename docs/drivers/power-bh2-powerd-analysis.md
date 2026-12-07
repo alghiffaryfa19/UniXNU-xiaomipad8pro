@@ -1,7 +1,15 @@
 # BH-2: macOS 27.3 powerd storage contract
 
-**OWNER-0748(b), updated 2026-11-27. Host analysis only; fix-image gate HOLD.**
-The fresh `v131y12u-daily1` error is **powerd's own missing-BatteryData return**,
+**OWNER-0748(b), updated 2026-11-27 after `v131y12u-bh2-opt1` PASS.**
+Host analysis only; durable-controller fix-image gate **HOLD**. The saved RAM
+qualification establishes live IODTNVRAM battery-health write/readback and
+System Information **Normal / 96% / 122 cycles** with `0076-opt`. It does not
+establish cross-reboot persistence. The
+[durable design](#durable-nvram-persistence-design-post-v131y12u-bh2-opt1)
+recommends the opt-in volatile path for now and specifies the separate storage,
+boot-restore and security work required for a durable controller.
+
+The earlier `v131y12u-daily1` error is **powerd's own missing-BatteryData return**,
 before a persistent write. `serviceFlags=4` is its literal baseline battery-health
 service-flags seed, not a storage-backend selector. The older `v131y12t-qual1`
 `0xe00002ca` occurs later, after record construction, in the persistent writer.
@@ -147,8 +155,9 @@ from IOError to NotReady.
 ## End-to-end path table
 
 `ours-OK` means implemented in the carried opt-in publisher, established by saved
-evidence, or covered by the explicitly bounded host replay. It does not mean a
-new RAM qualification passed. `ours-missing` identifies a demonstrated missing
+evidence, or covered by the explicitly bounded host replay. Rows naming
+`v131y12u-bh2-opt1` include that saved live PASS; other rows retain their stated
+evidence limits. `ours-missing` identifies a demonstrated missing
 capability. `unknown` identifies a missing observation or an unqualified path.
 
 | Stage / check | Address or implementation | Status | Contract / evidence |
@@ -168,14 +177,14 @@ capability. `unknown` identifies a missing observation or an unqualified path.
 | History validation/init | `0x10001e43c–0x10001e8d0`; init `0x10001eaa0` | ours-OK | Read per-pack stored identity; absent/mismatched history needs initialization, valid telemetry and accepted auth. Saved log reaches new-data creation. |
 | Internal write caller | `0x100015fd0–0x10001611c` | ours-OK | Validate pack dictionary and look up existing pack; call persistent singleton `dataWrite:forPack:`. Failure is logged and propagated, without a successful history publication. |
 | Per-pack root shape | `dataCopyForPack:outData:` `0x100002934`; `dataWrite:forPack:` `0x100002b74` | ours-OK | Root `BatteryPacks` dictionary indexed by decimal ID string; per-pack dictionary. Read accepts legacy flat root. Write replaces one record and preserves other packs. Host replay covers this contract. |
-| Backend selection | `storageTypeGet` `0x1000026dc`; predicate `0x10002a2c8` | unknown | Return `isMac XOR 1`; isMac compares MGCopyAnswer(DeviceClass) to Mac. Mac gives type 0 NVRAM; other/missing class gives type 1 CFPreferences. Runtime DeviceClass/type was not saved. |
+| Backend selection | `storageTypeGet` `0x1000026dc`; predicate `0x10002a2c8` | unknown | Return `isMac XOR 1`; Mac gives type 0 NVRAM, other/missing DeviceClass gives type 1 CFPreferences. `bh2-opt1` establishes the functional NVRAM path through JSON readback/UI; DeviceClass/type were not independently instrumented. The older failed backend remains unknown. |
 | Root dispatch | write `0x1000026f8`; copy `0x1000027e8` | ours-OK | Type 0 NVRAM, type 1 CFPreferences, type 2 InternalError (`0xe00002c9`). No retry on the other backend after failure. |
 | NVRAM encoding | `rootDictNVRAMWrite:` `0x100001f6c`; copy `0x100002034` | ours-OK | Foundation JSON bytes in NSData; decoded root must be a dictionary. Successful writes/copies cache the root in process memory. Invalid JSON and wrong types have separate errors. |
-| NVRAM target | `init` `0x100001d0c–0x100001d58`; raw copy `0x100001de4`; raw write `0x100001e9c` | ours-missing | `IODeviceTree:/options`, key `40A0DDD2-77F8-4392-B4A3-1E7304206516:battery-health`. Daily receiver is IOPlatformDevice, whose property method is Unsupported; the old run's raw result remains unknown. The UUID is a public variable namespace, not a unit identity. |
+| NVRAM target | `init` `0x100001d0c–0x100001d58`; raw copy `0x100001de4`; raw write `0x100001e9c` | ours-OK | `bh2-opt1` preserves IODTNVRAM at `IODeviceTree:/options` and reads back the JSON. Key `40A0DDD2-77F8-4392-B4A3-1E7304206516:battery-health` maps to common `battery-health` without a system partition. Stock daily IOPlatformDevice shadowing remains a separate historical/configuration failure. |
 | IOKit wrapper | cache `_IORegistryEntrySetCFProperty` `0x184eca620`; plural `0x184eca6a8` | ours-OK | Wrap one key/value in CFDictionary, IOCFSerialize, issue registry-set-properties MIG call; choose transport error if nonzero, otherwise return the kernel method's result. Does not itself map every error to IOError. |
-| Kernel property method | local XNU `IOUserClient.cpp`, `is_io_registry_entry_set_properties`; `IONVRAM.cpp`, `IODTNVRAM::setProperties` | unknown | Unserialize, MAC policy / allowable-property checks, then setProperties and per-key setter. The failed call's actual result was not captured. |
-| Kernel variable validation | `IODTNVRAM::setPropertyWithGUIDAndName` | unknown | Require initialized format; enforce variable permission, type, size; translate GUID, call format setVariable. Static candidates include NotPermitted/NotPrivileged/BadArgument/NoSpace/NotReady. The executable carries system-NVRAM allowance; runtime entitlement recognition was not measured. |
-| CHRP bounds | local XNU `IONVRAMCHRPHandler::setVariableInternal` | unknown | Encoded new variable size + used − old size must fit its partition. The observed 2048-byte common partition is a bound, not proof that this health record exceeded it. |
+| Kernel property method | local XNU `IOUserClient.cpp`, `is_io_registry_entry_set_properties`; `IONVRAM.cpp`, `IODTNVRAM::setProperties` | ours-OK | `bh2-opt1` passes the existing path for this writer/key. Unserialize, MAC policy / allowable-property checks, then setProperties and per-key setter remain intact. The older failed call's raw result remains unknown. |
+| Kernel variable validation | `IODTNVRAM::setPropertyWithGUIDAndName` | ours-OK | `bh2-opt1` demonstrates an accepted battery-health write under unchanged permission/type/size/GUID handling. This is not qualification of other keys, callers, deletion or entitlement-denial paths. |
+| CHRP bounds | local XNU `IONVRAMCHRPHandler::setVariableInternal` | ours-OK | `bh2-opt1`: 177-byte JSON, CommonUsed=315 of 2048 bytes, SystemUsed=0. This record fits; future growth and other keys still share the finite common partition. |
 | NVRAM synchronization | `0x100001f30–0x100001f4c`; CHRP `serializeVariables` | ours-missing | After successful property write, set string-valued IONVRAM-SYNCNOW-PROPERTY. Powerd ignores that return and reports success. Saved controller absence prevents durable sync. |
 | File-backed alternative | CFPreferences methods `0x1000021fc–0x1000026d8` | unknown | Domain com.apple.batteryhealthdata; current user/current host; explicit current container `/var/MobileSoftwareUpdate/Hardware/Battery/`; fallback legacy read and successful-write legacy cleanup. Selected only for type 1, not as a Mac NVRAM fallback. |
 | Volatile session | `BHStorageSession init` `0x100002f74`, get `0x1000030fc`, set `0x100003224` | ours-OK | batteryHealthStorageVolatile is a log category for an in-memory, locked dictionary keyed by pack/key. Session reset is not a durable backend or a persistent-write fallback. |
@@ -184,9 +193,9 @@ capability. `unknown` identifies a missing observation or an unqualified path.
 | Persistent tester delete | handler `0x100015b10`; worker `0x100015db4`; dispatch `0x100062cb0` | ours-OK | deleteBatteryHealthPersistentData reads nonempty deleteBatteryHealthPersistentDataKeys array; validate every string/key before mutation; remove requested fields and rewrite through the same writer. Does not delete the NVRAM variable. |
 | Health/service evaluation | `0x100023ff8`, `0x10002441c` | ours-OK | Service state 0 is healthy, PF maps to state 8; invalid capacity flags can map to state 5. Private health normal is 0, distinct from legacy kernel IOPM Good=3. |
 | IOPS public/private output | `0x1000189dc–0x100018b64`; cache `_IOPSGetBatteryHealthState` `0x184ef9ff8` | ours-OK | Per-pack IOPSBatteryHealthState and Battery Service State; XPC getBatteryHealthState returns IOPSPrivateBatteryHealthState. These are outputs, not invented registry inputs. |
-| IOPS power-source health merge | `0x10001bf8c–0x10001c450` | unknown | Entitled power-source description merges persistent per-pack history into BatteryPacks[*].BatteryHealth. The saved failed writer never established the expected output. |
-| System Information | reporter `+0x1608–+0x1738` | unknown | First active pack's BatteryHealth; service state exactly 0 => Normal; missing/nonzero => Service Recommended. Nonnegative Maximum Capacity Percent => clamped percentage; missing/negative or service state 8 => em dash. Candidate runtime remains unqualified. |
-| Cross-boot persistence / UI / replacement | saved logs plus synthetic aggregate identity | ours-missing | No durable backend qualified; no successful UI result; synthetic logical identity cannot detect physical pack replacement. No previous history is cleared to hide this. |
+| IOPS power-source health merge | `0x10001bf8c–0x10001c450` | ours-OK | The successful `bh2-opt1` reporter result establishes the functional merge/output path for the healthy fixture. Earlier failed writers did not establish it. |
+| System Information | reporter `+0x1608–+0x1738` | ours-OK | `bh2-opt1`: Normal / Maximum Capacity 96% / Cycle Count 122. Faulted/authentication cases and longitudinal history remain outside this PASS. |
+| Cross-boot persistence / replacement | saved logs plus synthetic aggregate identity | ours-missing | No durable backend or reboot history qualified; synthetic logical identity cannot detect physical pack replacement. No previous history is cleared to hide this. |
 
 SMC is involved in other power/pack-management work, but neither branch of
 this persistent writer sends an SMC key write, opens AppleSmartBatteryPack as
@@ -324,9 +333,9 @@ unchanged) is therefore the exact, minimal single-site edit needed to preserve
 the canonical `IODTNVRAM` receiver at `IODeviceTree:/options`. Because
 `ArmDTPlatform` is linked into the kernel binary (`stage_platform` in
 `tooling/ci/k27-kernel.sh`), shipping it requires a dedicated kernel build and
-separate RAM qualification (not mixed into the `v13.1y12u` ESP-only daily
-update on kernel `0076`). Durable cross-reboot NVRAM persistence remains a
-separate follow-up requirement (`IONVRAMController`).
+separate RAM qualification (subsequently passed by `v131y12u-bh2-opt1`, not mixed
+into the `v13.1y12u` ESP-only daily update on kernel `0076`). Durable cross-reboot
+NVRAM persistence remains a separate follow-up requirement (`IONVRAMController`).
 
 ### If the receiver is the actual IODTNVRAM
 
@@ -342,7 +351,7 @@ separate follow-up requirement (`IONVRAMController`).
 | IONVRAMCHRPHandler::sync | `0xfffffff00c20feb0` | Calls serializeVariables at `0xfffffff00c20fef0`; logs nonzero result and returns it at `0xfffffff00c20ff14`. |
 | IONVRAMCHRPHandler::serializeVariables | `0xfffffff00c20ee54` | Controller pointer at this+`0x18`; null test `0xfffffff00c20eec0–0xfffffff00c20eec4`, also after the lock assertion at `0xfffffff00c20f7ac`. Null branch logs No _nvramController at `0xfffffff00c20f7d4`; constructs `0xe00002bd + 0x1b = 0xe00002d8` at `0xfffffff00c20f7dc–0xfffffff00c20f7e4`. |
 | IODTNVRAM::registerNVRAMController | `0xfffffff00c2160fc` | If format exists, delegates to format setController at `0xfffffff00c216198`. Does not create a controller from proxy data. |
-| IONVRAMCHRPHandler::setController | `0xfffffff00c20fdd0` | Installs controller if absent, then reloads backing data. Controller registration is not a harmless flag toggle. |
+| IONVRAMCHRPHandler::setController | `0xfffffff00c20fdd0` | Installs controller if absent, then reloads bank selection/generation from backing headers. This does not restore the variable dictionary; see the durable design. |
 
 Only the special string-valued `IONVRAM-SYNCNOW-PROPERTY` /
 `IONVRAM-FORCESYNCNOW-PROPERTY` branches call syncInternal
@@ -390,7 +399,7 @@ system-variable policy context; it supplies neither missing BatteryData, a
 correct options receiver, nor persistence. It is not the selected fix.
 
 A RAM-only controller could let sync report success but would still lose
-history across reboot. Registering it can reload/merge its own bank image;
+history across reboot. Registering it changes bank selection/generation;
 blank backing, false successful durability and interactions with Image4's
 global NVRAM consumer make it unsuitable as a battery-only repair. Real storage
 requires an owned durable medium, crash-consistent updates and boot reload,
@@ -418,7 +427,8 @@ measured pack inputs and FeatureFlags, and the
 [IOService adapter](../../package/PianoPower/PianoBattery.cpp) registers the pack
 before the source's discovery/update. It supplies no precomputed maximum or
 condition. This repairs the earlier input gap and reproduces the failed run's
-pack shape; **it does not repair the persistent backend**.
+pack shape. With the routing repair, `bh2-opt1` proves live storage/UI success;
+**it does not supply a durable backend**.
 
 ## Host regression scope and validation
 
@@ -464,7 +474,7 @@ Prior publisher-port validation (2026-11-27, retained for provenance):
 | `python3 scripts/ci/privacy-scan.py` | **PASS:** 0 hits, 0 refused files. Staged additions and the full branch diff also pass with 0/0. |
 | `git diff --check` | **PASS.** |
 
-Current root-cause branch validation (2026-11-27):
+Root-cause investigation validation (2026-11-27):
 
 | Command / check | Result |
 |---|---|
@@ -479,64 +489,394 @@ changed by this root-cause analysis. Existing contract tests already cover raw
 Unsupported/NotReady normalization, ignored sync failures and reboot loss.
 Passing them is not qualification of a real backend or a storage repair.
 
+### ArmDTPlatform opt-in validation
+
+[The host regression](../../tooling/k27/test-armdt-options.py) applies the
+platform patch to a synthetic fixture in CI and to the pinned staged source
+when run directly with `PIANO_K27_TREE`. It checks that the sole source change
+is the exact `excludeList()` literal. The publication model reproduces the
+baseline shadowing and preserves one canonical `gIOOptionsEntry` through
+repeated nub publication with the patch. It keeps `chosen`, `cpus`, `arm-io`,
+`defaults`, `product`, and `buttons` published. The build fixtures exercise the
+local and CI entry points in both modes, including a rejected gate-off reuse of
+a patched tree.
+
+All three focused host tests pass against both the fixture and the staged
+ArmDTPlatform source. Compiling the patched source with the native recipe and
+archiving it with `xcrun libtool` yields an arm64e `libArmDTPlatform.a` with the
+patched `excludeList()` literal. The model covers publication and build
+selection. NVRAM validation and permissions remain in the original kernel
+methods; `bh2-opt1` subsequently verified this key's live success, while broader
+permission-denial and fault cases remain open.
+
+A native smoke build also passed in a temporary APFS clone of the supplied
+`0070` source snapshot, using the `0065` layout reference. The preparer
+regenerated the clone's compile recipes, rebuilt the archive, and linked
+`kernel-k273-0065-opt-s0001-native.macho` with the patched literal. The smoke
+build used explicit host scheduling settings and disabled dSYM and CTF
+generation for the sandbox. The attempt to take the supplied snapshot to
+`0076` stopped on the `0073` patch context in `osfmk/arm64/machine_routines.c`.
+
+The combined `tooling/k27/` and `package/PianoPower/tests/` self-test run
+passed 24 tests with 3 configured skips. The documentation link, privacy, and
+Git whitespace checks passed.
+
+### Live RAM qualification (`v131y12u-bh2-opt1`, 2026-11-27)
+
+Volatile-Data RAM qualification (`data-persist=0`, commit `60ff91d2`, opt-in kernel `0076-opt` `e027ae7f…`, KC
+`345bb8fe…`, image `c5a29c58…`, `piano-power-ps-fields=1 piano-power-ps-health=1`) **PASSED (`rc=0`, 185 s, 84 PASS /
+0 FAIL / 0 VOID)**:
+
+- `IODeviceTree:/options` resolved directly to `options <class IODTNVRAM, id 0x10000011a>` (zero shadowing
+  `IOPlatformDevice` nubs; `chosen`, `cpus`, `arm-io`, `defaults`, `product`, and `buttons` all preserved).
+- `IODTNVRAMDiags` reported `CommonUsed=315` (`SystemUsed=0`, `Version=1`) and
+  `"02:battery-health"={"Read"=2,"Write"=40,"Present"=Yes,"Size"=193}`. `nvram -p` read back Apple `powerd`'s
+  `battery-health` JSON record (`Battery Serial: Piano-bq27z561-A+B`, `Maximum Capacity Percent: 96`,
+  `CycleCount: 122`, `Battery Service Flags: 4`, `Battery Service State: 0`) with **0** `0xe00002ca`/`0xe00002d8`
+  `powerd` errors.
+- `system_profiler SPPowerDataType` reported **`Cycle Count: 122`**, **`Condition: Normal`**, and
+  **`Maximum Capacity: 96%`**, with `MaxCapacity=100`, 80/75% charge hold, and Charge Pump OFF unchanged and zero
+  panics or crashes.
+- Installed daily **`v13.1y12u`** stays unchanged on stock `0076` (`piano-power-ps-fields=0`, `piano-power-ps-health=0`)
+  until promotion is separately decided; durable cross-reboot NVRAM storage (`IONVRAMController`) remains a separate
+  design item. [November 27 results](../results-2026-11-27.md#bh-2-opt-in-armdtplatformexcludelistoptions-ram-qualification-v131y12u-bh2-opt1)
+
+## Durable NVRAM persistence design (post-v131y12u-bh2-opt1)
+
+**Recommendation: choose Path A for the next separately authorized opt-in
+promotion; keep Path B HOLD.** `0076-opt` fixes routing and needs no controller
+to produce correct live health output. Durable powerd history has value, but a
+controller alone neither restores it at boot nor makes the existing CHRP error
+handling a crash-safe storage protocol. This section is architectural analysis,
+with no implementation, image build or device operation.
+
+### Evidence and local source boundary
+
+Read the saved `20261127-runs/v131y12u-bh2-opt1` capture on the host. Its
+`RESULT.md` reports PASS with `data-persist=0`, both publisher opt-ins and
+`piano-power-ps=1`; the owner Data store was not resumed. `dt-options.txt:3`
+shows IODTNVRAM. `sp-power.txt:14–16` shows 122 cycles, Normal and 96%.
+`nvram-x.plist` contains a 177-byte JSON root `BatteryPacks`, pack `0`, with six
+fields listed below. `iodtnvram-summary.txt:1` reports CommonUsed=315,
+SystemUsed=0, Version=1. `console.out:1144,1165,1168` still reports no controller,
+Image4 immutable NVRAM and allowed-to-mutate=0. The latter coexists with the
+successful ordinary variable write; it is not a reason to relax security.
+The saved powerd category capture has no health messages, so this evidence
+does not supply an independently instrumented storageType or raw setter return.
+
+| Saved input | SHA-256 |
+|---|---|
+| `nvram-x.plist` | `3ea5533c3d79ddb29e3b0a53f1530a0020b65bce275515eb119e3afc7cb4031d` |
+| `sp-power.txt` | `5aa007218ca597977f8888c1b828e9c9109fd00e8b0844b413d67c187de311bb` |
+| `console.out` | `e8c481eb792a6ff683d53be1164994eb87d6429c7914c79878255c3f4c38f310` |
+
+The configured `$PIANO_K27_TREE/out/k27/xnu/` was read directly, including
+`iokit/Kernel/IONVRAM.cpp`, `IONVRAMCHRPHandler.cpp`,
+`iokit/IOKit/nvram/IONVRAMController.h` and
+`iokit/Families/IONVRAM/IONVRAMController.cpp`. Those four files are byte-identical
+in the saved `0076-opt` build tree. The two kernel source hashes are respectively
+`f295f59b8a55a50f997a64ed66383f5c2452433de84c856491c58fadf465f69e` and
+`1cf2f60fbd4c37bfbdcb6d0a7a4843292d180d423d30425f12202907deb27643`.
+Also inspected the [platform patch](../../patches/armdtplatform/README.md),
+[NativeRamBlock](../../package/NativeRamBlock/NativeRamBlock.cpp),
+[overlay format](../../package/NativeRamBlock/PersistOverlay.h),
+[NativeUfs](../../package/NativeUfs/NativeUfs.cpp), its
+[write-window enforcement](../../package/NativeUfs/RootCommands.h), and
+[ESP builder](../../tooling/persist/build-esp.py). No raw registry, NVRAM dump,
+Apple binary, unit identity or network value is included here.
+
+| Capability | Status | What is established / still needed |
+|---|---|---|
+| Canonical options receiver and live JSON storage | ours-OK | Saved `bh2-opt1` PASS, exact single-literal platform repair; ordinary CHRP writes work without a controller. |
+| Healthy live IOPS / reporter output | ours-OK | Normal / 96% / 122 for this complete measured sample; not a general fault/authentication qualification. |
+| Space for this record | ours-OK | 315/2048 common bytes used with this key set. Future size pressure remains possible; no system partition is needed for this PASS. |
+| Cross-reboot battery-health history | ours-missing | Empty proxy is regenerated; no persistent controller or restore path exists. Same UI numbers after a reboot would not prove saved history. |
+| Owned block I/O and bounded write windows | ours-OK | Existing Data store has FUA writes, cache sync, GPT/window and seed guards; these are reusable building blocks, not NVRAM persistence. |
+| Dedicated NVRAM allocation and boot import | ours-missing | Current overlay blocks are allocated; no NVRAM region, loader reader or approved mutable-key import exists. |
+| Crash-safe controller, retry and wear accounting | ours-missing | No implementation; two slots and checksums alone do not solve caller error handling. |
+| Image4/MAC-safe boot restore and media guarantees | unknown | Need consumer ordering, protected-key exclusion, corrupt/replayed-input tests and actual FUA/flush/power-loss qualification. |
+| Physical replacement identity / Bluetooth reconnect | unknown | Logical aggregate serial does not identify a replaced pack; NVRAM metadata is not a qualified pairing-key store. |
+
+### Path A: promote routing, retain explicitly volatile NVRAM
+
+Carry `ArmDTPlatform::excludeList()` returning `"('options')"` in `0076-opt`,
+and opt in with `piano-power-ps=1 piano-power-ps-fields=1
+piano-power-ps-health=1`. Keep publisher source defaults at 0 and retain the
+existing 8192-byte, one-bank CHRP proxy, 2048-byte common region and absent
+system region. The [ADT wrapper](../../tooling/adt/make-piano-adt.py) uses the
+local generator's `empty_nvram_proxy()` on every image generation; nothing
+updates that boot input from live IODTNVRAM. A normal restart, forced reset or
+power loss therefore discards live NVRAM changes. Persistent APFS Data does not
+change this: the Mac backend has no automatic CFPreferences fallback.
+
+At the next boot, powerd reads absent history, waits for valid pack telemetry,
+initializes a new record, writes JSON into live IODTNVRAM and publishes health.
+Invalid telemetry/authentication can still prevent initialization; Normal is
+not guaranteed merely because the route is fixed. Within a boot, a powerd
+restart can reuse the kernel's existing record; sleep/wake is not a reboot.
+Successful set/readback and powerd's ignored failing sync do not promise disk
+durability. This reboot behavior follows the source contract; the saved PASS
+did not perform a history-survival test.
+
+| Captured JSON field / input | Behavior after reboot with Path A |
+|---|---|
+| `Battery Serial` | Recreated from the publisher's same synthetic aggregate identity. It neither proves physical serial continuity nor detects replacement. |
+| `CycleCount` | Stored history's cycle anchor is recreated from the current gauge-derived count, not zero. Hardware cycle telemetry remains available; the prior history-update anchor and its five-cycle interval are lost. |
+| `Maximum Capacity Percent` | Reinitialized from current nominal/design telemetry: `ceil(100*8781/9200)=96` for the saved 122-cycle sample. Previous smoothing/decrement history is lost, so the number can move upward after reboot. The under-21-cycle seed of 104 is still UI-clamped to 100. |
+| `ts` | The software time marker is newly established by initialization/update; the old record's age/continuity is lost. Do not treat it as a pack manufacture date or a persistent lifetime counter. |
+| `Battery Service Flags`, `Battery Service State` | Recomputed by powerd's current input/authentication/service evaluation. Prior software-only or sticky history is not retained. Current measured faults must remain truthful; this PASS does not qualify every fault or auth case. |
+| Live capacities, voltage/current, state of charge and cycle telemetry | Republished from the gauges. Loss of powerd JSON does not reset gauge learning or hardware counts; retaining those in the gauges is distinct from retaining software health history. |
+
+The six keys above are the complete captured per-pack schema, not a claim that
+every future powerd record has only six keys. No historical fields are invented,
+and no stale record is deleted to obtain Normal. With a synthetic identity,
+durability would also retain potentially misattributed history after a physical
+pack change; Path B does not solve that identity limitation.
+
+| Other live NVRAM keys | Persistence requirement / consequence in Path A |
+|---|---|
+| `backlight-nits` | XNU permits user writes; the saved dump contains it. Persistence is useful for restoring brightness, but is not needed for BH-2. [PianoBacklight](../../package/PianoBacklight/PianoBacklight.cpp) applies its own boot brightness policy and has no NVRAM reader. Exact login/UI preference restoration remains unqualified; do not promise last-boot brightness. |
+| `bluetoothInternalControllerInfo`, `bluetoothExternalDongleFailed` | Both occur in the saved dump and have XNU's Bluetooth entitlement checks. They are controller/dongle metadata; their loss may require rediscovery. No evidence makes them a battery-health dependency or proves cross-boot pairing/reconnect without them. [Bluetooth keychain/pairing gaps](bluetooth.md) remain separate; persisting these keys does not supply AppleKeyStore or pairing keys. |
+| `boot-args`, network and security variables | Boot inputs continue to come from the existing boot configuration. A general NVRAM dump can contain network secrets; do not export or replay it as a health workaround. No security, boot-policy or Wi-Fi persistence is added by this design. |
+
+Path A adds no NVRAM flash writes, wear or disk crash-recovery machinery, and
+keeps current MAC, entitlement, deletion and Image4 behavior. Its cost is lost
+software history, possible boot-to-boot health variation, and unqualified
+non-health preference/reconnect behavior. It is a candid limited product
+contract, not durable NVRAM. A RAM-backed controller that merely suppresses
+the sync error would obscure that contract and is not recommended.
+
+### Path B: bounded controller plus owned storage and early restore
+
+**Storage choice.** Prefer a separately allocated 32 KiB region in the unused
+part of the owner `linux_data` tail reserve, with a versioned layout record and
+two 16 KiB slots. This is a proposed allocation, not permission to use an
+existing address. Prove it lies outside the Data window, root/image, diagnostic
+log/export windows, GPT and all other reservations. Keep the current Data
+window start and page mapping unchanged. A dedicated narrow NativeUfs aperture
+is needed: `native_ufs_store_*` currently exposes only the single opened Data
+window, and `hostWrite4k()` refuses other addresses. Reusing log writes or
+relaxing that range check is not acceptable.
+
+The Data **header itself is unsuitable**: `PersistOverlay.h::encodeHeader()`
+zeros and rewrites the whole 4096-byte block, including unused-looking bytes;
+its live extension occupies bytes 64–127. Blocks 1..B are the bitmap, followed
+immediately by all page blocks (`windowBlocks=1+B+pages`). An 8192-byte bank plus
+two independent commit records cannot fit there. Inserting blocks changes
+every subsequent offset and `data-store-lba` placement; it needs a versioned
+migration, compatible tools and backup/rollback, not an in-place header edit.
+The existing [seed/window guard](../data-store.md) must still keep foreign,
+read-only, failed or mismatched stores untouched.
+
+An **ESP alternative** is two preallocated fixed-size files/extents in owner
+ESP space. It makes a pre-kernel loader read easier, but FAT directory/FAT-chain
+updates are not transactional. Avoid allocation or rename during commits; pin
+and validate extents, exclude mounted filesystem writers, and preserve them
+across whole-ESP rebuild/update/rollback. Raw writes into FAT free clusters or
+payload files are unacceptable. NativeUfs has no existing ESP write aperture
+or runtime FAT transaction service, so this option adds boot-volume damage and
+installer coordination risks. The owner Data reserve is preferable if early
+loader access can be supplied. Neither option may read/write Android partition
+contents; never fall back to `userdata`, Android `persist`, boot slots or
+firmware partitions. Only read-only GPT discovery and explicitly owned ranges
+are candidates for the new service.
+
+**Controller contract and XNU traps.** Keep one logical 8192-byte CHRP bank;
+the two physical slots are private to the controller, not a gratuitous change
+to `nvram-bank-count`. Override `select(0)` (reject other banks), bounded reads,
+RAM-only `eraseBank()` staging, full-bank `write(0, ..., 8192)` and `sync()`.
+`eraseBank()` must never erase the last committed slot. Validate lengths with
+subtraction bounds, require the reviewed CHRP geometry, and initialize locks,
+buffers, medium and recovery state before `registerService()`: its base method
+immediately calls the platform's `registerNVRAMController()`.
+
+Local `IONVRAMCHRPHandler.cpp:723–747` calls select, erase, write, then **void**
+controller sync; select/erase errors are logged but do not stop the sequence.
+It replaces its cached image and clears `_newData` even if write failed.
+`IONVRAMController::sync()` has no IOReturn, so committing only there cannot
+communicate a failed durable write. Commit and confirm storage **inside
+`write()` before returning success**. Failed/deferred writes return an error;
+retain at most one validated, in-scope pending snapshot and a latched error.
+Use an independent bounded retry worker; CHRP cannot be trusted to retry it.
+Invalid/out-of-scope input is rejected without retry. Serialize commits and
+pending replacements so an old retry cannot overwrite a newer snapshot.
+Powerd also ignores explicit sync's result, so even this contract cannot make
+its success log a durable acknowledgement. Expose only payload-free committed
+sequence, pending/error and write-budget diagnostics.
+
+No filesystem or APFS dependency belongs under the CHRP controller lock: use
+preallocated buffers, finite UFS timeouts/retries and the transport's DMA
+quarantine rules. Coordinate admission, drain and cache sync with NativeUfs
+sleep/shutdown; refuse unsafe contexts and unavailable/read-only media. Panic
+or forced reset is never a required final flush. `data-persist=0/1`, unknown
+layout, kept/failed store or region mismatch must not acquire a write aperture
+or register a pretend durable controller.
+
+**Two-slot transaction.** Each 16 KiB slot can contain a 4 KiB metadata block,
+the 8 KiB bank, and a 4 KiB commit trailer. Metadata includes magic, version,
+fixed lengths, 64-bit sequence, owner-store/region binding, budget accounting
+and CRCs of metadata and payload; the trailer repeats the sequence and digest
+references. Sequence exhaustion or ambiguous metadata fails closed. The CRCs
+detect tears and random corruption; they provide no authenticity or anti-replay.
+
+1. Choose the inactive slot; invalidate only its trailer with FUA and a checked
+   cache barrier. Leave the active slot untouched.
+2. Write metadata and bank with FUA; perform checked cache sync and readback.
+   Validate all outer bounds/CRCs and CHRP header checksums, partition bounds
+   and full-bank Adler-32, not merely the Apple header's generation.
+3. Write the matching commit trailer last with FUA, checked sync and readback.
+   Only then report `write()` success. Do not maintain a separately mutable
+   active-slot pointer or erase the previous slot as cleanup.
+4. Recover by validating both complete slots and selecting the highest valid
+   sequence. A torn inactive candidate leaves the previous commit usable; a
+   completed commit can survive even if the caller missed its acknowledgement.
+   With no valid slot, retain the safe boot proxy and report degraded/volatile
+   operation; never autoformat foreign/corrupt storage or clear health history.
+
+This protocol assumes FUA and cache barriers survive actual power loss and
+that updating the inactive extent does not damage the active one. Existing
+Data-store qualifications are useful precedent, not proof for the new region
+or for correlated UFS failure. CRC and ping-pong cannot guarantee survival of
+both slots failing, media dishonesty or malicious edits.
+
+**Boot restore is separate work.** `IODTNVRAM::initImageFormat()` imports
+`/chosen/nvram-proxy-data`; CHRP `setController()` → `reloadInternal()` →
+`findCurrentBank()` reads only bank headers to select generation/bank. It does
+**not** load the bank payload into `_varDict`. Late controller registration
+would leave the empty proxy's variables in use and could overwrite saved
+history on the next sync. A durable write-only controller therefore fails the
+cross-reboot requirement.
+
+The preferred companion is a bounded pre-kernel loader reader that validates
+the owned slot and imports only reviewed mutable variables into the current
+boot's CHRP proxy before IODTNVRAM initialization and relevant Image4 consumers.
+The current host-generated ADT has no such hook. Verify the loader/consumer
+ordering and shared slot format explicitly; do not assume updating chosen
+after IODTNVRAM starts will reload it. A late kernel import would require an
+explicit, separately reviewed initialization protocol and dictionary update,
+not a property-set shortcut or a call to `reload()`.
+
+**Security and scope.** Preserve current authoritative boot/security values
+from the boot configuration. Never restore CSR/SIP, boot arguments, nonces,
+Image4 policy, ownership/security or entitlement-sensitive credentials from an
+unauthenticated disk bank. Keep MAC checks in `IOUserClient` and all existing
+IODTNVRAM permissions, GUID translation, type/space checks and never-delete
+policy for battery-health. No system partition or permissive fallback is added.
+Restored input needs strict bounds, duplicate/GUID/type validation and an exact
+mutable-key allowlist; start review with battery-health alone. Unknown keys
+are not implicitly safe because the live setter accepted them.
+
+A battery-only durable set is **not a transparent whole-bank controller**:
+other writers already change brightness/Bluetooth/network keys. Silently
+discarding those changes while acknowledging full-bank durability is invalid.
+The implementation must settle and test rejection/degraded behavior for
+out-of-scope changes, or expand the reviewed persistence contract safely.
+Generic full-bank replay needs a separate authenticated security design and
+is outside this proposal. CRC-only health history remains editable/replayable
+by a raw-storage attacker and must never become a security authority. Do not
+persist network/credential material under the initial health-only scope.
+
+Bind the region to owner-store identity/layout, not a kernel build tag. Define
+reset/seed replacement, flatten, backup, restore and rollback behavior in all
+formatting tools: they must preserve the region or explicitly retire it with
+the owner's approval. A mismatched binding refuses import/writes; it must not
+silently apply another store's history or use a Data reset to bypass XNU's
+never-delete policy. Synthetic pack identity remains an unresolved limitation.
+
+**Wear policy.** Compare bank bytes before writing; coalesce to one pending
+snapshot. XNU normal sync has a 15-minute limit, but first/forced/kernel sync
+can bypass it. Enforce an independent limit on **attempts**, including retries:
+for review, wait at least 15 minutes after boot and between attempts, cap 64
+attempts per boot and 100,000 lifetime attempts, and never bypass for force-sync
+or shutdown. These are proposed conservative limits, not measured endurance
+ratings. Persist conservative accounting; ambiguous post-crash budgets disable
+writes rather than resetting the allowance. Account for incomplete transactions
+and counter-write wear; a committed-generation counter alone is insufficient.
+
+The illustrated invalidation + metadata/bank + trailer transaction writes
+20 KiB without command retries. Fifteen-minute spacing permits at most 96
+transaction starts / 1.875 MiB nominal host writes per continuously active day
+before the per-boot cap. Charge transport write retries to the budget too;
+this nominal figure is not a physical-wear bound. UFS write amplification and
+endurance remain unknown.
+Do not discard `ts` or rewrite Apple's JSON semantics merely to reduce writes.
+Returning Busy while retaining a pending snapshot makes the early-boot/coalescing
+loss window explicit; committed history can lag current telemetry. Budget
+exhaustion leaves the last valid slot readable and reports persistence degraded;
+it never reports a new durable commit or affects battery/charging telemetry.
+
+Path B offers continuity of software capacity history and cycle anchors, at
+the cost of a storage format, early loader changes, transaction/error recovery,
+scope/security review and lifetime maintenance tooling. Those costs outweigh
+the demonstrated live BH-2 need today. Path A is ready for an opt-in promotion
+decision; Path B requires a separate authorization and qualification lane.
+
+Host validation for this documentation-only lane (2026-11-27):
+
+| Command | Result |
+|---|---|
+| `python3 scripts/ci/test-doc-links.py` | **PASS:** 176 Markdown files, 2371 relative links, 513 heading references, 62/62 driver index entries; 0 errors. |
+| `python3 scripts/ci/privacy-scan.py` | **PASS:** 0 hits, 0 refused files. |
+| `git diff --check` | **PASS.** |
+
 ## Fix-image gate
 
-**Status: HOLD — no verified single storage repair, no fix image.** A partition
-edit or controller stub does not directly solve the daily error-producing call.
+**Durable `IONVRAMController`: HOLD until explicitly authorized.** The saved
+`v131y12u-bh2-opt1` RAM PASS clears the live options-routing/healthy-output gate;
+it does not clear durable-storage, reboot, fault/authentication or physical-pack
+replacement gates. Recommend Path A with an explicit volatile-history contract.
+This analysis does not promote a daily profile or enable either publisher flag.
 
-**Path:** Daily: source → logical pack → absent cached BatteryData →
-`sub_10001eaa0` returns local NotReady → no persistent write. Enabled historical
-path: measured pack → reset/create success → `sub_100015fd0` →
-dataWrite:forPack → rootDictWrite → runtime backend → write/readback →
-BatteryPacks[0].BatteryHealth → System Information. On the Mac branch, correct
-options routing and a durable backend are separate requirements.
+For a later authorized Path A image, carry the
+[single-site platform patch](../../patches/armdtplatform/0001-exclude-options-from-createNubs.patch)
+using `PIANO_K27_ARMDT_OPTIONS=1` in the
+[27.3 preparer](../../tooling/k273/prepare-k27-tree.sh) or
+[CI platform stage](../../tooling/ci/k27-kernel.sh), plus the existing source and
+fields/health opt-ins. Preserve the qualified profile's other arguments and
+rollback image. Source defaults remain 0; health rollback is omission/0. Record
+that the existing normal-sync failure is a known durability limitation; do not
+claim persisted history from repeating Normal/96% on two boots.
 
-**Checks:** Fresh gates-off absence and local error origin are established;
-older gates-on construction/write failure is established. The daily receiver's
-Unsupported implementation and CHRP's missing-controller sync error are verified
-in 0076. Host tests pass within the bounds above. The older selected backend/raw
-return, a correctly routed permitted write, encoded size/partition usage and
-durable reboot history remain unqualified. Required later checks are actual
-storageType/MG DeviceClass, receiver class and identity at the write, raw IOKit
-status, unchanged MAC/entitlement decisions, write/readback and a true reboot
-readback. Then check Normal/maximum, truthful faults and pack-replacement
-identity limitations. Preserve source MaxCapacity=100, percentage, charging/AC
-state, 80/75 hold, fixed-PD policy and unknown time on AC idle/full/hold.
+Under `OWNER-1225`, Round 1 (**`v13.1y12v`**) promoted BH-2 `0076-opt` (Path A volatile NVRAM,
+`piano-power-ps-fields=1 piano-power-ps-health=1`) to the installed daily system after combined RAM qualification
+(`v131y12v-daily2`, 245 PASS / 0 FAIL) and verified it on disk across install (`inst-v131y12v-20261127-132723`,
+`0/882` `powerd` errors), post-install (`post-y12v-20261127-134331`: `IODeviceTree:/options == IODTNVRAM` with all 6
+siblings preserved, `02:battery-health` `Present=Yes Write=315`), and clean cold reboot survival
+(`reboot-verify-20261127-135722`: `0/655` `powerd` errors, `Condition: Normal / Maximum Capacity: 96% / Cycle Count: 122`).
+The volatile-history limitation remains explicit (cross-reboot persistence via `IONVRAMController` stays **HOLD**).
 
-**Root cause:** The daily `0xe00002d8, serviceFlags=4` is missing cached pack
-BatteryData with baseline service flags, expected with the publisher opt-ins
-off. It is not the kernel sync return. The earlier `0xe00002ca` is a later
-persistent-writer failure whose raw cause/backend was erased or not captured.
-The daily Mac write target would additionally dispatch to IOPlatformDevice's
-Unsupported method; even correcting that route leaves missing durability.
-No evidence supports missing system partition as the unique root cause.
+For the Round 2 RAM16G candidate (**`v13.1y12w`**, expanded under `OWNER-1355` to also include `piano-video-extra-ram=1`
+`region0`), set `PIANO_K27_ARMDT_OPTIONS=1` and `PIANO_K27_GPU_TIER_WC=1` together in the 27.3 preparer. The combined
+clone `k27-tree-gpu-tier-wc-armdt-options` produces `kernel-k273-0077-opt-s0001-native.macho` (`ca6f21ee…`) with 0075,
+0076, 0076-opt and 0077. Recheck `IODeviceTree:/options` as `IODTNVRAM` and live battery health alongside the GPU tier
+and video `region0` gates during the Round 2 RAM run and `>=960 s` soak. [Combined kernel recipe](ram-extra.md#round-2-kernel-with-ram16g-and-bh-2) · [Installed v13.1y12v](../results-2026-11-27.md#installed-v131y12v-esp-only-update-post-install-webgpu-and-cold-reboot-check-owner-1225-round-1)
 
-**ONE change:** **Design verified (`ArmDTPlatform::excludeList()` -> `"('options')"`):
-preserve the existing IODTNVRAM object (`0x10000011a`) as the canonical
-`IODeviceTree:/options` receiver during platform publication**, so
-`IODTPlatformExpert::processTopLevel()` (`IOPlatformExpert.cpp:1749`) stops
-creating the duplicate `IOPlatformDevice` nub (`0x10000014b`) that shadows it.
-Retain `IODTNVRAM`'s original validation/`setProperties` methods and security
-policies; keep `chosen`/`cpus`/`arm-io`/`defaults`/`product`/`buttons`
-unchanged. Do not implement a forwarding bypass or generic writable options
-dictionary. Because `ArmDTPlatform` is linked into the kernel binary
-(`tooling/ci/k27-kernel.sh` `stage_platform`), shipping this requires a
-dedicated kernel build and RAM qualification separate from the `v13.1y12u`
-kernel-`0076` daily line; no kernel/platform patch is committed here yet.
+Before any Path B fix image, require all of the following in its separate lane:
 
-For that one proposed change, the host review gate must prove a single canonical
-IODTNVRAM path, no duplicate/replacement on repeated nub publication, unchanged
-variable and MAC checks, unchanged boot-args/security variables, and clean
-gate-off behavior. Kernel/platform execution and crash/reboot durability cannot
-be established by the existing Foundation replay. If the historical backend is
-CFPreferences, this route repair does not address it. A persistent controller
-would be a separate design with the storage/security tradeoffs above, not an
-addition hidden inside this change. This is why no safe complete fix image can
-be selected from the present evidence.
+- An approved owner-only allocation, format and exact write aperture, proven
+  disjoint from Android, GPT, Data pages/bitmap/header, root, log/export and ESP
+  payloads; backup/migration/reset/rollback tools preserve the binding.
+- A reviewed early restore path and mutable-key contract; unchanged Image4,
+  SIP/CSR, MAC, entitlements and protected variables. Resolve whole-bank versus
+  health-only semantics and synthetic-identity limits before registration.
+- Host fault injection at every write/barrier boundary, both-slot corruption,
+  invalid lengths/CRCs/CHRP/GUIDs, sequence/budget limits, failed sync, read-only
+  and foreign stores, concurrent writes, DMA timeout and sleep/shutdown. Prove
+  last-committed recovery and no acknowledged-but-uncommitted controller write.
+- Separately authorized sacrificial-region media tests and true reboot readback:
+  verify the committed record **before powerd can recreate it**, including a
+  history/time marker that live telemetry cannot reproduce. Repeat under power
+  interruption; same UI output alone is insufficient. Check truthful faulted
+  health, finite common capacity and broader key rejection/reconnect behavior.
 
-Both `piano-power-ps-fields` and **BH-2 `piano-power-ps-health` stay default 0**;
-existing health opt-in still requires fields and source. No new enablement is
-made merely to remove the daily log. Rollback remains omission/0. **No SIP/CSR
-changes, no Image4/security weakening, no history deletion; 80/75 hold and Charge
-Pump OFF remain untouched.** No tablet, queue, frozen output, login secret,
-publish or push operation is authorized/performed by this work.
+The older failure diagnoses remain historical: daily local NotReady came from
+missing cached BatteryData; the old IOError masked a later writer failure with
+unknown raw cause/backend. They are not evidence against the new routing PASS,
+nor a justification for adding a system partition or weakening security.
+
+Keep source MaxCapacity=100, percentage, charging/AC state, unknown time on AC
+idle/full/hold, 80/75% hold, fixed-PD policy and Charge Pump / MiPPS defaults.
+No tablet access (including lock/queue helpers), image build/install, history
+deletion or Apple-payload/network-identity copying is performed in this lane.
+Commit locally on `codex/bh2-nvram-durable-design-ana`; **never push** under
+OWNER-1037's hold until **2026-11-30 10:37 SGT**. This task authorizes no push.

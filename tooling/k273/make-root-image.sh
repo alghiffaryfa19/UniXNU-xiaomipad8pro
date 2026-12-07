@@ -19,6 +19,18 @@ O=${1:-$I/root}
 M=$I/26C5035r
 OS=$M/141-22233-021.dmg
 SYS=$O/systemos.img
+TRUST=${K273_BASE_TRUST:-out/inputs/kernel.macho.trustcache}
+SEED=${K273_SEED:-out/inputs/scratch-data.img}
+[ -f "$TRUST" ] && [ -f "$SEED" ] || { echo 'set K273_BASE_TRUST and K273_SEED to the local trust bundle and Data seed' >&2; exit 1; }
+# Explicit digest overrides bind a custom seed and trust bundle to the
+# producer's manifest. The existing locally generated default files also work.
+if [ -n "${K273_BASE_TRUST:-}" ] || [ -n "${K273_BASE_TRUST_SHA256:-}" ]; then
+  TRUST_PIN=${K273_BASE_TRUST_SHA256:-$(python3 -c 'import json; print(json.load(open("tooling/repro/pins.json"))["root"]["trust"]["base_bundle_sha256"])')}
+  [ "$(shasum -a 256 "$TRUST" | cut -d' ' -f1)" = "$TRUST_PIN" ] || { echo 'K273_BASE_TRUST SHA-256 mismatch' >&2; exit 1; }
+fi
+if [ -n "${K273_SEED_SHA256:-}" ]; then
+  [ "$(shasum -a 256 "$SEED" | cut -d' ' -f1)" = "$K273_SEED_SHA256" ] || { echo 'K273_SEED SHA-256 mismatch' >&2; exit 1; }
+fi
 for f in "$OS" "$SYS" "$SYS.json" "$M/141-22233-021.dmg.aea.trustcache" "$M/141-22145-021.dmg.aea.trustcache" "$M/141-22106-021.dmg.trustcache"; do
   [ -f "$f" ] || { echo "missing $f (tooling/k273/ipsw-members.py, decrypt-aea.py, make-systemos.sh)" >&2; exit 1; }
 done
@@ -52,9 +64,9 @@ EOF
 ROOT_SHA=$(shasum -a 256 "$O/root.img" | cut -d' ' -f1)
 echo "$ROOT_SHA" > "$O/root.img.sha256"
 fi
-python3 tooling/k273/make-trust.py out/inputs/kernel.macho.trustcache "$M/141-22233-021.dmg.aea.trustcache" \
+python3 tooling/k273/make-trust.py "$TRUST" "$M/141-22233-021.dmg.aea.trustcache" \
   "$M/141-22145-021.dmg.aea.trustcache" "$M/141-22106-021.dmg.trustcache" "$O/kernel.macho.trustcache"
-cp "${K273_SEED:-out/inputs/scratch-data.img}" "$O/scratch-data.img"
+if [ ! "$SEED" -ef "$O/scratch-data.img" ]; then cp "$SEED" "$O/scratch-data.img"; fi
 python3 - "$O" "$IMAGE_BYTES" "$ROOT_SHA" <<'EOF'
 import hashlib, json, sys
 from pathlib import Path

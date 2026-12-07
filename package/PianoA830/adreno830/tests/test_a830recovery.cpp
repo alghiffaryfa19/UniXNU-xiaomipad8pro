@@ -198,12 +198,22 @@ static void testFailedRecovery()
         CHECK(gStatus.lost.back()[0]==c.stage && gStatus.lost.back()[1]==0x41 && gStatus.lost.back()[3]==uint32_t(kIOReturnTimeout));
         CHECK(gOps.count("fenceSignal")==0 && gOps.count("gate:0")==0 && gRecovery.stats().failures==1);
     }
-    /* A failing forceOff is recorded but the restart goes on (KGSL ignores it too); GBIF timeouts as well. */
+    /* GBIF diagnostic timeouts are recorded. A failed force-off must gate
+     * CP reset and replay, since the old ring may still belong to the GPU. */
     boot();
     gOps.fail["gmuForceOff"]=kIOReturnTimeout;
     gHw.gbifAck=false;gHw.rbbmGbifAck=false;
-    CHECK(gRecovery.recover(A830FaultHang,0)==kIOReturnSuccess && gRecovery.stats().gbifTimeouts==3);
-    CHECK(!gOps.lastArgs.rsccWake);
+    CHECK(gRecovery.recover(A830FaultHang,0)==kIOReturnTimeout && gRecovery.stats().gbifTimeouts==3);
+    CHECK(gRecovery.lost() && gOps.count("cpStart")==0 && gOps.count("fenceSignal")==0);
+    boot();
+    CHECK(gPower.accessBegin(false));
+    CHECK(gRecovery.recover(A830FaultHang,0)==kIOReturnTimeout && gRecovery.lost());
+    CHECK(gOps.count("gmuForceOff")==0 && gOps.count("cpStart")==0);
+    gPower.accessEnd(false);
+    boot();
+    CHECK(gPower.acquire()==kIOReturnSuccess);   /* a submit waiting behind the connection lock */
+    CHECK(gRecovery.recover(A830FaultHang,0)==kIOReturnSuccess && gOps.count("cpStart")==1);
+    gPower.release();
 }
 
 static void testColdRecovery()

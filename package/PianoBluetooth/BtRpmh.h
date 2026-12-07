@@ -56,6 +56,7 @@ inline int vrmSend(Rsc &rsc, const RscIo &io, uint32_t base, const PianoWcnVrmCm
   res = VrmResult();
   if (!io.rd || !io.wr || (!io.sleepMs && !io.delayUs) || !base || !cmds || !count || count > 3) return -22;
   const RscLayout &l = rsc.layout;
+  if (piano_wcn_vrm_enable_pending([&](uint32_t off) { return io.rd(io.ctx, off); }, l, base)) return -16;
   static const unsigned kOrder[3] = {2, 1, 0};
   for (unsigned k = 0; k < 3 && res.tcs < 0; ++k)
     if (!rsc.stuck[kOrder[k]] && io.rd(io.ctx, l.tcsStride * kOrder[k] + l.status)) res.tcs = int(kOrder[k]);

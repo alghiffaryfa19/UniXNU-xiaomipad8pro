@@ -49,6 +49,11 @@ enum WlfwStep : int {
   kWlfwStepRespondMem = 506, kWlfwStepMemReady = 507, kWlfwStepChipCap = 508, kWlfwStepRegdb = 509, kWlfwStepBoard = 510,
   kWlfwStepM3 = 511, kWlfwStepAuxUc = 512, kWlfwStepQdss = 513, kWlfwStepFwReady = 514, kWlfwStepIni = 515, kWlfwStepCfg = 516,
   kWlfwStepMode = 517, kWlfwStepDone = 518, kWlfwStepStopped = 519,
+  // piano-wifi-cal=1 (WifiCal.h), in place of 515-517 on a boot's first pass: the calibration mode, the wait for its done
+  // indication, the mode OFF, and the end of a calibration pass (the owner restarts the firmware into mission mode).
+  kWlfwStepCalMode = 520, kWlfwStepCalWait = 521, kWlfwStepCalOff = 522, kWlfwStepCalDone = 523,
+  // piano-wifi-softoff=1: from done, the mode OFF of a soft radio off (the chip stays powered, WLAN_EN high), and its end.
+  kWlfwStepModeOff = 524, kWlfwStepOff = 525,
 };
 
 enum WlfwError : int {
@@ -77,6 +82,12 @@ inline const char *wlfwStepName(int step)
   case kWlfwStepCfg: return "the host's configuration";
   case kWlfwStepMode: return "the mode";
   case kWlfwStepDone: return "done";
+  case kWlfwStepCalMode: return "the cold-boot calibration (mode 7)";
+  case kWlfwStepCalWait: return "waiting for the calibration to be done (indication 0x003e)";
+  case kWlfwStepCalOff: return "the mode OFF after the calibration";
+  case kWlfwStepCalDone: return "the calibration pass is over (the firmware restarts into mission mode)";
+  case kWlfwStepModeOff: return "the mode OFF of a soft radio off";
+  case kWlfwStepOff: return "the firmware is OFF (powered, WLAN_EN high)";
   default: return "stopped";
   }
 }
@@ -205,6 +216,9 @@ struct WlfwIo {
   int (*file_read)(void *ctx, const char *name, uint64_t offset, void *to, uint32_t bytes) = nullptr;
   // `bytes` of the window for the chip to read or write: the address the chip must use, 0 when there is no room.
   uint64_t (*memory)(void *ctx, uint32_t bytes, uint8_t **va) = nullptr;
+  // Optional: the memory of one region the firmware asked for, by its type (the calibration database's region is kept across a
+  // restart, WifiCal.h). Without it every region comes from `memory`.
+  uint64_t (*region)(void *ctx, uint32_t type, uint32_t bytes, uint8_t **va) = nullptr;
   void (*step)(void *ctx, int step, const char *what) = nullptr;
   // Every response that belongs to the request outstanding, and every indication, as it arrives (optional).
   void (*event)(void *ctx, const WlfwEvent &event) = nullptr;
@@ -217,6 +231,16 @@ struct WlfwClient {
   uint16_t result = 0, resultError = 0;
   bool waiting = false;                  // a request is out and its answer has not come
   unsigned mode = 0, shadow = 0;         // piano-wifi-mode, piano-wifi-shadow
+  // The cold-boot calibration on this pass (WifiCal.h): 0 none (the host capability says cal_done 0, today's exchange), 1 calibrate
+  // (cal_done 0, then mode 7 at the ready indication), 2 calibrated on an earlier pass (cal_done 1, the normal exchange).
+  unsigned cal = 0;
+  bool pendingCalDone = false;           // the calibration-done indication came before the answer to mode 7
+  bool calAccepted = false, calRefused = false, calIndicated = false, calOffAnswered = false, calOffRefused = false;
+  bool calGivenUp = false;               // the owner's deadline passed in a calibration step (the restart goes without it)
+  uint16_t calResult = 0, calError = 0;  // mode 7's refusal codes
+  // The soft radio off's mode OFF (wlfwModeOff): answered, refused (with its codes)
+  bool offAnswered = false, offRefused = false;
+  uint16_t offResult = 0, offError = 0;
   // what the firmware told us
   uint8_t radios = 0, macs = 0;
   bool singleChipMlo = false;
@@ -448,7 +472,7 @@ inline void wlfwBuildRespondMem(QmiWriter &w, const WlfwClient &c)
 
 // Starts the exchange: the step machine's first request. One exchange per boot (a restart would mean a firmware that has been
 // reloaded, which level 5 does not do).
-inline bool wlfwStart(WlfwClient &c, const WlfwIo &io, unsigned mode, unsigned shadow)
+inline bool wlfwStart(WlfwClient &c, const WlfwIo &io, unsigned mode, unsigned shadow, unsigned cal = 0)
 {
   if (c.step != kWlfwStepIdle) {
     wlfwdetail::fail(c, kWlfwErrState);
@@ -458,6 +482,7 @@ inline bool wlfwStart(WlfwClient &c, const WlfwIo &io, unsigned mode, unsigned s
   c.io = io;
   c.mode = mode;
   c.shadow = shadow;
+  c.cal = cal <= 2 ? cal : 0;
   c.step = kWlfwStepPhyCap;
   if (c.io.step) c.io.step(c.io.ctx, c.step, wlfwStepName(c.step));
   return wlfwdetail::request(c, kWlfwPhyCap, [](QmiWriter &) {});
@@ -483,13 +508,13 @@ inline bool wlfwEnter(WlfwClient &c, int step)
       qmiU8(w, 0x1b, 1);                      // tell us when calibration is done
     });
   case kWlfwStepHostCap:
-    return request(c, kWlfwHostCap, [](QmiWriter &w) {
+    return request(c, kWlfwHostCap, [&c](QmiWriter &w) {
       qmiU32(w, 0x10, 1);                     // one client of this firmware
       qmiU8(w, 0x13, kHostCapNmModem);        // this host's C-states, its internal sleep clock, its global PCIe reset
       qmiU8(w, 0x14, 1);                      // the host downloads the board file
       qmiU8(w, 0x16, 1);                      // the host downloads the PHY microcode
       qmiU8(w, 0x17, 1);                      // and keeps it in memory of its own
-      qmiU8(w, 0x1a, 0);                      // no calibration has been done
+      qmiU8(w, 0x1a, c.cal == 2 ? 1 : 0);     // whether a calibration has been done (on an earlier pass, WifiCal.h)
       qmiU8(w, 0x1c, kWlfwMemCfgModeDefault); // the full-size memory configuration
       qmiU64(w, 0x27, kWlfwFeatureList);      // no PERST# pull on reset; the auxiliary microcode is supported
     });
@@ -541,7 +566,27 @@ inline bool wlfwEnter(WlfwClient &c, int step)
   case kWlfwStepFwReady:
     if (!c.pendingFwReady) return true;
     c.pendingFwReady = false;
-    return wlfwEnter(c, c.mode ? kWlfwStepIni : kWlfwStepDone);
+    return wlfwEnter(c, c.cal == 1 ? kWlfwStepCalMode : c.mode ? kWlfwStepIni : kWlfwStepDone);
+  case kWlfwStepCalMode:
+    // As the chip's own driver on this tablet: the calibration mode straight after the ready indication, no configuration first.
+    return request(c, kWlfwWlanMode, [](QmiWriter &w) {
+      qmiU32(w, 0x01, kFirmwareModeCalibration);
+      qmiU8(w, 0x10, 0);                      // no hardware debugging
+    });
+  case kWlfwStepCalWait:
+    if (!c.pendingCalDone) return true;       // the firmware speaks next
+    c.pendingCalDone = false;
+    c.calIndicated = true;
+    return wlfwEnter(c, kWlfwStepCalOff);
+  case kWlfwStepCalOff:
+  case kWlfwStepModeOff:
+    return request(c, kWlfwWlanMode, [](QmiWriter &w) {
+      qmiU32(w, 0x01, kFirmwareModeOff);
+      qmiU8(w, 0x10, 0);
+    });
+  case kWlfwStepCalDone:
+  case kWlfwStepOff:
+    return true;
   case kWlfwStepDone:
     return true;
   default:
@@ -631,7 +676,8 @@ inline bool readMemRequest(WlfwClient &c, const QmiMessage &m)
     if (r.bad) return fail(c, kWlfwErrMessage), false;
     c.regionBytes += region.size;
     if (region.size && wlfwMemWanted(region.type)) {
-      region.address = c.io.memory(c.io.ctx, region.size, &region.va);
+      region.address = c.io.region ? c.io.region(c.io.ctx, region.type, region.size, &region.va)
+                                   : c.io.memory(c.io.ctx, region.size, &region.va);
       if (!region.address) {
         if (region.size > kWlfwChunkLimit) {
           c.memDelayed = true;   // too big for the window: ask the firmware to come back with smaller pieces
@@ -677,14 +723,16 @@ inline int wlfwReceive(WlfwClient &c, const uint8_t *data, uint32_t length)
 {
   using namespace wlfwdetail;
   QmiMessage m;
-  if (c.step == kWlfwStepStopped || c.step == kWlfwStepDone) return c.step;
+  if (c.step == kWlfwStepStopped || c.step == kWlfwStepDone || c.step == kWlfwStepCalDone || c.step == kWlfwStepOff) return c.step;
   if (!qmiParse(data, length, m)) {
     fail(c, kWlfwErrMessage);
     return c.step;
   }
   if (m.type == kQmiIndication) {
     ++c.indications;
-    const bool known = m.message == kWlfwRequestMemInd || m.message == kWlfwFwMemReadyInd || m.message == kWlfwFwReadyInd;
+    const bool calStep = c.step == kWlfwStepCalMode || c.step == kWlfwStepCalWait;
+    const bool known = m.message == kWlfwRequestMemInd || m.message == kWlfwFwMemReadyInd || m.message == kWlfwFwReadyInd ||
+                       (m.message == kWlfwCalDoneInd && calStep);
     const bool early = (m.message == kWlfwRequestMemInd && c.step < kWlfwStepHostCap) ||
                        (m.message == kWlfwFwMemReadyInd && c.step < kWlfwStepRespondMem) ||
                        (m.message == kWlfwFwReadyInd && c.step < kWlfwStepChipCap);
@@ -716,6 +764,15 @@ inline int wlfwReceive(WlfwClient &c, const uint8_t *data, uint32_t length)
       }
       c.pendingFwReady = true;
       if (c.step == kWlfwStepFwReady) wlfwEnter(c, kWlfwStepFwReady);
+      return c.step;
+    case kWlfwCalDoneInd:
+      // Only while a calibration was asked for: anywhere else it is counted, never acted on.
+      if (!calStep) {
+        ++c.unexpected;
+        return c.step;
+      }
+      c.pendingCalDone = true;
+      if (c.step == kWlfwStepCalWait) wlfwEnter(c, kWlfwStepCalWait);
       return c.step;
     default:
       ++c.unexpected;
@@ -800,6 +857,33 @@ inline int wlfwReceive(WlfwClient &c, const uint8_t *data, uint32_t length)
     if (!resultOk(c, m)) return fail(c, kWlfwErrResult), c.step;
     wlfwEnter(c, kWlfwStepDone);
     return c.step;
+  case kWlfwStepCalMode:
+    if (!qmiResult(m, &c.result, &c.resultError)) return fail(c, kWlfwErrMessage), c.step;
+    if (c.result != kQmiResultSuccess) {
+      // A firmware that will not calibrate is still at its ready indication: today's exchange goes on in this pass.
+      c.calRefused = true;
+      c.calResult = c.result;
+      c.calError = c.resultError;
+      c.pendingCalDone = false;
+      wlfwEnter(c, c.mode ? kWlfwStepIni : kWlfwStepDone);
+      return c.step;
+    }
+    c.calAccepted = true;
+    wlfwEnter(c, kWlfwStepCalWait);
+    return c.step;
+  case kWlfwStepCalOff:
+    // The calibration is in the host's memory either way: a refused OFF is noted, and the restart that follows resets the chip.
+    c.calOffAnswered = true;
+    c.calOffRefused = !qmiResult(m, &c.result, &c.resultError) || c.result != kQmiResultSuccess;
+    wlfwEnter(c, kWlfwStepCalDone);
+    return c.step;
+  case kWlfwStepModeOff:
+    c.offAnswered = true;
+    c.offRefused = !qmiResult(m, &c.result, &c.resultError) || c.result != kQmiResultSuccess;
+    c.offResult = c.result;
+    c.offError = c.resultError;
+    wlfwEnter(c, kWlfwStepOff);
+    return c.step;
   default:
     ++c.unexpected;
     return c.step;
@@ -809,7 +893,7 @@ inline int wlfwReceive(WlfwClient &c, const uint8_t *data, uint32_t length)
 // The owner's deadline for the step the client stands in.
 inline int wlfwTimedOut(WlfwClient &c)
 {
-  if (c.step == kWlfwStepDone || c.step == kWlfwStepStopped) return c.step;
+  if (c.step == kWlfwStepDone || c.step == kWlfwStepStopped || c.step == kWlfwStepCalDone || c.step == kWlfwStepOff) return c.step;
   c.timedOutWaiting = c.waiting;         // the request outstanding stays in pending/pendingMessage/out* for the log
   wlfwdetail::fail(c, kWlfwErrTimeout);
   return c.step;
@@ -828,5 +912,37 @@ inline bool wlfwQdssGiveUp(WlfwClient &c)
 }
 
 inline bool wlfwFinished(const WlfwClient &c) { return c.step == kWlfwStepDone; }
+
+// The owner's deadline passed in one of the calibration's steps (its answer to mode 7, the done indication, or the answer to the
+// OFF): the calibration pass ends there (kWlfwStepCalDone) and the owner restarts the firmware, with cal_done set only when the
+// done indication came. False in any other step (the owner then times the client out as usual).
+inline bool wlfwCalGiveUp(WlfwClient &c)
+{
+  if (c.step != kWlfwStepCalMode && c.step != kWlfwStepCalWait && c.step != kWlfwStepCalOff) return false;
+  c.calGivenUp = true;
+  c.timedOutWaiting = c.waiting;
+  c.waiting = false;
+  wlfwEnter(c, kWlfwStepCalDone);
+  return true;
+}
+// The calibration pass is over: the owner powers the chip down and runs the ladder again (WifiCal.h).
+inline bool wlfwCalEnded(const WlfwClient &c) { return c.step == kWlfwStepCalDone; }
+
+// A soft radio off (piano-wifi-softoff=1): the mode OFF on the finished exchange's link, the chip left powered. Only from done;
+// the answer ends in kWlfwStepOff. False when nothing was sent (the client was not done, or the request could not go out).
+inline bool wlfwModeOff(WlfwClient &c)
+{
+  if (c.step != kWlfwStepDone) return false;
+  c.offAnswered = c.offRefused = false;
+  return wlfwEnter(c, kWlfwStepModeOff) && c.step == kWlfwStepModeOff;
+}
+// The owner's deadline for that answer: the client ends in kWlfwStepOff with offAnswered false.
+inline bool wlfwModeOffGiveUp(WlfwClient &c)
+{
+  if (c.step != kWlfwStepModeOff) return false;
+  c.waiting = false;
+  wlfwEnter(c, kWlfwStepOff);
+  return true;
+}
 
 }  // namespace pianowifi

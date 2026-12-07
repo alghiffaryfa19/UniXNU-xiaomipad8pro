@@ -76,6 +76,10 @@ ShengUfs b11de87 (`UPSTREAM`) with the piano/SM8750 deltas, built as a k27 nativ
 - SM8750 register facts from the SoC layer: `GccUfs.h` and `SmmuTakeover.h` include `UniXNU-sm8750-common/kits/Sm8750Platform`
   (`NATIVE_UFS_SM8750=1`), the 1 MiB apps-SMMU window and the TLB sync after the stream bypass (as the SM8750 UniXNU ports).
 - Root partition `UFS_ROOT_PARTITION` = `linux_rootfs` (SHNGROOT manifest, `tooling/native/make-root-manifest.py`).
+- Phase A uses `native-ufs-root-part=macos_root data-store-part=macos_data` for persistent XNU boots.
+  The root and Data labels must identify unique non-ESP GPT entries on LUN 0.
+  An explicit name is matched in full, and a missing or ambiguous Phase A partition stops root publication.
+  The legacy `linux_rootfs` and `linux_data` arrangements continue to use their existing arguments and defaults.
 - Development build: no `NATIVE_VERIFIED_BLOCK` (windows published read-only without owner-signed block policies).
 - Completion interrupt (opt-in, off by default): `native-ufs-irq=1` attaches SPI 265 through the kernel's `armcpu_spi_attach`
   (`package/common/PianoIrq.h`'s `SpiLine`; this kernel has no mask call, so the source is masked with IE and a storm at the
@@ -108,4 +112,5 @@ ShengUfs b11de87 (`UPSTREAM`) with the piano/SM8750 deltas, built as a k27 nativ
   `ufshcd_configure_wb`): [docs/drivers/ufs.md](../../docs/drivers/ufs.md) §14.
   [docs/drivers/ufs.md](../../docs/drivers/ufs.md) §13.
 - Host tests: `tests/run-tests.sh` (the command, queue, link and power code against `tests/UfsModel.h`; the window reader's bounce
-  sizes, `tests/RootWindowRead.cpp`; the direct reads' PRDT and command, `tests/RootDirect.cpp`).
+  sizes, `tests/RootWindowRead.cpp`; the direct reads' PRDT and command, `tests/RootDirect.cpp`;
+  the legacy and Phase A GPT layouts and ESP discovery, `tests/StartupDiskEsp.cpp`).

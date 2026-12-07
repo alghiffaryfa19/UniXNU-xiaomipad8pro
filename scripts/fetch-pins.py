@@ -17,13 +17,10 @@ Special cases, matching tooling/unixnu.sh:
   Mu-Silicium   -> checked out as Mu-Silicium-piano (the checkout name the script and piano-uefi's
                    setup-deps.sh expect); its submodules are pinned in the lockfile too.
   piano-uefi    -> checked out as piano-uefi-UniXNU-piano, branch "unixnu" (the lockfile records it).
-  k27           -> the k27 tree: upstream Droid-VM/macOS-DroidVM at the pinned commit with this repository's
-                   patches/k27-tree on top, checked out as k27-tree by the helper in tooling/k27/.
 Commits are fetched by their SHA-1 with depth 1 (GitHub serves any reachable commit that way), so a
 pin costs one commit's tree, not the history.
 
-Written by SorasakiHinaHusband (pull request #2); --verify, --outdated, fetching by commit and the k27
-tree added for the repository's CI (docs/ci.md).
+Written by SorasakiHinaHusband (pull request #2); --verify, --outdated, and fetching by commit added for the repository's CI (docs/ci.md).
 """
 
 import argparse
@@ -39,7 +36,6 @@ from repo_manifest import load_manifest
 RENAMES = {
     "Mu-Silicium": "Mu-Silicium-piano",
     "piano-uefi": "piano-uefi-UniXNU-piano",
-    "k27": "k27-tree",
 }
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
@@ -93,11 +89,6 @@ def read_pins(lock):
                 raise ValueError(f"{label}: invalid submodule path {path!r}")
             if not isinstance(commit, str) or not SHA.fullmatch(commit):
                 raise ValueError(f"{label} submodule {path!r}: expected a 40-character lowercase hexadecimal SHA")
-        if name == "k27":
-            if not spec.get("patches") or not valid_path(spec["patches"]):
-                raise ValueError(f"{label}.patches: expected a repository-relative path")
-            if not isinstance(spec.get("tree"), str) or not SHA.fullmatch(spec["tree"]):
-                raise ValueError(f"{label}.tree: expected a 40-character lowercase hexadecimal SHA")
     return pins
 
 
@@ -210,12 +201,6 @@ def main():
             continue
 
         dest = os.path.join(root, RENAMES.get(name, name))
-        if name == "k27":
-            if args.dry_run:
-                print(f"would fetch the k27 tree -> {dest} @ {commit[:10]} + {spec['patches']}")
-                continue
-            sh(["bash", os.path.join(REPO, "tooling/k27/fetch-k27-tree.sh"), dest, args.lock])
-            continue
         head = checkout_head(dest)
         if head == commit:
             print(f"ok   {name} @ {head[:10]}")

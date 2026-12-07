@@ -93,8 +93,8 @@ UniXNU-piano (this repository), BSD-2-Clause-Patent:
     checks and the stream-match decode, re-expressed read-only in surveySmmu (no plan, no write); and copied byte for byte as
     SmmuStream.h but for its first three lines (the namespace pianousb -> pianowifi and one provenance line), which level 3 uses for
     stream 0x1401. PianoDwc3 is not modified.
-  package/PianoPower/FatVolume.c (sha256 9e1760dbcb8d194e0ef32587f375679344c63706a357c9372e80edfbb030decf) and FatVolume.h
-    (sha256 7e4107f10c6a157ac167575a4ac7c02cfdfc678d8077717490e015fffa85bf45) -> FatVolume.c / FatVolume.h: copied byte for byte but
+  package/PianoPower/FatVolume.c (sha256 8d12366e7fd3988a1c3c6ff08643e1bea8fc9197af4f1ec9cd4842da0e244d8f) and FatVolume.h
+    (sha256 a9f3dd267cd020c2473b1b81ad0dad9f3c872d892f75034aad40199067c57dfe) -> FatVolume.c / FatVolume.h: copied byte for byte but
     for two added provenance lines each (the build script checks they have not drifted). PianoPower is not modified.
   package/PianoPower/PianoAdspFirmware.c (sha256 85dade1f9003e9acd80c1bfeb9799c57350f57b73df2267fe52d27fb38f78793): how the
     firmware partition is read (NativeUfs's GPT lookup, 4096-byte block reads, one block cached for the ends of a range, FatVolume
@@ -298,3 +298,9 @@ Shared FAT refresh (2026-11-17): UniXNU-piano commit 8f4ce8914c0b,
   package/PianoPower/FatVolume.{c,h}, BSD-2-Clause-Patent. The optional bounded
   prefix API is used by Bluetooth only; default strict mounts are unchanged.
   Local copies retain the existing byte-for-byte owner integrity checks.
+
+Phase 4 resynchronizes the local FatVolume copies with package/PianoPower.
+BSD-2-Clause-Patent notice and provenance comments are retained. Source
+digests before the local provenance lines are inserted:
+  FatVolume.c 8d12366e7fd3988a1c3c6ff08643e1bea8fc9197af4f1ec9cd4842da0e244d8f
+  FatVolume.h a9f3dd267cd020c2473b1b81ad0dad9f3c872d892f75034aad40199067c57dfe

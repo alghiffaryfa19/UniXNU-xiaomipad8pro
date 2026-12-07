@@ -4,6 +4,8 @@
 # the package copies of install-functions.sh and install-gate.sh first (rssh, rsudo, put, settle, desk_login, create_remote, go_abl,
 # battery_preflight, live_boot, the silent gates). publish_ledger takes the verified image and SHA-256 as arguments. ms names the
 # boot image by a variable. No device action runs when this file is sourced.
+POOL_V10_ESP=esp-k273-v131y12y-v10-daily.img
+POOL_V10_BOOT=boot-piano-selector-apple-v10-tools-signed.img
 phase() { PHASE=$1; printf '%s\n' "$PHASE" > "${ROUND:?}/phase.next"; mv -f "${ROUND:?}/phase.next" "${ROUND:?}/phase"; }
 stop_capture() { if [ -n "${CAP:-}" ]; then kill "$CAP" 2>/dev/null || true; wait "$CAP" 2>/dev/null || true; CAP=""; fi; }
 fb() { sh "$WORK/tooling/native/tmo.sh" 15 fastboot -s "${PIANO_SERIAL:?}" "$@" 2>&1; }
@@ -22,9 +24,55 @@ disk_boot() {
     grep -aq '^\[usb-console\] connected:' "$CONSOLE" || return 2
 }
 ms() {
-    local log=$1
+    local log=$1 boot=boot-piano-macos-persistent-v5-signed.img
     shift
-    python3 "$MAINT" --session "$MSESSION" --boot-image "${BOOT_IMAGE:-boot-piano-macos-persistent-v5-signed.img}" "$@" > "$log" 2>&1
+    if [ "${BASE_IMG:-}" = "$POOL_V10_ESP" ]; then
+        boot=$POOL_V10_BOOT
+    else
+        boot=${BOOT_IMAGE:-$boot}
+    fi
+    python3 "$MAINT" --session "$MSESSION" --boot-image "${POOL_BOOT_IMAGE:-$boot}" "$@" > "$log" 2>&1
+}
+
+pool_v10_boot_sha() {
+    python3 - "$1" "$POOL_V10_BOOT" <<'PY'
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+out, boot = Path(sys.argv[1]), sys.argv[2]
+try:
+    signed = json.loads((out / 'boot-v10-tools-apple-picker.json').read_text())['signed'][boot]
+    with (out / boot).open('rb') as stream:
+        h = hashlib.sha256()
+        for block in iter(lambda: stream.read(1024 * 1024), b''):
+            h.update(block)
+        digest = h.hexdigest()
+        if stream.tell() != signed['bytes'] or digest != signed['sha256']:
+            raise ValueError
+except (OSError, TypeError, KeyError, ValueError):
+    sys.exit('v10 boot_a image must match its signed build record')
+print(digest)
+PY
+}
+
+pool_maintenance_entry() {
+    case "$MBOOT" in
+        maint-attach) say 'Use the v10 Tools picker to boot Maintenance OS. Waiting for its USB shell.' ;;
+        *)
+            go_abl || return 1
+            if [ "$1" = install ]; then
+                local battery minimum=${PIANO_INSTALL_MIN_MV:-3500}
+                battery=$(fb getvar battery-voltage | sed -nE 's/^(\(bootloader\) )?battery-voltage: ([0-9]{4,5})[[:space:]]*$/\2/p')
+                if ! [[ "$battery" =~ ^[0-9]{4,5}$ && "$minimum" =~ ^[0-9]{4}$ ]] || [ "$battery" -lt "$minimum" ]; then
+                    say "ABL battery-voltage ${battery:-unread} mV (minimum $minimum): back to the installed system"
+                    fb reboot > /dev/null || true
+                    return 1
+                fi
+            fi
+            ;;
+    esac
 }
 
 # A detached step may survive an SSH failure. Trust only a complete exit status.
@@ -51,6 +99,11 @@ dev_step() {   # STEP [VOL] [MAX_SECONDS]
 
 pool_gate_args() {
     local old profile
+    if [ "${BASE_IMG:-}" = "$POOL_V10_ESP" ]; then
+        # The profile checker compares the exact loader line and selected ADT tail.
+        printf '%s\n' 'data-persist=2 piano-usb=2 piano-usb-net=1 union-hide-lower=1 piano-power-cp-full=1'
+        return 0
+    fi
     [ -f "${POOL_BASE_GATE_SPEC:-}" ] && [ -f "${POOL_PROFILE_ARGS:-}" ] || return 1
     old=$(sed -n 's/^NEED_ARGS="\(.*\)"$/\1/p' "$POOL_BASE_GATE_SPEC") && [ -n "$old" ] || return 1
     profile=$(cat "$POOL_PROFILE_ARGS") && [ -n "$profile" ] || return 1

@@ -76,51 +76,56 @@ static void closeRelayFd(volatile sig_atomic_t *slot)
   sigprocmask(SIG_SETMASK, &old, NULL);
 }
 
-static int writeAll(int fd, const char *buf, size_t length)
+struct pending {
+  char bytes[4096];
+  size_t begin, end;
+};
+
+static int transient(void)
 {
-  while (length && !stopping) {
-    const ssize_t n = write(fd, buf, length);
-    if (n > 0) {
-      buf += n;
-      length -= (size_t)n;
-    } else if (n < 0 && errno == EAGAIN) {
-      usleep(1000);
-    } else if (n == 0 || errno != EINTR) {
-      return -1;
-    }
-  }
-  return length ? -1 : 0;
+  return errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK;
 }
 
-// Return the descriptor that closed or failed, or -1 when the relay can continue.
-static int copy(int from, int to)
+static int readPending(int fd, struct pending *p)
 {
-  char buf[4096];
-  const ssize_t n = read(from, buf, sizeof buf);
-  if (n == 0) return from;
-  if (n < 0) return errno == EINTR || errno == EAGAIN ? -1 : from;
-  return writeAll(to, buf, (size_t)n) ? to : -1;
+  const ssize_t n = read(fd, p->bytes, sizeof p->bytes);
+  if (n <= 0) return n == 0 || !transient() ? -1 : 0;
+  p->begin = 0;
+  p->end = (size_t)n;
+  return 0;
+}
+
+static int writePending(int fd, struct pending *p)
+{
+  const ssize_t n = write(fd, p->bytes + p->begin, p->end - p->begin);
+  if (n <= 0) return n == 0 || !transient() ? -1 : 0;
+  p->begin += (size_t)n;
+  return 0;
 }
 
 static int relay(int fd, int master)
 {
   static const char banner[] = "\r\npianousb-shell: a new shell on the tablet (exit starts another)\r\n";
-  if (writeAll(fd, banner, sizeof banner - 1)) return fd;
+  struct pending toDevice = {.end = sizeof banner - 1}, toShell = {0};
+  memcpy(toDevice.bytes, banner, toDevice.end);
   while (!stopping) {
-    fd_set r;
+    fd_set r, w;
     FD_ZERO(&r);
-    FD_SET(fd, &r);
-    FD_SET(master, &r);
-    const int n = select((fd > master ? fd : master) + 1, &r, NULL, NULL, NULL);
+    FD_ZERO(&w);
+    if (toShell.begin == toShell.end) FD_SET(fd, &r);
+    else FD_SET(master, &w);
+    if (toDevice.begin == toDevice.end) FD_SET(master, &r);
+    else FD_SET(fd, &w);
+    const int n = select((fd > master ? fd : master) + 1, &r, &w, NULL, NULL);
     if (n < 0) {
       if (errno == EINTR) continue;
       if (!stopping) fprintf(stderr, "pianousb-shell: select: %s\n", strerror(errno));
       return fd;
     }
-    int failed = -1;
-    if (FD_ISSET(fd, &r)) failed = copy(fd, master);
-    if (failed < 0 && FD_ISSET(master, &r)) failed = copy(master, fd);
-    if (failed >= 0) return failed;
+    if (FD_ISSET(fd, &r) && readPending(fd, &toShell)) return fd;
+    if (FD_ISSET(fd, &w) && writePending(fd, &toDevice)) return fd;
+    if (FD_ISSET(master, &r) && readPending(master, &toDevice)) return master;
+    if (FD_ISSET(master, &w) && writePending(master, &toShell)) return master;
   }
   return fd;
 }
@@ -151,7 +156,7 @@ int main(int argc, char **argv)
   struct sigaction sa = {.sa_handler = stop, .sa_mask = stopSignals};
   if (sigaction(SIGTERM, &sa, NULL) || sigaction(SIGINT, &sa, NULL)) return 1;
   while (!stopping) {
-    const int fd = open(device, O_RDWR | O_NOCTTY | O_CLOEXEC);
+    const int fd = open(device, O_RDWR | O_NOCTTY | O_CLOEXEC | O_NONBLOCK);
     if (fd < 0) {
       if (!stopping) sleep(2);
       continue;
@@ -184,7 +189,8 @@ int main(int argc, char **argv)
       if (pid > 0) shellFd = master;
       sigprocmask(SIG_SETMASK, &old, NULL);
       if (pid < 0) break;
-      const int failed = !stopping && master >= 0 && master < FD_SETSIZE ? relay(fd, master) : fd;
+      const int flags = !stopping && master >= 0 && master < FD_SETSIZE ? fcntl(master, F_GETFL) : -1;
+      const int failed = flags >= 0 && fcntl(master, F_SETFL, flags | O_NONBLOCK) == 0 ? relay(fd, master) : fd;
       closeRelayFd(&shellFd);
       reapShell(pid);
       if (failed == fd) break;

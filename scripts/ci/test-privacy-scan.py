@@ -72,6 +72,20 @@ class Negatives(unittest.TestCase):
     def test_marker(self):
         self.assertEqual(classes(J(['192.', '168.1.20']) + '  # privacy-scan: ok'), [])
 
+    def test_fixed_usb_agent_allowlist_is_file_and_address_specific(self):
+        firmware = 'firmware/patches/unixnu/0010-UniXNULib-piano-tools-suite.patch'
+        builder = 'tooling/k273/build-k273-esp.py'
+        endpoint = J(['192.', '168.88.2'])
+        nearby_address = endpoint + '0'
+        allow = ps.load_allow()
+        for path, expected in ((firmware, [nearby_address]), (builder, [nearby_address]),
+                               ('docs/x.md', [endpoint, nearby_address])):
+            with self.subTest(path=path):
+                hits = []
+                ps.scan_line(path, 1, f'{endpoint}:2323 {nearby_address}', allow, hits, diff=True)
+                self.assertEqual([(hit[2], hit[3]) for hit in hits],
+                                 [('LAN address', address) for address in expected])
+
 
 class GitDiff(unittest.TestCase):
     def setUp(self):

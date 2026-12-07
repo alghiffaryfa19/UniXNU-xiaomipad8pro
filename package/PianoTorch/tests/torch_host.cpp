@@ -190,6 +190,8 @@ static void testConstants()
   CHECK(itargetForMa(50) == 4 && itargetForMa(100) == 9 && itargetForMa(400) == 39 && itargetForMa(10) == 0 && itargetForMa(5) == 0);
   CHECK(itargetForMa(45) == 3 && maForItarget(3) == 40);   // rounds down, never up
   CHECK(kDefaultLevel == 0 && kDefaultOnMa == 400 && kDefaultMaxMa == 400 && kHardMaxMa == 400);
+  CHECK(!bootLevelEnabled(kDefaultLevel) && bootLevelEnabled(1) && bootLevelEnabled(2));
+  CHECK(!bootLevelEnabled(3) && !bootLevelEnabled((1ull << 32) + 2) && !bootLevelEnabled(UINT64_MAX));
   CHECK(clampMa(500, 100) == 100 && clampMa(1, 100) == 10 && clampMa(80, 500) == 80 && clampMa(500, 500) == 400);
   CHECK(boundedRequest(0, 100) == 0 && boundedRequest(50, 100) == 50 && boundedRequest(1ull << 32, 100) == 100);
   CHECK(boundedRequest(UINT64_MAX, 1800) == 1800);
@@ -350,6 +352,7 @@ static void testOnOff()
   // clamped to the configured default cap (400 mA) and lower custom caps; the seconds to maxS
   o = t.request(3000, 900, 99999, temps);
   CHECK(o.lit && t.ma() == 400 && t.itarget() == 39 && t.deadlineMs() == 3000 + 1800 * 1000);
+  t.request(3001, 0, 0, temps);
   Torch ubuntuCap(p.bus, g, kUbuntuTorchMaxMa);
   o = ubuntuCap.request(3500, 400, 10, temps);
   CHECK(o.lit && ubuntuCap.ma() == 100 && a.flash(kRegItarget0 + 1) == 9 && a.flash(kRegTorchClamp) == 9);
@@ -432,6 +435,41 @@ static void testOnOff()
   CHECK(!staleFlash.ok && staleFlash.failedReg == kRegChanEn && a.writes.empty());
 }
 
+static void testPreflightAndWatchdog()
+{
+  Arbiter a;
+  piano(a);
+  Port p(true);
+  GuardConfig g;
+  g.maxS = 10;
+  Torch t(p.bus, g, 250);
+  CHECK(t.requestLadder(0, 300, {}).reason == Reason::invalidRequest && a.writes.empty());
+  CHECK(t.requestLadder(0, 199, {}).reason == Reason::invalidRequest && a.writes.empty());
+  a.r(kPpid, kRegStatus2) = kSts2Otst1;
+  CHECK(t.request(0, 100, 1, {}).reason == Reason::pmicThermal && a.writes.empty());
+  a.r(kPpid, kRegStatus2) = 0;
+  a.unreadableRegs[kRegIntRtSts] = true;
+  CHECK(t.requestLadder(0, 200, {}).reason == Reason::statusUnreadable && a.writes.empty());
+  a.unreadableRegs[kRegIntRtSts] = false;
+  CHECK(t.request(0, 100, 5, {}).lit);
+  CHECK(t.request(4999, 200, 10, {}).lit && t.deadlineMs() == 10000);
+  CHECK(t.request(9999, 100, 10, {}).lit && t.deadlineMs() == 10000);
+  const auto expired = t.request(10000, 100, 10, {});
+  CHECK(!expired.lit && expired.reason == Reason::timeout && expired.steps.readbacks == 4);
+  CHECK(!a.flash(kRegChanEn) && !a.flash(kRegModuleEn));
+  CHECK(t.requestLadder(20000, 200, {}).lit);
+  a.r(kPpid, kRegStatus3) = 0x01;
+  const auto faultAtDeadline = t.poll(30000, {}, /*ladder=*/true);
+  CHECK(faultAtDeadline.reason == Reason::pmicTimer && faultAtDeadline.steps.readbacks == 4);
+  CHECK(!a.flash(kRegChanEn) && !a.flash(kRegModuleEn));
+  a.r(kPpid, kRegStatus3) = 0;
+  CHECK(t.requestLadder(90000, 200, {}).lit);
+  CHECK(t.quiesce(90001, Reason::sleep).steps.readbacks == 4);
+  t.resume();
+  const size_t writes = a.writes.size();
+  CHECK(t.requestLadder(90002, 200, {}).reason == Reason::sleep && a.writes.size() == writes);
+}
+
 static void testLadder()
 {
   for (const unsigned cap : {kUbuntuTorchMaxMa, kDefaultMaxMa}) {
@@ -444,10 +482,9 @@ static void testLadder()
     for (const unsigned ma : kLadderLevelsMa) {
       if (ma > t.maxMa()) break;
       CHECK(ma == (completed + 1) * 100);
-      const auto on = t.request(start, ma, kLadderWindowSeconds, {});
+      const auto on = t.requestLadder(start, ma, {});
       CHECK(on.lit && on.ma == ma && on.steps.ok && on.steps.writes == 12 && on.steps.readbacks == 12);
       CHECK(on.live.ok && on.live.lit(kPianoChannelMask));
-      t.setTestMode(true);
       const unsigned target = ma / 10 - 1;
       CHECK(a.flash(kRegItarget0) == target && a.flash(kRegItarget0 + 1) == target);
       CHECK(a.flash(kRegTorchClamp) == cap / 10 - 1 && a.flash(kRegIres) == kPianoChannelMask);
@@ -779,8 +816,8 @@ static void testProbeSafety()
   // Only the selected pair's open bits trip its window. An open on A can still be followed by B.
   a.r(kPpid, kRegStatus1) = 0x02;
   auto open = t.requestProbe(0, 100, 15000, cool, pianoPair, false);
-  CHECK(!open.lit && open.reason == Reason::channelOpen && open.sampled && open.live.chanEn == pianoPair);
-  CHECK(open.cleanedUp && open.cleanup.ok && a.flash(kRegChanEn) == 0 && a.flash(kRegModuleEn) == 0);
+  CHECK(!open.lit && open.reason == Reason::channelOpen && open.sampled && !open.live.chanEn);
+  CHECK(open.steps.writes == 0 && a.flash(kRegChanEn) == 0 && a.flash(kRegModuleEn) == 0);
   const size_t beforePulse = a.writes.size();
   CHECK(t.requestProbe(500, 50, 0, cool, pianoPair, true).reason == Reason::channelOpen && a.writes.size() == beforePulse);
   const auto spare = t.requestProbe(1000, 9999, 15000, cool, sparePair, false);
@@ -845,6 +882,7 @@ int main()
   testSurvey();
   testOnOff();
   testLadder();
+  testPreflightAndWatchdog();
   testLadderReadFailures();
   testFailures();
   testGuard();

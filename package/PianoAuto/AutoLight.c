@@ -44,7 +44,8 @@ int pal_settled(const PalLight *l)
 
 static int32_t took(PalLight *l, int32_t target, uint64_t now)
 {
-    l->tick_at = pal_settled(l) ? 0 : now + PS_ALS_PUBLISH_MS;
+    const uint64_t next = now + PS_ALS_PUBLISH_MS;
+    l->tick_at = pal_settled(l) ? 0 : (next ? next : 1);  /* 0 is reserved for no timer */
     if (target >= 0) {
         l->target = target;
         ++l->targets;
@@ -99,11 +100,17 @@ int32_t pal_event(PalLight *l, uint32_t lux_bits, uint64_t now_ms)
     return took(l, ps_als_step_curve(&l->als, l->curve, l->floor, 1, milli, now_ms), now_ms);
 }
 
+static int smoothing_due(const PalLight *l, uint64_t now_ms)
+{
+    /* Run on rollback too, so the policy can re-anchor its clock. */
+    return now_ms - l->tick_at <= INT64_MAX || now_ms - l->als.last_ms > INT64_MAX;
+}
+
 int32_t pal_tick(PalLight *l, uint64_t now_ms)
 {
     pas_tick(&l->stream, now_ms);
     if (l->curve_waiting && l->stream.state == PAS_OFF) l->stream.rearm = 0;
-    if (!l->tick_at || now_ms < l->tick_at) return -1;
+    if (!l->tick_at || !smoothing_due(l, now_ms)) return -1;
     if (!l->stream.want || l->stream.state != PAS_ON) {
         l->tick_at = 0;
         return -1;
@@ -114,6 +121,7 @@ int32_t pal_tick(PalLight *l, uint64_t now_ms)
 uint64_t pal_deadline(const PalLight *l, uint64_t now_ms)
 {
     const uint64_t s = pas_deadline(&l->stream, now_ms), t = l->tick_at;
-    const uint64_t best = !s ? t : !t ? s : s < t ? s : t;
-    return best && best < now_ms ? now_ms : best;
+    if (!t) return s;
+    if (smoothing_due(l, now_ms)) return now_ms ? now_ms : 1;
+    return s && s - now_ms < t - now_ms ? s : t;
 }

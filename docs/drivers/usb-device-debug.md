@@ -14,6 +14,46 @@
   with **zero driver drops**.
   [November 27 RAM results](../results-2026-11-27.md#ram-qualification)
 
+## Host-only lifecycle audit (2026-11-28)
+
+The daily profile uses `piano-usb=2 piano-usb-net=1 piano-usb-net-txflow=1 piano-usb-shell=1 piano-usb-hid=1`.
+The descriptors, boot arguments and policy to keep a configured gadget across system sleep are the same.
+The Ethernet function advertises CDC-NCM and transports Ethernet datagrams in NTB16 blocks. ECM class requests used by
+NCM share the communications interface. There is no separate ECM bulk endpoint or queue.
+
+| Path | Finding and repair |
+| --- | --- |
+| DWC3 DMA and resets | A refused END TRANSFER left software free to reuse the slot even though the controller could still own it. A stale completion could also clear software ownership after the payload TRB completed while the terminal ZLP still belonged to the controller. The driver checks both TRBs, retires a slot only after confirmed completion or termination, and takes the soft-reset recovery path when ownership is uncertain. |
+| Soft disconnect and sleep | An unacknowledged event can prevent halt. Software disconnect now retires endpoints before clearing RUN_STOP, acknowledges events while waiting for halt, and discards old events at wake. The driver soft-resets DWC_usb31/32 before restarting a detached session. A configured gadget kept through sleep can still process a host reset on wake. [Linux DWC3 reference](https://github.com/torvalds/linux/blob/master/drivers/usb/dwc3/gadget.c) |
+| NCM TX and RX | Cutting the bulk pair during SET_INTERFACE used to leave carrier up if the status stage was abandoned. Carrier now falls as teardown starts and rises after alternate 1 completes. A refused interrupt START retains the speed and connection notifications for retry. A second loss during a family queue flush keeps TX admission closed until its flush completes. The driver clears both frame rings on loss and checks the RX session after mbuf allocation. The family owns a stalled mbuf until retry or flush. The driver frees accepted and dropped TX mbufs and frees RX mbufs if the copy fails or the session has ended. It hands successfully received mbufs to the interface. |
+| ACM and HID | `SET_CONFIGURATION 0/1`, reset, disconnect and handoff clear DTR and discard queued port-1 input and port-2 commands. Port 0 resumes its retained log from the queue and unfinished IN position, with a bounded overlap. Port 2 resets its partial command and releases held inputs. A port-1 write cut by a session change cannot continue into the new session. Nonblocking writes report actual progress when the ring fills. |
+| Shell relay | A blocked write used to prevent reads from either descriptor. The helper now uses nonblocking I/O with one retained chunk per direction and independently selects read and write readiness. The shell stays running across cable changes while the character device stays open. Device EOF or a descriptor failure still reaps the shell and reopens the device. |
+| Phase-U loan | Release requires confirmed endpoint retirement, halt, an empty event ring and a drained gadget interrupt handler. A pending sleep request is acknowledged before parking. Reclaim waits for wake, checks clocks and device role, and reports success after RUN_STOP takes effect. A second reclaim request cannot replace one already in flight. [B7 gate](usb-host.md#fix-image-gate) |
+| PianoNullEthernet | The built-in interface has no USB attachment, data pipe or output queue. It releases each submitted mbuf immediately and supplies the TimeSync identity independently of USB carrier. Its existing synchronous Wi-Fi stand-down is outside the USB session path. |
+
+The host regressions exercise staged USB packets, malformed and truncated NTBs, short pipe reads, chained-TRB ownership,
+TX saturation and repeated carrier changes during flush, and 64 composite churn cycles with loan and handback. The
+macOS PTY suite checks partial writes and fragmented commands through a saturated return path, a detached endpoint, shell
+reaping and reopen. The fake controller and output queue exercise software ownership rules with modeled events and packets.
+The arm64e builds and macOS 27.3 import and vtable checks cover `PianoDwc3`, `PianoUsbHID`, `PianoUsbNet` and
+`PianoNullEthernet`. PianoNullEthernet has no standalone host test suite.
+
+## Fix-image gate
+
+**HOLD (OWNER-1037).** This audit supplies host regression and 27.3 link evidence. Physical cable replug, wake, SSH and live
+Phase-U behavior still require owner-attended qualification. No image was booted or queued for this audit.
+
+**Path.** macOS CDC-ACM/NCM → DWC3 endpoint and event ring → kernel log cursor, `/dev/pianousb` and PTY, HID command worker,
+or the IONetworkingFamily output queue and `PianoUsbNet` frame rings. Phase U pauses the gadget on this same controller and
+restores it after xHCI returns the core to device mode.
+
+**Deciding checks.** With the daily boot arguments, interrupt a saturated bidirectional SSH transfer with a cable removal and
+with sleep/wake. Confirm that fresh SSH sessions produce exact bytes and checksums and compare data, queue and endpoint
+counters before and after. Check unconfigure/reconfigure with a partial shell command and a held HID report. Verify log resume,
+fresh shell I/O and release of held input. Compare a matched B7 handback and require successful DWC3 restart, re-enumerated
+ACM/NCM, fresh SSH, restored console and HID, and zero DMA/SMMU faults. The attended power and host gates still apply.
+[Transfer matrix](usb-net-reset.md#ram-qualification) · [B7 Fix-image gate](usb-host.md#fix-image-gate)
+
 ## Historical bring-up notes
 
 The design, boot arguments, test plans and measurements below describe the builds under test at the time.
@@ -103,7 +143,7 @@ select); `gcc-sm8750.c` / `tcsrcc-sm8750.c` for offsets. **Project-SunUEFI** (BS
 
 #### 4.1 Apple's device stack in the macOS 27.0.1 KC (vma2 26A434)
 
-From the KC's `__PRELINK_INFO` (`$PIANO_K27_TREE/out/kc/kc27.bin`, the base `tooling/kc/build-kc-k27.sh` links):
+From the KC's `__PRELINK_INFO` (the pinned vma2 base the KC linker reads from `K27_KC`):
 
 | Piece | In the KC | Note |
 |---|---|---|
@@ -778,12 +818,14 @@ never complete, and nothing soft-reset the core afterwards. Now, as the referenc
 - a bus reset keeps an armed SETUP TRB and takes EP0 first, then the other endpoints' END TRANSFER;
 - a not-ready event for a data or status stage while the gadget is in its SETUP phase with the SETUP TRB armed (`EP0: the core waits
   for the ... stage of a request not seen here`) gets SET STALL on EP0 only (the armed TRB stays);
-- an endpoint command whose CMDACT does not clear, or four EP0 recoveries with no completed control transfer in between, mark the
-  gadget wedged (`wedge N: ...`): no further endpoint command; the USB thread runs the controller recovery (`wedge recovery N`):
-  lines dropped and the link down without a command, RUN_STOP off with the events taken while it halts, DCTL.CSFTRST, the event
-  buffer and the device side again, RUN_STOP on: the Mac sees a detach and enumerates afresh. At most 3 in a row (the count starts
-  over once the Mac has configured the device again); then the core is left alone, as before. `piano-usb-wedge-sim=N` is its test
-  hook; the monitor's `usb` prints `wedge: ...` with the counters.
+- an endpoint command whose CMDACT does not clear, four EP0 recoveries without a completed control transfer, and event-ring
+  overflow or a malformed byte count mark the gadget wedged (`wedge N: ...`). An untrusted event batch is discarded, and a
+  pending ring fault also blocks a controller loan. The USB worker drops the lines and NCM carrier, then attempts recovery while
+  awake and clocked (`wedge recovery N`). It clears RUN_STOP, waits for the halt, and uses DCTL.CSFTRST to retire transfers before
+  rebuilding the ring and restarting the device. Failed attempts are one second apart, with at most three attempts in a row.
+  The budget resets on configuration, a system sleep park, or an observed disconnected-to-active link after exhaustion. Forced
+  VBUS can hide a physical unplug from the core. `piano-usb-wedge-sim=N` is the test hook, and the monitor's `usb` reports the
+  counters.
 - after each kept wake the event trace and the SETUP notes get a fresh budget (32 events, 16 SETUPs).
 
 ### 17. The cold start (`piano-usb-cold`, 2026-11-12)

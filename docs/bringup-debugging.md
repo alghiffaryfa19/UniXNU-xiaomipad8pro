@@ -87,15 +87,11 @@ when the macOS root moved to `linux_rootfs`. The maintenance RAM image remains p
 
 ## 4. Rebuild after a change
 
-Set `PIANO_K27_TREE` in the build environment to the prepared k27 source tree. The [lockfile](../unixnu.lock)
-pins its source, and the [k27 tree delta](../patches/k27-tree/README.md) documents its reconstruction. The
-[shell helper](../tooling/k27/k27-tree.sh) and [Python helper](../tooling/k27/k27_tree.py) resolve the setting.
-The tree supplies the kernel sources, kext compile recipes and generated headers, and the KC tooling.
-
-The [27.3 kernel preparer](../tooling/k273/prepare-k27-tree.sh) clones that tree, applies the 27.3 kernel and KC
-deltas and the native patches above `K27_TREE_TOP`, and relinks at the mac17j collection's segment addresses.
-Set `K27_TREE_TOP` to match the native patch level of the input tree (default `0066`). The mac17j base and other
-27.3 build inputs are described in the [27.3 line guide](k273-line.md) and [second-unit install guide](../skills/install-piano-macos/SKILL.md).
+Provide the verified KDK headers, ld-classic and native header sets described in the CI build guide.
+The [27.3 kernel preparer](../tooling/k273/prepare-k27-tree.sh) builds the pinned XNU source and platform
+libraries, applies the relink patches and links at the pinned mac17j collection's segment addresses.
+`K27_TREE_TOP` selects the base series (default `0066`). The build root holds the kernel and compile recipes.
+[Standalone inputs](ci.md#phase-3-standalone-kernel-build) · [27.3 line guide](k273-line.md)
 
 | Build or check | Entry point |
 |---|---|

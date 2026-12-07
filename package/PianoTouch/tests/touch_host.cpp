@@ -280,6 +280,9 @@ void testParse()
     bad = d;
     bad[0xffff] = 'X';
     CHECK(parseImage(bad.data(), uint32_t(bad.size()), im) == kErrImage);
+    bad = d;
+    put32(bad.data() + 8, 0xffffffffu);
+    CHECK(parseImage(bad.data(), uint32_t(bad.size()), im) == kErrImage);
     CHECK(parseImage(d.data(), 0x1000, im) == kErrParam);
   }
 }
@@ -324,16 +327,17 @@ void testBringUpBytes()
       CHECK(r.bb.maxLen <= 63 * 1024 + 1);
       std::vector<uint8_t> f(kMaxFrame + 8);
       r.m.produce(3, [](uint32_t, uint32_t) { return 0; });
-      CHECK(readFrame(r.c, f.data()) == kOk && f[0] == 0);
-      CHECK(frameKind(f.data()) == FrameKind::data && packetChecksum(f.data() + kTransportBytes, r.c.payload) == 1);
-      const PacketFields pf = packetFields(f.data() + kTransportBytes);
+      CHECK(readFrame(r.c, f.data(), uint32_t(f.size())) == kOk && f[0] == 0);
+      CHECK(frameKind(f.data(), uint32_t(f.size())) == FrameKind::data && packetChecksum(f.data() + kTransportBytes, r.c.payload) == 1);
+      PacketFields pf;
+      CHECK(packetFields(f.data() + kTransportBytes, r.c.payload, pf));
       CHECK(pf.marker == 0xa5 && pf.rows == 40 && pf.cols == 60 && pf.type == 3 && pf.counter == 0);
       r.m.produce(3, [](uint32_t, uint32_t) { return 0; }, true);
-      CHECK(readFrame(r.c, f.data()) == kOk && packetChecksum(f.data() + kTransportBytes, r.c.payload) == 0);
+      CHECK(readFrame(r.c, f.data(), uint32_t(f.size())) == kOk && packetChecksum(f.data() + kTransportBytes, r.c.payload) == 0);
       r.m.produce(3, [](uint32_t, uint32_t) { return 0; }, false, 0x77);
-      CHECK(readFrame(r.c, f.data()) == kOk && frameKind(f.data()) == FrameKind::handshake);
+      CHECK(readFrame(r.c, f.data(), uint32_t(f.size())) == kOk && frameKind(f.data(), uint32_t(f.size())) == FrameKind::handshake);
       r.m.produce(3, [](uint32_t, uint32_t) { return 0; }, false, 0xfd);
-      CHECK(readFrame(r.c, f.data()) == kOk && frameKind(f.data()) == FrameKind::watchdog);
+      CHECK(readFrame(r.c, f.data(), uint32_t(f.size())) == kOk && frameKind(f.data(), uint32_t(f.size())) == FrameKind::watchdog);
     }
   // Commands never taken: start still completes, the results say so (5 tries each).
   {
@@ -371,7 +375,12 @@ void testBringUpBytes()
     CHECK(probeState(r.c, &kept) == kOk && !kept);
     Image im;
     parseImage(fw.data(), uint32_t(fw.size()), im);
+    FrameRecovery recovery;
+    for (unsigned n = 0; n < kWatchdogRun; ++n) recovery.observed(FrameResult::watchdog);
+    CHECK(recovery.due(100, true) && !recovery.due(100, false));
     CHECK(download(r.c, im, fw.data(), uint32_t(fw.size())) == kOk && start(r.c, true, 2) == kOk);
+    recovery.finished(100, true);
+    CHECK(!recovery.pending && !recovery.watchdog);
     CHECK(probeState(r.c, &kept) == kOk && kept);
     r.m.mem[r.m.eventBuf() + kEvFwInfo] = 0x22;
     r.m.mem[r.m.eventBuf() + kEvFwInfo + 1] = 0xdd;
@@ -384,6 +393,13 @@ void testBringUpBytes()
     Image im;
     parseImage(fw.data(), uint32_t(fw.size()), im);
     CHECK(identify(r.c) == kOk);
+    Image bad = im;
+    bad.count = kMaxPartitions + 1;
+    CHECK(download(r.c, bad, fw.data(), uint32_t(fw.size())) == kErrParam);
+    const uint32_t maxWrite = r.c.bus.maxWrite;
+    r.c.bus.maxWrite = 0;
+    CHECK(download(r.c, im, fw.data(), uint32_t(fw.size())) == kErrParam);
+    r.c.bus.maxWrite = maxWrite;
     im.part[0].crc ^= 1;
     CHECK(download(r.c, im, fw.data(), uint32_t(fw.size())) == kErrTimeout && r.m.bootChecks == 3 && r.m.bootFails == 3 && r.c.stage == 8);
   }
@@ -517,7 +533,7 @@ void testBringUpBits()
   bringUp(r, syntheticImage(true, 3), "synthetic by hand");
   std::vector<uint8_t> f(kMaxFrame + 8);
   r.m.produce(3, [](uint32_t rr, uint32_t cc) { return rr == 5 && cc == 7 ? 500 : 0; });
-  CHECK(readFrame(r.c, f.data()) == kOk && packetChecksum(f.data() + kTransportBytes, r.c.payload) == 1);
+  CHECK(readFrame(r.c, f.data(), uint32_t(f.size())) == kOk && packetChecksum(f.data() + kTransportBytes, r.c.payload) == 1);
   CHECK(le16(f.data() + kTransportBytes + 64 + (5 * 60 + 7) * 2) >= 1496);
   CHECK(s.edges > 100000);
 }
@@ -1072,6 +1088,7 @@ static double nodeY(double r) { return (r + 0.5) * kNodeH; }
 // The frame loop's portable half on synthetic frames: matrix, tracker, the rotation, gestures, as PianoTouch::frame/gestures run
 // them, a frame every 8 ms. Everything the gestures send is kept (and the frame it came in), the notes too.
 struct Pipeline {
+  ContactStall stall;
   std::unique_ptr<Matrix> m = std::make_unique<Matrix>();
   Tracker tr;
   Gesture g;
@@ -1101,13 +1118,14 @@ struct Pipeline {
     for (unsigned i = 0; i < o.n; ++i) sent.push_back(Sent{o.r[i], frame, now});
     for (unsigned i = 0; i < o.noteCount; ++i) notes.push_back(o.notes[i]);
   }
-  void step(const std::vector<Spot> &spots, uint64_t dtMs = 8)
+  void update(const MatrixPoint *points, unsigned count)
   {
-    now += dtMs;
-    ++frame;
-    const std::vector<uint8_t> p = scenePacket(counter++, spots);
-    CHECK(matrixFeed(*m, p.data(), uint32_t(p.size())) == Feed::decoded);
-    trackerUpdate(tr, m->points, m->pointCount, now);
+    stall.decoded(now, count);
+    trackerUpdate(tr, points, count, now);
+    route(now);
+  }
+  void route(uint64_t frameMs)
+  {
     for (unsigned i = 0; i < tr.noteCount; ++i) trackNotes.push_back(tr.notes[i]);
     GestureContact c[kMaxTracks];
     unsigned n = 0;
@@ -1117,8 +1135,16 @@ struct Pipeline {
       c[n++] = GestureContact{t.id, t.palm, q.x, q.y, t.frames};
     }
     GestureOut o;
-    gestureUpdate(g, c, n, now, o);
+    gestureUpdate(g, c, n, frameMs, o);
     take(o);
+  }
+  void step(const std::vector<Spot> &spots, uint64_t dtMs = 8)
+  {
+    now += dtMs;
+    ++frame;
+    const std::vector<uint8_t> p = scenePacket(counter++, spots);
+    CHECK(matrixFeed(*m, p.data(), uint32_t(p.size())) == Feed::decoded);
+    update(m->points, m->pointCount);
   }
   void hold(const std::vector<Spot> &spots, unsigned frames)
   {
@@ -1787,7 +1813,7 @@ static void testGestureRotation()
 
 // The power states (TouchPower.h): the display off mutes (frames still read, slowly), the system off suspends (no frames) from
 // either, resume returns to what the display is; an unknown display counts as on; piano-touch-display=0 ignores it. The restart
-// plan: kept, go on (after a suspend with the reference learned again); lost, at most two downloads, then give up.
+// plan: kept, go on; lost, at most two downloads per recovery pass.
 static void testPower()
 {
   TouchPower p;
@@ -1808,9 +1834,9 @@ static void testPower()
   CHECK(q.step(false, 1, true) == PowerStep::mute && !q.reporting());  // the M5a hold overrides the reporting policy
   CHECK(q.step(true, 1, true) == PowerStep::suspend && !q.reading());
   CHECK(q.step(false, 1) == PowerStep::resume && q.reporting());       // the panel worker released the hold
-  CHECK(restartPlan(true, true, 0) == Restart::relearn && restartPlan(false, true, 0) == Restart::keep);
-  CHECK(restartPlan(true, false, 0) == Restart::download && restartPlan(false, false, 1) == Restart::download);
-  CHECK(restartPlan(true, false, kResumeDownloads) == Restart::giveUp);
+  CHECK(restartPlan(true, 0) == Restart::keep);
+  CHECK(restartPlan(false, 0) == Restart::download && restartPlan(false, 1) == Restart::download);
+  CHECK(restartPlan(false, kResumeDownloads) == Restart::giveUp);
   PanelPark park;
   park.request();
   CHECK(park.state() == PanelPark::requested && park.cancelRequest());
@@ -1835,7 +1861,7 @@ static void testPower()
   std::vector<uint8_t> bytes(kMaxFrame);
   auto readIfRunning = [&] {
     if (park.state() != PanelPark::released || !panel.reading()) return false;
-    return readFrame(spi.c, bytes.data()) == kOk;
+    return readFrame(spi.c, bytes.data(), uint32_t(bytes.size())) == kOk;
   };
   CHECK(!readIfRunning() && spi.bb.maxLen == 0);
   CHECK(panel.step(true, 0, true) == PowerStep::suspend);
@@ -1863,7 +1889,7 @@ static void testCorruptFramesDuringContact()
   const auto corrupt = packet(1, 0, nullptr, true);
   for (uint64_t t = 10; t <= kStallMs; t += 10) {
     CHECK(matrixFeed(*g.m, corrupt.data(), uint32_t(corrupt.size())) == Feed::badChecksum);
-    const StallAction action = contactStall(!g.clean(), lastDecoded + t, lastDecoded, false);
+    const StallAction action = g.stall.action(!g.clean(), lastDecoded + t);
     CHECK(action == (t < kStallMs ? StallAction::none : StallAction::cancel));
     if (action == StallAction::cancel) {
       g.now = lastDecoded + t;
@@ -1871,8 +1897,48 @@ static void testCorruptFramesDuringContact()
     }
   }
   CHECK(g.clean() && g.g.buttons == 0 && g.g.taps == 0 && !g.sent.empty() && g.sent.back().r.buttons == 0);
-  CHECK(contactStall(true, lastDecoded + kStallMs, lastDecoded, true) == StallAction::lift);
-  CHECK(contactStall(false, lastDecoded + kStallMs, lastDecoded, false) == StallAction::none);
+  CHECK(g.stall.action(false, lastDecoded + kStallMs) == StallAction::none);
+}
+
+static void testSilentContactStall()
+{
+  // The first empty frame is still coasting. Finalize the tap at the decoded lift time, even with time-based tracker lift disabled.
+  TrackConfig tc;
+  tc.liftMs = 0;
+  for (bool two : {false, true}) {
+    Pipeline clear(tc);
+    std::vector<Spot> spots{finger(800, 1000)};
+    if (two) spots.push_back(finger(1200, 1000));
+    clear.hold(spots, two ? 65 : 40);
+    clear.none(1);
+    const uint64_t lastClear = clear.now;
+    const uint64_t tapLimit = two ? clear.g.cfg.twoTapMs : clear.g.cfg.holdMs;
+    const uint64_t duration = lastClear - clear.g.downMs;
+    CHECK(duration < tapLimit && duration + kStallMs > tapLimit);
+    CHECK(trackerLive(clear.tr) && clear.g.taps == 0 && clear.g.rights == 0 && clear.m->pointCount == 0);
+    clear.now += kStallMs - 1;
+    CHECK(clear.stall.action(true, clear.now) == StallAction::none);
+    CHECK(clear.stall.action(true, ++clear.now) == StallAction::lift);
+    trackerLift(clear.tr);
+    clear.route(clear.stall.lastDecodedMs);
+    CHECK(!trackerLive(clear.tr) && clear.clean());
+    CHECK(clear.g.taps == unsigned(!two) && clear.g.rights == unsigned(two));
+    CHECK(clear.noted(two ? GestureKind::twoTap : GestureKind::tap) == 1 && clear.notes.back().ms == duration);
+  }
+
+  // A second point on the last frame means the panel never confirmed clear glass. Do not finish a tap on silence.
+  Pipeline unclear;
+  unclear.hold({finger(800, 1000)}, 4);
+  unclear.none(1);
+  unclear.step({finger(1500, 600, 300)});
+  CHECK(trackerLive(unclear.tr) && unclear.g.taps == 0 && unclear.m->pointCount == 1);
+  unclear.now += kStallMs;
+  CHECK(unclear.stall.action(true, unclear.now) == StallAction::cancel);
+  unclear.lose();
+  CHECK(!trackerLive(unclear.tr) && unclear.g.taps == 0 && unclear.clean());
+  unclear.hold({finger(1200, 700)}, 4);
+  unclear.none();
+  CHECK(unclear.g.taps == 1 && unclear.clean());
 }
 
 // The CPU latency hold of a read burst: taken at the first busy pass, kept through the burst and 1.5 s after, then released.
@@ -2555,6 +2621,7 @@ int main(int argc, char **argv)
   testBurstHold();
   testPower();
   testCorruptFramesDuringContact();
+  testSilentContactStall();
   testClock();
   testPace();
   testActiveAfterLift();

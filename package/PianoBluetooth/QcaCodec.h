@@ -173,6 +173,21 @@ inline bool rampatchName(char *out, size_t cap, uint8_t rom)
   out[0] = 0;
   return detail::put(out, cap, at, "gngbtfw") && detail::hex(out, cap, at, rom, 2) && detail::put(out, cap, at, ".mbn");
 }
+// The board id the NVM name is built from: the controller's, unless it reports none (0x0000/0xffff, or the read failed and left 0),
+// then the override (0 or 0xffff: none, the generic file).
+inline uint16_t nvmBoardFor(uint16_t reported, uint16_t override)
+{
+  const bool none = reported == 0 || reported == 0xffff;
+  if (!none) return reported;
+  return override == 0 || override == 0xffff ? 0 : override;
+}
+// FNV-1a 32 over the NVM as read from the partition: a short identity for the log and the sysctl (no firmware bytes leave the kext).
+inline uint32_t fnv1a32(const uint8_t *p, size_t n)
+{
+  uint32_t h = 2166136261u;
+  for (size_t i = 0; i < n; ++i) h = (h ^ p[i]) * 16777619u;
+  return h;
+}
 inline bool nvmName(char *out, size_t cap, uint8_t rom, uint16_t bid)
 {
   size_t at = 0;
@@ -201,7 +216,7 @@ inline DownloadPlan planDownload(const uint8_t *head, size_t headBytes, uint32_t
 {
   DownloadPlan p;
   p.bytes = fileBytes;
-  p.segments = (fileBytes + kSegmentMax - 1) / kSegmentMax;
+  p.segments = fileBytes / kSegmentMax + (fileBytes % kSegmentMax != 0);
   if (!fileBytes) {
     p.why = "empty file";
     return p;
@@ -354,6 +369,7 @@ struct SetupIo {
   int (*hostBaud)(void *ctx, uint32_t baud) = nullptr;
   int (*hostFlow)(void *ctx, bool on) = nullptr;                               // on: CTS honoured, RFR automatic; off: RFR deasserted
   void (*sleepMs)(void *ctx, unsigned ms) = nullptr;
+  uint64_t (*nowUs)(void *ctx) = nullptr;
   int (*fwSize)(void *ctx, const char *name, uint32_t *bytes) = nullptr;       // 0, or negative when the file is not there
   int (*fwRead)(void *ctx, const char *name, uint32_t offset, uint8_t *to, uint32_t n) = nullptr;
   void (*step)(void *ctx, int step, const char *what) = nullptr;
@@ -367,6 +383,10 @@ struct SetupOptions {
   const uint8_t *address = nullptr;     // the unit's public address, display order, from a private source; never logged
   unsigned commandMs = 3000, finalSegmentMs = 10000;
   int stopAfter = 0;                    // return after this step (debugging)
+  // The board NVM to load when the controller reports board id 0x0000 or 0xffff (or the read fails): 0 keeps the generic ".bin"
+  // (btqca's choice); the piano unit reports 0 but is board 0x2e (docs/drivers/bluetooth.md, "Board NVM"). A missing file falls back
+  // to ".bin" (nvmOverrideMissing). A real, nonzero board id is never overridden.
+  uint16_t nvmBoardOverride = 0;
 };
 enum SetupStep : int {
   kStepReset0 = 400, kStepVersion = 401, kStepPeriBaud = 402, kStepBaud = 403, kStepRampatch = 404, kStepBoardId = 405,
@@ -400,6 +420,10 @@ struct SetupResult {
   uint32_t baud = 115200;
   uint16_t boardId = 0;
   bool boardIdRead = false, nvmFallback = false;
+  bool nvmOverride = false, nvmOverrideMissing = false;   // the override board's file was asked for / was not on the partition
+  uint16_t nvmBoardAsked = 0;                             // SetupOptions::nvmBoardOverride of this climb
+  uint16_t nvmBoard = 0;                                  // the board id the NVM name was built from (0: the generic .bin)
+  uint32_t nvmBytes = 0, nvmHash = 0;                     // the loaded file as read (before patching): size, FNV-1a 32
   char rampatch[24] = {}, nvm[24] = {}, build[64] = {};
   DownloadPlan rampatchPlan, nvmPlan;
   unsigned acks = 0, unmatched = 0;
@@ -430,10 +454,14 @@ struct Setup {
   int waitFor(uint16_t opcode, CommandComplete &cc, unsigned timeoutMs)
   {
     r.lastOpcode = opcode;
+    const uint64_t deadline = io.nowUs(io.ctx) + uint64_t(timeoutMs) * 1000;
     for (unsigned tries = 0; tries < 64; ++tries) {
-      const int n = io.event(io.ctx, ev, sizeof ev, timeoutMs);
+      const uint64_t now = io.nowUs(io.ctx);
+      if (now >= deadline) return kSetupTimeout;
+      const int n = io.event(io.ctx, ev, sizeof ev, unsigned((deadline - now + 999) / 1000));
       if (n < 0) return kSetupTransport;
       if (n == 0) return kSetupTimeout;
+      if (size_t(n) > sizeof ev) return kSetupBadReply;
       if (ev[0] == kEvHardwareError && n >= 3) {
         r.hardwareError = ev[2];
         return kSetupHardwareError;
@@ -492,7 +520,8 @@ struct Setup {
 
 inline int qcaSetup(const SetupIo &io, const SetupOptions &o, SetupResult &r, uint8_t *nvmBuffer, size_t nvmCap)
 {
-  if (!io.send || !io.drain || !io.event || !io.hostBaud || !io.hostFlow || !io.sleepMs || !io.fwSize || !io.fwRead || !nvmBuffer)
+  if (!io.send || !io.drain || !io.event || !io.hostBaud || !io.hostFlow || !io.sleepMs || !io.nowUs ||
+      !io.fwSize || !io.fwRead || !nvmBuffer)
     return r.error = kSetupArgument;
   detail::Setup s{io, o, r, {}, {}};
   CommandComplete cc;
@@ -569,14 +598,21 @@ inline int qcaSetup(const SetupIo &io, const SetupOptions &o, SetupResult &r, ui
   if (s.stopHere(kStepBoardId)) return r.error = kSetupStopped;
 
   s.announce(kStepNvm, "the NVM, read from the firmware partition and patched");
-  if (!nvmName(r.nvm, sizeof r.nvm, r.version.romCode, r.boardId)) return s.fail(kStepNvm, kSetupArgument);
+  r.nvmBoardAsked = o.nvmBoardOverride;
+  r.nvmBoard = nvmBoardFor(r.boardId, o.nvmBoardOverride);
+  r.nvmOverride = r.nvmBoard && r.nvmBoard != r.boardId;
+  if (!nvmName(r.nvm, sizeof r.nvm, r.version.romCode, r.nvmBoard)) return s.fail(kStepNvm, kSetupArgument);
   if (io.fwSize(io.ctx, r.nvm, &bytes)) {
     if (!nvmName(r.nvm, sizeof r.nvm, r.version.romCode, 0)) return s.fail(kStepNvm, kSetupArgument);
     r.nvmFallback = true;
+    r.nvmOverrideMissing = r.nvmOverride;
+    r.nvmBoard = 0;
     if (io.fwSize(io.ctx, r.nvm, &bytes)) return s.fail(kStepNvm, kSetupNoFile);
   }
   if (bytes > nvmCap || !bytes) return s.fail(kStepNvm, kSetupBadFile);
   if (io.fwRead(io.ctx, r.nvm, 0, nvmBuffer, bytes)) return s.fail(kStepNvm, kSetupBadFile);
+  r.nvmBytes = bytes;
+  r.nvmHash = fnv1a32(nvmBuffer, bytes);
   r.nvmInfo = patchNvm(nvmBuffer, bytes, uint8_t(code), o.ibs, o.deepSleep);
   if (!r.nvmInfo.ok) return s.fail(kStepNvm, kSetupBadFile);
   r.nvmPlan = planDownload(nvmBuffer, bytes, bytes, true);

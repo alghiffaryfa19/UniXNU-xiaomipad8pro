@@ -58,10 +58,9 @@ import uuid
 from pathlib import Path
 
 D = Path(__file__).resolve().parents[2]
-from k27_tree import k27_tree  # noqa: E402  (tooling/k27/k27_tree.py: PIANO_K27_TREE)
-K27 = k27_tree()
-sys.path.insert(0, str(K27 / 'sources/UniXNU/drivers/DarwinBoot/Test'))
-import packed_ramdisk  # noqa: E402  (read from the k27 tree, not changed)
+sys.path.insert(0, str(D / 'tooling/bootimg/darwinboot'))
+import packed_ramdisk  # noqa: E402
+
 
 LC_CODE_SIGNATURE = 0x1d
 GPU_BUNDLES = 'Library/GPUBundles'

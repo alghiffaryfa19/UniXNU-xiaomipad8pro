@@ -67,6 +67,33 @@ int piano_wifi_assoc_snapshot_wait(uint32_t serial, uint32_t ms);
 // 1 while the radio can scan and join (a pass reached level 7, the chip is up and the user power is ON), else 0: the front end
 // posts it to airportd as DRIVER_AVAILABLE (BSD event 55).
 int piano_wifi_assoc_radio_usable(void);
+// Zero while stopping or parked. The token changes when scan results from a
+// physical radio pass have been discarded.
+uint64_t piano_wifi_assoc_scan_epoch(void);
+
+struct piano_wifi_scan_status {
+  uint64_t epoch;      // zero while power is unavailable
+  uint64_t settled;    // last request resolved, including failures
+  uint64_t published;  // latest committed publication to notify in this epoch
+};
+// A nonzero return is a ticket in the supplied epoch. Zero serves the
+// current cache (cooldown or unavailable radio). These never wait for WMI.
+uint64_t piano_wifi_assoc_request_scan(uint64_t epoch);
+void piano_wifi_assoc_scan_status(struct piano_wifi_scan_status *out);
+// Hold the join and power gates across the cache event. Pair a successful
+// begin with end before taking any front-end locks.
+int piano_wifi_assoc_scan_notice_begin(uint64_t epoch, uint64_t publication);
+void piano_wifi_assoc_scan_notice_end(void);
+
+enum piano_wifi_availability_phase { kWifiAvailTransition, kWifiAvailParked, kWifiAvailUsable, kWifiAvailUnusable };
+struct piano_wifi_availability {
+  enum piano_wifi_availability_phase phase;
+  uint32_t stop_serial;
+};
+// Returns 1 once the intent lock exists and holds it through the event-55
+// post. Pair each successful begin with end on the same thread.
+int piano_wifi_assoc_availability_begin(struct piano_wifi_availability *out);
+void piano_wifi_assoc_availability_end(void);
 
 enum { PIANO_WIFI_USER_OFF = 0, PIANO_WIFI_USER_ON = 1, PIANO_WIFI_USER_LEAVE = 2 };
 // Leave and ON publish intent. OFF waits for bounded hardware confirmation

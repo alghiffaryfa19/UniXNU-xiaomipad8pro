@@ -27,8 +27,9 @@ public:
 private:
     friend class Reader;
     const Reader *owner_ = nullptr;
-    uint64_t size_ = 0;
+    uint64_t size_ = 0, generation_ = 0, inlineBlock_ = 0;
     uint32_t number_ = 0, checksumSeed_ = 0;
+    uint16_t inlineTail_ = 0, inlineTailBytes_ = 0;
     bool directory_ = false, extents_ = false;
     bool indexed_ = false;
     uint8_t map_[60] = {};
@@ -48,6 +49,7 @@ public:
     {
         read_ = nullptr;
         cachedBlock_ = 0;
+        ++generation_;
         if (!readBlocks) return Result::BadArgument;
         if (!fits(1024, 1024, imageBytes)) return Result::Corrupt;
         if (!readBlocks(ctx, 1024, 1024, block_)) return Result::Io;
@@ -59,16 +61,18 @@ public:
         const uint32_t revision = le32(sb + 0x4c);
         const uint32_t incompat = le32(sb + 0x60), roCompat = le32(sb + 0x64);
         // Flexible block groups, EA inodes, and the checksum seed leave these read paths intact.
-        constexpr uint32_t supportedIncompat = FileType | Extents | Blocks64 | 0x200 | 0x400 | ChecksumSeed;
+        constexpr uint32_t supportedIncompat = FileType | Extents | Blocks64 | 0x200 | 0x400 | ChecksumSeed | InlineData;
         // Sparse superblocks, large/huge files, GDT checksums, dir_nlink, extra_isize,
         // quota, metadata checksums, read-only, project quota, and verity.
         constexpr uint32_t supportedRo = 0x7b | 0x100 | 0x400 | 0x1000 | 0x2000 | 0x8000;
-        if (revision > 1 || (incompat & ~supportedIncompat) || (roCompat & ~supportedRo))
+        // ext2/3 share the signature. Require at least one ext4 format feature.
+        if (revision != 1 || (!(incompat & (Extents | Blocks64 | InlineData)) && !(roCompat & 0x400)) ||
+            (incompat & ~supportedIncompat) || (roCompat & ~supportedRo) || le32(sb + 0x48) != 0)
             return Result::Unsupported;
         metadataCsum_ = (roCompat & 0x400) != 0;
         gdtCsum_ = (roCompat & 0x10) != 0;
         if (metadataCsum_) {
-            if (sb[0x175] != 1 || le32(sb + 0x48) != 0) return Result::Unsupported; // CRC32C, Linux inode layout
+            if (sb[0x175] != 1) return Result::Unsupported; // CRC32C
             if (crc(UINT32_MAX, sb, 0x3fc) != le32(sb + 0x3fc)) return Result::Corrupt;
             checksumSeed_ = incompat & ChecksumSeed ? le32(sb + 0x270) : crc(UINT32_MAX, sb + 0x68, 16);
         } else if (gdtCsum_) {
@@ -82,7 +86,7 @@ public:
         const uint32_t blocksPerGroup = le32(sb + 0x20);
         inodesPerGroup_ = le32(sb + 0x28);
         inodeCount_ = le32(sb);
-        inodeSize_ = revision == 0 ? 128 : le16(sb + 0x58);
+        inodeSize_ = le16(sb + 0x58);
         descSize_ = incompat & Blocks64 ? le16(sb + 0xfe) : 32;
         blocks_ = le32(sb + 4);
         if (incompat & Blocks64) blocks_ |= uint64_t(le32(sb + 0x150)) << 32;
@@ -129,14 +133,18 @@ public:
         if (!validBlocks(table, inodeTableBlocks_)) return Result::Corrupt;
 
         const uint64_t offset = uint64_t(index) * inodeSize_;
+        const uint64_t inodeBlock = table + offset / blockSize_;
+        const size_t within = offset % blockSize_;
         const uint8_t *bytes = scratch;
         uint32_t seed = 0;
-        if (metadataCsum_) {
-            rc = loadBlock(table + offset / blockSize_);
+        if (metadataCsum_ || (features_ & InlineData)) {
+            rc = loadBlock(inodeBlock);
             if (rc != Result::Ok) return rc;
-            bytes = block_ + offset % blockSize_;
-            seed = crc(crcWord(checksumSeed_, number), bytes + 0x64, 4); // i_generation
-            if (!validInodeChecksum(bytes, seed)) return Result::Corrupt;
+            bytes = block_ + within;
+            if (metadataCsum_) {
+                seed = crc(crcWord(checksumSeed_, number), bytes + 0x64, 4); // i_generation
+                if (!validInodeChecksum(bytes, seed)) return Result::Corrupt;
+            }
         } else {
             rc = readAt(table * blockSize_ + offset, sizeof scratch, scratch);
             if (rc != Result::Ok) return rc;
@@ -146,25 +154,42 @@ public:
         if (!type || !le16(bytes + 0x1a) || le32(bytes + 0x14)) return Result::Corrupt;
         if (type != 0x8000 && type != 0x4000) return Result::Unsupported;
         const uint32_t flags = le32(bytes + 0x20);
-        constexpr uint32_t unsupportedFlags = 0x4 | 0x800 | 0x2000 | 0x200000 | 0x10000000 | 0x40000000;
+        constexpr uint32_t unsupportedFlags = 0x4 | 0x800 | 0x2000 | 0x200000 | 0x40000000;
         if (flags & unsupportedFlags) return Result::Unsupported;
         const bool extents = (flags & 0x80000) != 0; // EXT4_EXTENTS_FL
         if (extents && !(features_ & Extents)) return Result::Corrupt;
         const uint64_t size = le32(bytes + 4) | (uint64_t(le32(bytes + 0x6c)) << 32);
         const bool directory = type == 0x4000;
-        const uint64_t fanout = blockSize_ / 4;
-        const uint64_t maxBlocks = extents ? LogicalLimit : 12 + fanout + fanout * fanout + fanout * fanout * fanout;
-        if (ceilDiv(size, blockSize_) > maxBlocks ||
-            (directory && (!size || size % blockSize_ || size > bytes_)))
-            return Result::Corrupt;
+        const bool indexed = (flags & 0x1000) != 0; // EXT4_INDEX_FL
+        const bool inlined = (flags & 0x10000000) != 0; // EXT4_INLINE_DATA_FL
+        if (indexed && !directory) return Result::Corrupt;
+        uint16_t tail = 0, tailBytes = 0;
+        if (inlined) {
+            if (!(features_ & InlineData) || extents || indexed || !inlineTail(bytes, tail, tailBytes))
+                return Result::Corrupt;
+            const size_t capacity = sizeof out.map_ + tailBytes;
+            if (size > capacity || (directory && (size != capacity || (tailBytes && (tailBytes < 8 || tailBytes % 4)) ||
+                                                  !le32(bytes + 0x28) || le32(bytes + 0x28) > inodeCount_)))
+                return Result::Corrupt;
+        } else {
+            const uint64_t fanout = blockSize_ / 4;
+            const uint64_t maxBlocks = extents ? LogicalLimit : 12 + fanout + fanout * fanout + fanout * fanout * fanout;
+            if (ceilDiv(size, blockSize_) > maxBlocks ||
+                (directory && (!size || size % blockSize_ || size > bytes_)))
+                return Result::Corrupt;
+        }
 
         out.owner_ = this;
+        out.generation_ = generation_;
         out.size_ = size;
         out.number_ = number;
         out.checksumSeed_ = seed;
         out.directory_ = directory;
         out.extents_ = extents;
-        out.indexed_ = (flags & 0x1000) != 0; // EXT4_INDEX_FL
+        out.indexed_ = indexed;
+        out.inlineBlock_ = inlined ? inodeBlock : 0;
+        out.inlineTail_ = uint16_t(within + tail);
+        out.inlineTailBytes_ = tailBytes;
         for (size_t i = 0; i < sizeof out.map_; ++i) out.map_[i] = bytes[0x28 + i];
         return Result::Ok;
     }
@@ -172,9 +197,22 @@ public:
     // Exact range read. On error, callers must discard the output, which may be partly filled.
     Result read(const Inode &file, uint64_t offset, size_t len, void *out)
     {
-        if (!read_ || file.owner_ != this || file.directory_ || (!out && len) || !fits(offset, len, file.size_))
+        if (!validHandle(file) || file.directory_ || (!out && len) || !fits(offset, len, file.size_))
             return Result::BadArgument;
+        if (!file.size_ && file.extents_) {
+            uint64_t disk;
+            return mapExtents(file, 0, disk); // validate the map even when the preload has no payload to read
+        }
         auto *dst = static_cast<uint8_t *>(out);
+        if (file.inlineBlock_) {
+            for (; len && offset < sizeof file.map_; --len, ++offset) *dst++ = file.map_[offset];
+            if (!len) return Result::Ok;
+            const Result rc = loadBlock(file.inlineBlock_);
+            if (rc != Result::Ok) return rc;
+            const uint8_t *tail = block_ + file.inlineTail_ + (offset - sizeof file.map_);
+            for (size_t i = 0; i < len; ++i) dst[i] = tail[i];
+            return Result::Ok;
+        }
         while (len) {
             const size_t within = offset % blockSize_;
             const size_t count = len < blockSize_ - within ? len : blockSize_ - within;
@@ -198,21 +236,26 @@ public:
     // Skips unused records (including htree metadata), "." and "..".
     Result next(const Inode &dir, uint64_t &cursor, DirEntry &out)
     {
-        if (!read_ || dir.owner_ != this || !dir.directory_ || cursor > dir.size_ || cursor % 4)
+        if (!validHandle(dir) || !dir.directory_ || cursor > dir.size_ || cursor % 4)
             return Result::BadArgument;
+        if (dir.inlineBlock_) return nextInline(dir, cursor, out);
         if (dir.size_ > MaxDirectoryBytes) return Result::Limit;
+        if (!cursor && dir.indexed_) {
+            const Result rc = validateHtree(dir);
+            if (rc != Result::Ok) return rc;
+        }
         while (cursor < dir.size_) {
             const size_t within = cursor % blockSize_;
-            const uint64_t logical = cursor / blockSize_;
+            const uint32_t logical = uint32_t(cursor / blockSize_);
             if (cachedDir_ != dir.number_ || cachedLogical_ != logical || !cachedBlock_) {
-                uint64_t disk;
-                Result rc = map(dir, logical, disk);
-                if (rc != Result::Ok) return rc;
-                if (!disk) return Result::Corrupt;
-                rc = loadBlock(disk);
+                const Result rc = loadDirectoryBlock(dir, logical);
                 if (rc != Result::Ok) return rc;
                 size_t dirBytes = blockSize_;
-                if (metadataCsum_ && !validDirectoryChecksum(dir, logical, dirBytes)) return Result::Corrupt;
+                const bool index = dir.indexed_ && (!logical || htreeInterior());
+                if (metadataCsum_ && !index) {
+                    if (!validLeafChecksum(dir)) return Result::Corrupt;
+                    dirBytes -= 12;
+                }
                 cachedDir_ = dir.number_;
                 cachedLogical_ = logical;
                 cachedDirBytes_ = dirBytes;
@@ -221,28 +264,9 @@ public:
                 cursor += blockSize_ - within;
                 continue;
             }
-            if (within > cachedDirBytes_ || cachedDirBytes_ - within < 8) return Result::Corrupt;
-            const size_t left = cachedDirBytes_ - within;
-
-            const uint8_t *entry = block_ + within;
-            const uint32_t number = le32(entry);
-            const size_t record = le16(entry + 4), nameLen = entry[6];
-            if (record < 8 || record > left || record % 4) return Result::Corrupt;
-            cursor += record;
-            if (!number) continue;
-            if (number > inodeCount_ || !nameLen || nameLen > record - 8 ||
-                entry[7] > ((features_ & FileType) ? 7 : 0))
-                return Result::Corrupt;
-            const uint8_t *name = entry + 8;
-            if (name[0] == '.' && (nameLen == 1 || (nameLen == 2 && name[1] == '.'))) continue;
-            for (size_t i = 0; i < nameLen; ++i) {
-                if (!name[i] || name[i] == '/') return Result::Corrupt;
-                out.name[i] = static_cast<char>(name[i]);
-            }
-            out.name[nameLen] = '\0';
-            out.inode = number;
-            out.length = nameLen;
-            return Result::Ok;
+            if (within > cachedDirBytes_) return Result::Corrupt;
+            const Result rc = dirRecord(block_ + within, cachedDirBytes_ - within, cursor, out);
+            if (rc != Result::End) return rc;
         }
         return Result::End;
     }
@@ -283,12 +307,12 @@ public:
     }
 
 private:
-    static constexpr uint32_t FileType = 0x2, Extents = 0x40, Blocks64 = 0x80, ChecksumSeed = 0x2000;
+    static constexpr uint32_t FileType = 0x2, Extents = 0x40, Blocks64 = 0x80, ChecksumSeed = 0x2000, InlineData = 0x8000;
     static constexpr uint32_t Crc32c = 0x82f63b78, Crc16 = 0xa001;
     static constexpr uint64_t LogicalLimit = uint64_t{1} << 32;
     static constexpr unsigned MaxExtentDepth = 4;
 
-    static uint16_t le16(const uint8_t *p) { return uint16_t(p[0]) | uint16_t(p[1]) << 8; }
+    static uint16_t le16(const uint8_t *p) { return uint16_t(uint32_t(p[0]) | uint32_t(p[1]) << 8); }
     static uint32_t le32(const uint8_t *p) { return uint32_t(le16(p)) | uint32_t(le16(p + 2)) << 16; }
     static uint64_t ceilDiv(uint64_t n, uint64_t d) { return n / d + (n % d != 0); }
     static bool fits(uint64_t at, uint64_t len, uint64_t total) { return at <= total && len <= total - at; }
@@ -334,29 +358,195 @@ private:
         return uint16_t(crc(sum, inode + 0x7e, inodeSize_ - 0x7e)) == low;
     }
 
-    bool validDirectoryChecksum(const Inode &dir, uint64_t logical, size_t &dataBytes) const
+    // The system.data value must be local to this inode's xattr area. Its offset is
+    // relative to the first entry, and the value must start after the entry terminator.
+    bool inlineTail(const uint8_t *inode, uint16_t &offset, uint16_t &size) const
     {
-        const uint32_t seed = dir.checksumSeed_;
-        size_t entries = 0;
-        if (dir.indexed_) {
-            if (!logical) {
-                if (le16(block_ + 4) != 12 || le16(block_ + 16) != blockSize_ - 12 ||
-                    le32(block_ + 24) || block_[29] != 8) return false;
-                entries = 32;
-            } else if (!le32(block_) && le16(block_ + 4) == blockSize_) {
-                entries = 8;
+        if (inodeSize_ == 128) return false;
+        const size_t extra = le16(inode + 0x80);
+        const size_t header = 128 + extra, base = header + 4;
+        if (extra < 4 || extra % 4 || !fits(header, 8, inodeSize_) || le32(inode + header) != 0xea020000)
+            return false;
+        size_t firstValue = inodeSize_;
+        bool found = false;
+        for (size_t at = base; fits(at, 4, firstValue);) {
+            const uint8_t *e = inode + at;
+            if (!le32(e)) return found;
+            const size_t length = e[0], entryBytes = (16 + length + 3) & ~size_t{3};
+            if (!fits(at, entryBytes + 4, firstValue)) return false;
+            for (size_t i = 0; i < length; ++i) if (!e[16 + i]) return false;
+            const uint32_t valueInode = le32(e + 4), valueSize = le32(e + 8);
+            const size_t valueOffset = base + le16(e + 2);
+            if (!valueInode && valueSize) {
+                if (valueOffset % 4 || valueOffset < at + entryBytes + 4 ||
+                    !fits(valueOffset, valueSize, inodeSize_))
+                    return false;
+                if (valueOffset < firstValue) firstValue = valueOffset;
+            }
+            if (e[1] == 7 && length == 4 && le32(e + 16) == 0x61746164) { // "data"
+                if (found || valueInode) return false;
+                found = true;
+                offset = valueSize ? uint16_t(valueOffset) : 0;
+                size = uint16_t(valueSize);
+            }
+            at += entryBytes;
+        }
+        return false;
+    }
+
+    // An inline directory has a four-byte parent inode followed by dirents in i_block.
+    // The system.data value holds a second region. Records cannot span the two regions.
+    Result nextInline(const Inode &dir, uint64_t &cursor, DirEntry &out)
+    {
+        if (!cursor) cursor = 4;
+        while (cursor < dir.size_) {
+            const size_t split = sizeof dir.map_;
+            Result rc;
+            if (cursor < split) {
+                rc = dirRecord(dir.map_ + cursor, split - cursor, cursor, out);
+            } else {
+                rc = loadBlock(dir.inlineBlock_);
+                if (rc != Result::Ok) return rc;
+                const size_t within = size_t(cursor) - split;
+                rc = dirRecord(block_ + dir.inlineTail_ + within, dir.inlineTailBytes_ - within, cursor, out);
+            }
+            if (rc != Result::End) return rc;
+        }
+        return Result::End;
+    }
+
+    Result dirRecord(const uint8_t *entry, size_t left, uint64_t &cursor, DirEntry &out) const
+    {
+        if (left < 8) return Result::Corrupt;
+        const uint32_t number = le32(entry);
+        const size_t record = le16(entry + 4), nameLen = entry[6];
+        if (record < 8 || record > left || record % 4) return Result::Corrupt;
+        cursor += record;
+        if (!number) return Result::End; // skip this record
+        if (number > inodeCount_ || !nameLen || nameLen > record - 8 ||
+            entry[7] > ((features_ & FileType) ? 7 : 0))
+            return Result::Corrupt;
+        const uint8_t *name = entry + 8;
+        if (name[0] == '.' && (nameLen == 1 || (nameLen == 2 && name[1] == '.'))) return Result::End;
+        for (size_t i = 0; i < nameLen; ++i) {
+            if (!name[i] || name[i] == '/') return Result::Corrupt;
+            out.name[i] = static_cast<char>(name[i]);
+        }
+        out.name[nameLen] = '\0';
+        out.inode = number;
+        out.length = nameLen;
+        return Result::Ok;
+    }
+
+    bool validHandle(const Inode &inode) const
+    {
+        return read_ && inode.owner_ == this && inode.generation_ == generation_;
+    }
+
+    Result loadDirectoryBlock(const Inode &dir, uint32_t logical)
+    {
+        uint64_t disk;
+        const Result rc = map(dir, logical, disk);
+        if (rc != Result::Ok) return rc;
+        return disk ? loadBlock(disk) : Result::Corrupt;
+    }
+
+    bool htreeInterior() const
+    {
+        return !le32(block_) && le16(block_ + 4) == blockSize_ && !le16(block_ + 6);
+    }
+
+    bool validLeafChecksum(const Inode &dir) const
+    {
+        const size_t dataBytes = blockSize_ - 12;
+        const uint8_t *tail = block_ + dataBytes;
+        return !le32(tail) && le32(tail + 4) == 0xde00000c &&
+               crc(dir.checksumSeed_, block_, dataBytes) == le32(tail + 8);
+    }
+
+    unsigned htreeCount(const Inode &dir, size_t entries) const
+    {
+        const size_t tail = blockSize_ - (metadataCsum_ ? 8 : 0);
+        const unsigned limit = le16(block_ + entries), count = le16(block_ + entries + 2);
+        if (!count || count > limit || limit != (tail - entries) / 8) return 0;
+        if (metadataCsum_) {
+            const uint32_t sum = crc(crc(dir.checksumSeed_, block_, entries + count * 8), block_ + tail, 4);
+            if (crcWord(sum, 0) != le32(block_ + tail + 4)) return 0;
+        }
+        uint32_t previous = 0;
+        for (unsigned i = 1; i < count; ++i) {
+            const uint32_t hash = le32(block_ + entries + i * 8);
+            if (hash < previous) return 0;
+            previous = hash;
+        }
+        return count;
+    }
+
+    uint32_t htreeChild(size_t entries, unsigned slot) const
+    {
+        return le32(block_ + entries + slot * 8 + 4) & 0x0fffffff;
+    }
+
+    // Validate index references before enumerating leaf records in logical order.
+    // The supported layouts have a root and at most one interior level.
+    Result validateHtree(const Inode &dir)
+    {
+        constexpr size_t rootEntries = 32, nodeEntries = 8;
+        Result rc = loadDirectoryBlock(dir, 0);
+        if (rc != Result::Ok) return rc;
+        if (le32(block_) != dir.number_ || le16(block_ + 4) != 12 || block_[6] != 1 ||
+            block_[8] != '.' || !le32(block_ + 12) || le32(block_ + 12) > inodeCount_ ||
+            le16(block_ + 16) != blockSize_ - 12 || block_[18] != 2 ||
+            block_[20] != '.' || block_[21] != '.' || le32(block_ + 24) || block_[29] != 8 ||
+            block_[31])
+            return Result::Corrupt;
+        const unsigned depth = block_[30];
+        if (depth > 1) return Result::Unsupported;
+        const unsigned rootCount = htreeCount(dir, rootEntries);
+        if (!rootCount) return Result::Corrupt;
+
+        const uint32_t blocks = uint32_t(dir.size_ / blockSize_);
+        uint8_t seen[MaxDirectoryBytes / 1024 / 8] = {1}; // root is already visited
+        uint8_t interiors[sizeof seen] = {};
+        uint32_t visited = 1;
+        const auto markChild = [&](uint32_t child) {
+            if (child >= blocks) return false;
+            const unsigned bit = 1u << (child % 8);
+            if (seen[child / 8] & bit) return false;
+            seen[child / 8] |= bit;
+            ++visited;
+            return true;
+        };
+        uint16_t children[(MaxBlock - rootEntries) / 8];
+        for (unsigned i = 0; i < rootCount; ++i) {
+            const uint32_t child = htreeChild(rootEntries, i);
+            if (!markChild(child)) return Result::Corrupt;
+            children[i] = uint16_t(child);
+            if (depth) interiors[child / 8] |= 1u << (child % 8);
+        }
+        if (depth) {
+            for (unsigned i = 0; i < rootCount; ++i) {
+                rc = loadDirectoryBlock(dir, children[i]);
+                if (rc != Result::Ok) return rc;
+                if (!htreeInterior()) return Result::Corrupt;
+                const unsigned count = htreeCount(dir, nodeEntries);
+                if (!count) return Result::Corrupt;
+                for (unsigned j = 0; j < count; ++j) {
+                    if (!markChild(htreeChild(nodeEntries, j))) return Result::Corrupt;
+                }
             }
         }
-        if (entries) {
-            const size_t limit = le16(block_ + entries), count = le16(block_ + entries + 2);
-            const size_t tail = entries + limit * 8;
-            if (!count || count > limit || tail != blockSize_ - 8) return false;
-            const uint32_t sum = crc(crc(seed, block_, entries + count * 8), block_ + tail, 4);
-            return crcWord(sum, 0) == le32(block_ + tail + 4);
+        if (visited != blocks) return Result::Corrupt;
+        if (metadataCsum_) {
+            // A checksummed leaf has space reserved for its tail, even when empty.
+            for (uint32_t leaf = 1; leaf < blocks; ++leaf) {
+                if (interiors[leaf / 8] & (1u << (leaf % 8))) continue;
+                rc = loadDirectoryBlock(dir, leaf);
+                if (rc != Result::Ok) return rc;
+                if (htreeInterior()) return Result::Corrupt;
+            }
         }
-        dataBytes = blockSize_ - 12;
-        const uint8_t *tail = block_ + dataBytes;
-        return !le32(tail) && le32(tail + 4) == 0xde00000c && crc(seed, block_, dataBytes) == le32(tail + 8);
+        return Result::Ok;
     }
 
     bool validBlocks(uint64_t first, uint64_t count) const
@@ -506,7 +696,7 @@ private:
 
     ReadBlocks read_ = nullptr;
     const void *ctx_ = nullptr;
-    uint64_t bytes_ = 0, blocks_ = 0, dataFirst_ = 0, descOffset_ = 0, inodeTableBlocks_ = 0;
+    uint64_t bytes_ = 0, blocks_ = 0, dataFirst_ = 0, descOffset_ = 0, inodeTableBlocks_ = 0, generation_ = 0;
     uint32_t blockSize_ = 0, inodeSize_ = 0, descSize_ = 0, inodesPerGroup_ = 0, inodeCount_ = 0, features_ = 0;
     uint32_t checksumSeed_ = 0;
     bool metadataCsum_ = false, gdtCsum_ = false;

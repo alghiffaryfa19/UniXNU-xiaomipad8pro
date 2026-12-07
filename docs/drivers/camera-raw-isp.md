@@ -47,9 +47,8 @@ The daily output size is **not a sensor mode**. `Stream::run` selects rear 4080�
 15 fps or compatibility `420v` at 15–30 fps. The sensor tables themselves describe nominal
 30 fps binned modes. There is no corresponding daily VTS rewrite to make the wire rate 15 fps:
 the 15 fps publication limit must not be used to halve receiver/DMA bandwidth estimates.
-This distinction follows [CameraStream.h][stream]: `sensorTables`, `streamLive`, and
-[CameraOutput.h][output]: `kPianoNativeFps`, `pianoOutputFormat`; the latter's introductory
-comment about sensor rate is less precise than the acquisition implementation.
+The publication schedule comes from `Stream::streamLive`. CMIO's advertised durations come
+from `pianoOutputFormat`. [Acquisition][stream] · [Output][output]
 
 | Sensor / table section | Timing from K and table parameters | MCLK; link clock → D-PHY rate per lane | Selection today |
 |---|---|---|---|
@@ -261,22 +260,22 @@ Today the extension is CPU-driven:
 
 1. `Ops::liveFrame` copies completed private RAW into a leased CPU ring slot. `readLive` waits
    for metadata, and `validLiveFrame` checks exact geometry, bounds, Bayer order and monotonic sequence.
-2. `convert:pixel:` calls `pianoIsp(..., scale=2, ...)`. One Bayer 2×2 quad becomes RGB, with
-   2×2 such quads averaged per output pixel: **fourfold reduction along each dimension**, not a
-   full-sized interpolating demosaic. Output is front 816×459 or rear 1020×768. Float work is
-   three channels/pixel, plus an RGB byte intermediate. The rear is rotated 180° while copying
-   to BGRA; selfie mirroring is left to apps.
-3. The RAW lease is released after CPU conversion; the immutable BGRA source is retained for
-   output pacing. `tick` / `pianoOutputScaleBGRA` fit it into 640×480 with black letterboxing,
-   then `pianoOutputBGRAto420v` writes both NV12 planes using their actual pitches. Range is
-   video-range BT.709 with sRGB transfer metadata. Native BGRA is format index 0; `420v` is index 1.
+2. `convert:pixel:` meters each RAW frame once, then runs the 2×2 live ISP in horizontal strips
+   with private scratch and shared read-only frame parameters. It produces 1632×918 BGRA for the
+   front or 2040×1536 BGRA for the rear. Workers render the rear in 180° orientation, and apps
+   handle selfie mirroring.
+3. The RAW lease stays held until the workers finish. The output queue retains the immutable BGRA
+   source and fits it into the selected output dimensions with aspect-preserving black bars.
+   The CPU writes both NV12 planes using their actual pitches, with BT.709 video range and sRGB
+   transfer metadata. CMIO offers 720p 420v first and starts it at 30 fps. It then lists
+   1080p 420v, native BGRA, and 640×480 420v.
 4. Output can repeat the latest source at up to 30 fps; its 250 ms freshness limit is measured
    from converted source arrival, not SOF. Source drops, repeats, discontinuities and ISP average/max
    time are logged. More output timestamps do not mean more optical exposures.
 
 Exact implementation: [PianoCameraExtension.m][extension]: `convert:pixel:`, `readLive`,
 `acceptSource:sequence:drops:sourceNs:`, `tick`; [CameraOutput.h][output]: `pianoOutputFit`,
-`pianoOutputScaleBGRA`, `pianoOutputBGRAto420v`, `PIANO_OUTPUT_MAX_SOURCE_AGE_NS`.
+`pianoOutputScaleBGRA`, `pianoOutputBGRAto420vParallel`, `PIANO_OUTPUT_MAX_SOURCE_AGE_NS`.
 Native source pools borrow up to three buffers; delivery allocations have a 24-buffer threshold
 because software H.264 retains about 15 inputs before producing output. Pool limits must be
 budgeted alongside client retention, not multiplied away by a claim of zero-copy output.
@@ -493,6 +492,10 @@ Host validation performed for this analysis: pinned source/table re-extraction; 
 host suite (including `testModeLayouts`); CMIO provider suite with local CoreVideo buffers; and
 default-selection host tests. Local-buffer provider success does not test IOSurface services,
 real Metal execution, file recording or the tablet. No new tests or implementation were added.
+
+The follow-up B11 host audit exercises provider handoff and RAW lease teardown on the selected modes, and
+the driver model checks that a timed-out SMMU release retains the reservation. The follow-up records the
+remaining stock-app checks on installed v13.1y12u. [CMIO and ISP host verification](camera.md#cmio-and-isp-host-verification)
 
 ## Fix-image gate
 

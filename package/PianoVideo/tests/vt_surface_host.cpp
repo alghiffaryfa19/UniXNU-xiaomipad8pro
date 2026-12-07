@@ -29,13 +29,17 @@ struct Peer {
   }
   void close() { creator=handle=buffer=false; }
 };
-static void copyTest(bool ten) {
+static void copyTest(bool ten,bool deviceMemory=false) {
   using namespace pianovideo;
   native::Layout l;
   if(ten){
     l.codec=vtwire::cc("hvc1");l.width=l.codedWidth=3840;l.height=l.codedHeight=2160;
     l.bitdepth=10;l.format=vtwire::cc("x420");l.stride=7680;l.scanlines=2176;
     l.uvOffset=l.stride*l.scanlines;l.bytes=l.uvOffset+l.stride*((l.scanlines/2+15)&~15u);
+  }
+  if(deviceMemory){
+    l.width-=6;l.cropLeft=2;
+    l.yOffset=l.cropLeft*(ten?2:1);l.uvOffset+=l.yOffset;
   }
   const unsigned rowBytes=l.width*(ten?2:1);
   vtcontract::Surface s;s.base=0x1000;s.id=7;s.format=l.format;s.planes=2;
@@ -51,7 +55,7 @@ static void copyTest(bool ten) {
       if(ten)memcpy(r+2*x,&value,2);else r[x]=uint8_t(x+3*y+71*p);
     }
   }
-  assert(vtsurface::copy(l,src.size(),src.data(),s,dst.data()));
+  assert(vtsurface::copy(l,src.size(),src.data(),s,dst.data(),deviceMemory));
   for(unsigned p=0;p<2;++p)for(unsigned y=0;y<(p?l.height/2:l.height);++y){
     const auto out=s.plane[p].offset+uint64_t(y)*s.plane[p].stride;
     assert(!memcmp(dst.data()+out,src.data()+(p?l.uvOffset:l.yOffset)+uint64_t(y)*l.stride,rowBytes));
@@ -92,7 +96,7 @@ static void copyTest(bool ten) {
     bool stale=false;
     for(size_t i=0;i<dst.size();++i)if(touched[i] && old[i]!=dst[i])stale=true;
     assert(stale && device.ram==old); // the old copy+DSB contract cannot publish
-    assert(vtsurface::copyAndPublish(l,src.size(),src.data(),s,dst.data(),device));
+    assert(vtsurface::copyAndPublish(l,src.size(),src.data(),s,dst.data(),device,deviceMemory));
     for(size_t i=0;i<dst.size();++i)if(touched[i])assert(device.ram[i]==dst[i]);
   }
   const auto cleanCalls=device.cleans;
@@ -101,6 +105,7 @@ static void copyTest(bool ten) {
 }
 int main() {
   copyTest(false);copyTest(true);
+  copyTest(false,true);copyTest(true,true);
   Peer old;
   assert(old.lookup(30)); old.close(); assert(!old.lookup(30));
   Peer p; Lease lease;

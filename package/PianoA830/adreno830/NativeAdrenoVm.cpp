@@ -1178,14 +1178,18 @@ IOReturn NativeAdrenoVm::holdJob(uint64_t handle)
     IOReturn status=record->memory->holdForDevice();if(status)return status;
     ++record->jobs;return kIOReturnSuccess;
 }
-IOReturn NativeAdrenoVm::retireJobAfterCompletion(uint64_t handle)
+IOReturn NativeAdrenoVm::retireJobAfterCompletion(uint64_t handle,uint32_t fence)
 {
     if(!attached_)return kIOReturnNotReady;
     VM_LOCKED;
     if(poisoned_)return kIOReturnNotReady;
     Mapping *record=find(handle);if(!record || !record->jobs)return kIOReturnBadArgument;
     IOReturn status=record->memory->retireAfterQuiescence();if(status)return status;
-    --record->jobs;return kIOReturnSuccess;
+    --record->jobs;
+    /* Job references still protect any other uses. Clear the retired watermark
+     * before it can age out of the half-range comparison while the BO is idle. */
+    if(fence && record->last_use==fence)record->last_use=0;
+    return kIOReturnSuccess;
 }
 
 /* ---------------------------------------------------------------------------------------------------------------------------------

@@ -25,7 +25,7 @@ class PowerKey {
  public:
   // After a debounced sample at ms: down = the power key debounced down (Debounce's output), hold = a PianoPolicy service is there
   // and the power key is reported to macOS at all (piano-input-mask). ask: a held-back short press ended, *heldMs its length.
-  PowerStep update(bool down, bool hold, uint64_t ms, uint32_t *heldMs)
+  PowerStep update(bool down, bool hold, uint64_t ms, uint32_t *heldMs, bool valid = true)
   {
     switch (state_) {
     case State::up:
@@ -40,15 +40,17 @@ class PowerKey {
       return PowerStep::none;
     case State::held:
       if (down) {
-        if (ms >= since_ && ms - since_ >= kLongPressMs) {
+        if (valid && ms >= since_ && ms - since_ >= kLongPressMs) {
           state_ = State::longPress;
           reported_ = true;
           ++longPresses_;
         }
         return PowerStep::none;
       }
-      *heldMs = uint32_t(ms >= since_ ? (ms - since_ > 0xffffffffull ? 0xffffffffull : ms - since_) : 0);
       state_ = State::up;
+      // A debounced bus failure releases HID state but cannot trigger policy.
+      if (!valid) return PowerStep::none;
+      *heldMs = uint32_t(ms >= since_ ? (ms - since_ > 0xffffffffull ? 0xffffffffull : ms - since_) : 0);
       ++shortPresses_;
       return PowerStep::ask;
     case State::longPress:

@@ -55,6 +55,7 @@ static void checkSafe(Board &b, uint32_t votesBefore = 0)
 // ------------------------------------------------------------------------------------------------------------ the tests
 static void testSuccess(bool dfs)
 {
+  gB = {};
   Board b;
   if (dfs) {   // the boot chain enabled DFS: level 0 7.3728 MHz, level 3 51.2 MHz, the rest TCXO
     const uint32_t r = kGccS6Rcg;
@@ -101,15 +102,61 @@ static void testSuccess(bool dfs)
   // System sleep: safeOff; the controller off; then the wake: the same ladder again from the start.
   safeOff(gB, hw, o);
   checkSafe(b);
+  CHECK(b.bten[kPgMode] == kPgModeOutput && b.pmicWrites.size() == 2);
   CHECK(!b.rails.allOn() && b.railState == 0);   // nobody else on the rails: this driver's enables withdrawn
   b.steps.clear();
   CHECK(bringUp(gB, hw, o, fw, gNvm, sizeof gNvm) == kBtOk && gB.up && b.chip.received[Sim::kPatch].size() == kStockRampatchBytes);
   CHECK(b.unclocked == 0 && b.chip.junk == 0);
 }
 
+static unsigned testSampledBtPark()
+{
+  enum class Fault { none, latchHigh, padHigh, unreadable, modeIgnored };
+  unsigned cases = 0;
+  for (const auto fault : {Fault::none, Fault::latchHigh, Fault::padHigh, Fault::unreadable, Fault::modeIgnored}) {
+    ++cases;
+    gB = {};
+    Board b;
+    const Hw hw = hwFor(b);
+    Options o = options(2);
+    o.sampleBtEn = true;
+    CHECK(bringUp(gB, hw, o, fwFor(b), gNvm, sizeof gNvm) == kBtOk && b.powered);
+    b.pmicDenied = fault == Fault::latchHigh;
+    b.btPadStuckHigh = fault == Fault::padHigh;
+    b.btPadUnreadable = fault == Fault::unreadable;
+    b.btParkModeIgnored = fault == Fault::modeIgnored;
+    safeOff(gB, hw, o, PowerOff::sleep);
+    if (fault == Fault::none) {
+      CHECK(b.sleepRailPuts == 1 && b.railState == 0 && !b.rails.allOn());
+      CHECK(b.bten[kPgMode] == kPgModeInputOutput && b.bten[kPgOutSrc] == 0);
+    } else {
+      CHECK(b.sleepRailPuts == 0 && gB.power.railsHeld && (b.railState & PIANO_WCN_BT));
+      CHECK(b.rails.allOn() && b.rails.txs == 6);
+      if (fault == Fault::padHigh) CHECK(b.bten[kPgOutSrc] == 0 && b.bten[kPgMode] == kPgModeInputOutput);
+      // A failed Bluetooth park still prevents a WLAN-last release.
+      CHECK(piano_wcn_rails_get(&b.wifi, PIANO_WCN_WLAN) == PianoWcnOk);
+      CHECK(piano_wcn_rails_put(&b.wifi, PIANO_WCN_WLAN | PIANO_WCN_RELEASE) == PIANO_WCN_BT);
+      CHECK(b.rails.txs == 6);
+      // A wake that cannot take the PMU lock must also preserve the retained owner.
+      b.pmuOwner = PianoWcnTagWifi;
+      b.bt.bound_ms = 1;
+      CHECK(powerOn(gB, hw, o) == kBtPmuLock);
+      CHECK(gB.power.railsHeld && (b.railState & PIANO_WCN_BT));
+      b.pmuOwner = 0;
+      b.pmicDenied = b.btPadStuckHigh = b.btPadUnreadable = b.btParkModeIgnored = false;
+      safeOff(gB, hw, o, PowerOff::sleep);
+      CHECK(b.sleepRailPuts == 1 && b.railState == 0 && !b.rails.allOn());
+    }
+    CHECK(powerOn(gB, hw, o) == kBtOk && b.powered && b.bten[kPgMode] == kPgModeOutput);
+    CHECK(b.rails.allOn() && b.pmuOwner == 0 && b.rails.txs == 18);
+  }
+  return cases;
+}
+
 static void testLevels()
 {
   {   // level 2 alone: the rails and BT_EN, no clock and no SE6 access
+    gB = {};
     Board b;
     const Hw hw = hwFor(b);
     CHECK(bringUp(gB, hw, options(2), fwFor(b), gNvm, sizeof gNvm) == kBtOk && gB.up && b.powered);
@@ -118,18 +165,21 @@ static void testLevels()
     checkSafe(b);
   }
   {   // level 3 alone: the UART up, not a byte to the controller
+    gB = {};
     Board b;
     const Hw hw = hwFor(b);
     CHECK(bringUp(gB, hw, options(3), fwFor(b), gNvm, sizeof gNvm) == kBtOk && gB.up && b.toChip == 0 && b.chip.log.empty());
     CHECK(gB.uart.step == kStepPins && b.sActive && !b.loopback());
   }
   {   // level 3 without the self test
+    gB = {};
     Board b;
     Options o = options(3);
     o.loopback = false;
     CHECK(bringUp(gB, hwFor(b), o, fwFor(b), gNvm, sizeof gNvm) == kBtOk && b.loopBytes == 0);
   }
   {   // 115200 only: the RCG stays at 7.3728 MHz, no peripheral frame
+    gB = {};
     Board b;
     Options o = options(4);
     o.setup.operBaud = 115200;
@@ -137,6 +187,7 @@ static void testLevels()
     CHECK(b.sourceHz() == 7372800);
   }
   {   // a stop request after the speed change: the state of that step stays
+    gB = {};
     Board b;
     Options o = options(4);
     o.setup.stopAfter = kStepBaud;
@@ -144,12 +195,14 @@ static void testLevels()
     CHECK(b.chip.segments[Sim::kPatch] == 0);
   }
   {   // a stop at 204: BT_EN high, the PMU lock given back
+    gB = {};
     Board b;
     Options o = options(4);
     o.stopAfter = kStepBtEnHigh;
     CHECK(bringUp(gB, hwFor(b), o, fwFor(b), gNvm, sizeof gNvm) == kBtStopped && b.powered && b.pmuOwner == 0);
   }
   {   // BT_EN found high: low for 100 ms first
+    gB = {};
     Board b;
     b.bten[kPgOutSrc] = kPgOutLevel;
     for (auto &[n, on] : b.rails.enabled) on = true;
@@ -157,6 +210,7 @@ static void testLevels()
     CHECK(b.pmicWrites.size() == 2 && b.pmicWrites[0].second == 0 && b.pmicWrites[1].second == kPgOutLevel);
   }
   {   // BT_EN not configured as the DT says (an input): the five registers in PGPIO's order, each read back
+    gB = {};
     Board b;
     b.bten[kPgMode] = 0;
     b.bten[kPgPull] = 4;
@@ -169,22 +223,24 @@ static void testLevels()
 
 static void testWifiFirst()
 {
+  gB = {};
   Board b;
   CHECK(piano_wcn_rails_get(&b.wifi, PIANO_WCN_WLAN) == PianoWcnOk && b.rails.txs == 6);
   const Hw hw = hwFor(b);
   const Options o = options(4);
   CHECK(bringUp(gB, hw, o, fwFor(b), gNvm, sizeof gNvm) == kBtOk && b.rails.txs == 6);   // a read-back, no vote
   CHECK(b.railState == (PIANO_WCN_WLAN | PIANO_WCN_BT | PIANO_WCN_UP | (0x3fu << PIANO_WCN_ADDED_SHIFT)));
-  safeOff(gB, hw, o);   // Bluetooth sleeps: Wi-Fi still owns the rails, nothing withdrawn
+  safeOff(gB, hw, o, PowerOff::sleep);   // Bluetooth sleeps: Wi-Fi still owns the rails, nothing withdrawn
   CHECK(b.rails.allOn() && b.railState == (PIANO_WCN_WLAN | PIANO_WCN_UP | (0x3fu << PIANO_WCN_ADDED_SHIFT)) && !b.powered);
-  safeOff(gB, hw, o);   // repeated teardown does not put a second time
-  CHECK(b.bt.puts == 1 && b.bt.put_unbalanced == 0 && b.pmuOwner == 0 && b.rails.txs == 6);
+  safeOff(gB, hw, o, PowerOff::sleep);   // repeated teardown does not put a second time
+  CHECK(b.sleepRailPuts == 1 && b.bt.puts == 1 && b.bt.put_unbalanced == 0 && b.pmuOwner == 0 && b.rails.txs == 6);
   CHECK(bringUp(gB, hw, o, fwFor(b), gNvm, sizeof gNvm) == kBtOk && b.bt.verifies == 2 && b.rails.txs == 6);
   safeOff(gB, hw, o);
-  CHECK(piano_wcn_rails_owners(&b.wifi) == (PIANO_WCN_WLAN | PIANO_WCN_UP) && b.bt.puts == 2 && b.rails.txs == 6);
+  CHECK(piano_wcn_rails_owners(&b.wifi) == (PIANO_WCN_WLAN | PIANO_WCN_UP) && b.sleepRailPuts == 1 && b.bt.puts == 2 && b.rails.txs == 6);
   CHECK(piano_wcn_rails_put(&b.wifi, PIANO_WCN_WLAN | PIANO_WCN_RELEASE) == 0);
   CHECK(b.railState == 0 && b.pmuOwner == 0 && b.rails.txs == 12 && !b.rails.allOn());
   // Wi-Fi holding the PMU lock past the bound: level 2 stops before anything, nothing written.
+  gB = {};
   Board c;
   c.pmuOwner = PianoWcnTagWifi;
   c.bt.bound_ms = 20;
@@ -207,12 +263,14 @@ static void testFaults()
     {"PMIC write denied", [](Board &b) { b.pmicDenied = true; }, kBtBtEnWrite, -kStepBtEnHigh, true},
     {"a rail vote refused", [](Board &b) { b.rails.refuse = true; }, kBtRails, -kStepRails, false},
     {"a branch never runs", [](Board &b) { b.stuckBranch = true; }, kBtBranch, -kStepClocks, true},
+    {"GCC vote lock busy", [](Board &b) { b.gccVoteBusy = true; }, kBtVoteLock, -kStepClocks, true},
     {"SE6 without UART firmware", [](Board &b) { b.fwRevision = 0xff00; }, kBtProtocol, -kStepSeCheck, true},
     {"the RCG never updates", [](Board &b) { b.rcgStuck = true; }, kBtRcg, -kStepSource, true},
     {"the loopback corrupts", [](Board &b) { b.loopCorrupt = true; }, kBtLoopback, -kStepLoopback, true},
     {"FIFO interface off", [](Board &b) { b.se[kIfDisable] = kFifoIfDisable; }, kBtFifo, -kStepSeCheck, true},
   };
   for (const Case &c : cases) {
+    gB = {};
     Board b;
     c.setup(b);
     const Hw hw = hwFor(b);
@@ -226,6 +284,7 @@ static void testFaults()
     if (!b.rails.refuse) CHECK(!b.rails.allOn());   // the helper's enables withdrawn (nobody else on the rails)
   }
   {   // the controller's RTS never asserts: the first command cannot leave (L4, step 400)
+    gB = {};
     Board b;
     b.rtsStuck = true;
     const int rc = bringUp(gB, hwFor(b), options(4), fwFor(b), gNvm, sizeof gNvm);
@@ -233,6 +292,7 @@ static void testFaults()
     checkSafe(b);
   }
   {   // deaf at the new speed
+    gB = {};
     Board b;
     b.chip.deafAfterBaud = true;
     CHECK(bringUp(gB, hwFor(b), options(4), fwFor(b), gNvm, sizeof gNvm) == kBtSetup && gB.setup.error == kSetupBaud);
@@ -240,26 +300,33 @@ static void testFaults()
     checkSafe(b);
   }
   {   // no rampatch on the partition
+    gB = {};
     Board b;
     b.chip.files.erase("gngbtfw20.mbn");
     CHECK(bringUp(gB, hwFor(b), options(4), fwFor(b), gNvm, sizeof gNvm) == kBtSetup && gB.setup.error == kSetupNoFile);
     checkSafe(b);
   }
   {   // a system sleep pending in the middle of the download: out at once, then safe
+    gB = {};
     Board b;
     b.cancelAtToChip = 20000;
     const Hw hw = hwFor(b);
     CHECK(bringUp(gB, hw, options(4), fwFor(b), gNvm, sizeof gNvm) == kBtSetup && gB.setup.step == -kStepRampatch);
     CHECK(b.toChip < 20000 + 300 && b.chip.segments[Sim::kPatch] < 957);
+    CHECK((b.railState & PIANO_WCN_BT) && !b.bt.puts);
+    safeOff(gB, hw, options(4), PowerOff::sleep);
+    CHECK(b.bt.puts == 1 && b.sleepRailPuts == 1);
     checkSafe(b);
   }
   {   // no private address: the NVM's default stays and is said to be the default
+    gB = {};
     Board b;
     Options o = options(4);
     o.setup.address = nullptr;
     CHECK(bringUp(gB, hwFor(b), o, fwFor(b), gNvm, sizeof gNvm) == kBtOk && gB.setup.addressIsNvmDefault && !gB.setup.addressSet);
   }
   {   // votes another driver holds stay when this one withdraws its own
+    gB = {};
     Board b;
     b.gcc[kGccQup2Vote] = kVoteCore | kVoteSAhb | (1u << 17);
     b.stuckBranch = false;
@@ -274,6 +341,7 @@ static void testFaults()
 // byte, including an ACL header/payload that the setup event queue would drop.
 static void testRawBackpressure()
 {
+  gB = {};
   Board b;
   const Hw hw = hwFor(b);
   CHECK(bringUp(gB, hw, options(3), fwFor(b), gNvm, sizeof gNvm) == kBtOk);
@@ -344,6 +412,7 @@ static void testRsc()
         x->lastAddr = x->regs[at + x->l.cmdAddr];
         x->lastData = x->regs[at + x->l.cmdData];
         x->lastWait = x->regs[at + x->l.waitForCmpl];
+        x->regs[at + x->l.status] = x->complete;
         if (x->complete) x->regs[x->l.irqStatus] |= 1u << t;
         if (x->staleCmdStatus) x->regs[at + x->l.cmdData + 4] = kCmdCompleted;   // a stale word the trigger leaves behind
       }
@@ -410,6 +479,14 @@ static void testRsc()
   }
   m.complete = true;
   CHECK(vrmSend(rsc, io, 0x30100, cmds, 1, res) == 0 && res.tcs == 1);   // the stuck one is skipped
+  // A new driver can see an outstanding disable in another TCS, even without its software stuck bit.
+  m.regs[at + m.l.cmdAddr] = 0x30104;
+  m.regs[at + m.l.cmdData] = 0;
+  const unsigned triggers = m.triggers;
+  CHECK(vrmSend(rsc, io, 0x30100, cmds, 3, res) == -16 && m.triggers == triggers);
+  CHECK(vrmSend(rsc, io, 0x30200, cmds, 3, res) == 0 && res.tcs == 1);
+  m.regs[at + m.l.status] = 1;
+  CHECK(vrmSend(rsc, io, 0x30100, cmds, 3, res) == 0 && res.tcs == 1);
   m.regs[m.l.tcsStride * 1 + m.l.status] = 0;
   m.regs[m.l.tcsStride * 0 + m.l.status] = 0;
   CHECK(vrmSend(rsc, io, 0x30100, cmds, 1, res) == -16);
@@ -420,6 +497,7 @@ int main()
 {
   testSuccess(false);
   testSuccess(true);
+  const unsigned sampledParkCases = testSampledBtPark();
   testLevels();
   testWifiFirst();
   testFaults();
@@ -430,6 +508,6 @@ int main()
     std::printf("bt_bringup_host: %d failure(s)\n", failures);
     return 1;
   }
-  std::printf("bt_bringup_host: all tests passed\n");
+  std::printf("bt_bringup_host: all tests passed (%u sampled Bluetooth park cases)\n", sampledParkCases);
   return 0;
 }

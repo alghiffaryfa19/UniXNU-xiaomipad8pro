@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Check kernel startup wiring and the host trace row's publication bounds."""
 from pathlib import Path
+import json
 import re
 
 package = Path(__file__).resolve().parents[1]
@@ -9,6 +10,13 @@ driver = (package / 'PianoDpu.cpp').read_text()
 slices = (package / 'DpuSlices.cpp').read_text()
 start = driver.split('bool PianoDpu::start(IOService *provider)', 1)[1].split('IOReturn PianoDpu::', 1)[0]
 assert start.index('dpuSlicesReadArgs();') < start.index('kernel_thread_start(') < start.index('dpuSlicesStart(this);')
+dp = (package.parent / 'PianoDp' / 'PianoDp.cpp').read_text()
+dp_start = dp.split('bool PianoDp::start(IOService *provider)', 1)[1].split('void PianoDp::', 1)[0]
+assert start.index('dpuSlicesReadArgs();') < start.index('dp::startDpScanout(') < start.index('kernel_thread_start(')
+assert dp_start.index('pianodpd::streamProfile(') < dp_start.index('kernel_thread_start(')
+manifest = package.parents[1] / 'tooling/k27/kext/NativeGopDisplay.json'
+personalities = json.loads(manifest.read_text())['personalities']
+assert set(personalities) == {'NativeGopDisplay', 'NativeGopDisplayExternal', 'NativeGopDisplayPhysicalDp', 'AppleParavirtGPU'}
 wanted = slices.split('bool dpuSlicesWanted()\n{', 1)[1].split('}', 1)[0]
 assert 'readSliceArgs(' not in wanted
 read_args = slices.split('void readSliceArgs()\n{', 1)[1].split('}', 1)[0]

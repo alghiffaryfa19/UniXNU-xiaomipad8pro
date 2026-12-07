@@ -1,0 +1,891 @@
+diff --git a/package/UniXNUPkg/Library/UniXNULib/Boot.c b/package/UniXNUPkg/Library/UniXNULib/Boot.c
+index b59b305..baa05e1 100644
+--- a/package/UniXNUPkg/Library/UniXNULib/Boot.c
++++ b/package/UniXNUPkg/Library/UniXNULib/Boot.c
+@@ -140,6 +140,16 @@ UniXNUBootEntry (
+     return RunAction (Entry);
+   }
+ 
++  // UniXNU-piano: pre-XNU bootloop guard arms only on persistent (data-persist=2) XNU entries.
++  if ((Entry->Type == UniXNUEntryXnu) && PianoBootGuardEntryIsPersistent (Entry->Args)) {
++    UNIXNU_ENTRY  *GuardedEntry = Entry;
++    Status = PianoBootGuardPrepare (Config, Entry, &GuardedEntry);
++    if (EFI_ERROR (Status)) {
++      return Status;
++    }
++    Entry = GuardedEntry;
++  }
++
+   Fdt          = NULL;
+   FdtSize      = 0;
+   Initrd       = NULL;
+@@ -177,6 +187,36 @@ UniXNUBootEntry (
+ 
+   if (Entry->Type == UniXNUEntryXnu) {
+     Status = RunXnu (Config, Entry, Fdt, FdtSize, Initrd, InitrdSize);
++    if (EFI_ERROR (Status) && PianoBootGuardEntryIsPersistent (Entry->Args)) {
++      // Loader rejected payload before ExitBootServices (e.g. bplist00): immediately
++      // re-evaluate guard (transitions 0x51 -> macos-rollback or halts cleanly).
++      UNIXNU_ENTRY  *Fallback = NULL;
++      EFI_STATUS    GuardStatus;
++      UniXNULog ("bootguard: persistent XNU loader returned %r; escalating immediately", Status);
++      GuardStatus = PianoBootGuardPrepare (Config, Entry, &Fallback);
++      if (!EFI_ERROR (GuardStatus) && (Fallback != NULL) && (Fallback != Entry)) {
++        if ((Fallback->Initrd != NULL) &&
++            ((Entry->Initrd == NULL) || (StrCmp (Fallback->Initrd, Entry->Initrd) != 0)))
++        {
++          if (Initrd != NULL) {
++            FreePool (Initrd);
++            Initrd     = NULL;
++            InitrdSize = 0;
++          }
++          Status = UniXNUReadFile (Fallback->Volume, Fallback->Initrd, &Initrd, &InitrdSize);
++          if (EFI_ERROR (Status)) {
++            UniXNULog ("bootguard: cannot read rollback initrd %s: %r", Fallback->Initrd, Status);
++            (VOID)PianoBootGuardPrepare (Config, Fallback, &Fallback);
++            goto Done;
++          }
++        }
++        Status = RunXnu (Config, Fallback, Fdt, FdtSize, Initrd, InitrdSize);
++        if (EFI_ERROR (Status)) {
++          UniXNULog ("bootguard: rollback loader returned %r; triggering halt", Status);
++          (VOID)PianoBootGuardPrepare (Config, Fallback, &Fallback);
++        }
++      }
++    }
+     goto Done;
+   }
+ 
+diff --git a/package/UniXNUPkg/Library/UniXNULib/Internal.h b/package/UniXNUPkg/Library/UniXNULib/Internal.h
+index db4bf14..6f39895 100644
+--- a/package/UniXNUPkg/Library/UniXNULib/Internal.h
++++ b/package/UniXNUPkg/Library/UniXNULib/Internal.h
+@@ -53,6 +53,26 @@ PianoBootFlagAction (
+   IN INT32  Request
+   );
+ 
++INTN
++PianoSpmiFindPpid (
++  IN  UINT16   Ppid,
++  OUT BOOLEAN  *Ee0
++  );
++
++INTN
++PianoSpmiRead8 (
++  IN  INTN   Apid,
++  IN  UINT8  Offset,
++  OUT UINT8  *Val
++  );
++
++INTN
++PianoSpmiWrite8 (
++  IN INTN   Apid,
++  IN UINT8  Offset,
++  IN UINT8  Val
++  );
++
+ VOID
+ EFIAPI
+ UniXNULog (
+@@ -492,6 +512,19 @@ UniXNUBootEntry (
+   IN UNIXNU_ENTRY    *Entry
+   );
+ 
++// UniXNU-piano: PianoBootGuard.c (pre-XNU anti-bootloop & battery-drain guard)
++BOOLEAN
++PianoBootGuardEntryIsPersistent (
++  IN CONST CHAR16  *Args
++  );
++
++EFI_STATUS
++PianoBootGuardPrepare (
++  IN  UNIXNU_CONFIG  *Config,
++  IN  UNIXNU_ENTRY   *Entry,
++  OUT UNIXNU_ENTRY   **EffectiveEntry
++  );
++
+ // ---------------------------------------------------------------------------
+ // User interface (Ui.c, Font.c, Logo.c)
+ // ---------------------------------------------------------------------------
+diff --git a/package/UniXNUPkg/Library/UniXNULib/PianoBootFlag.c b/package/UniXNUPkg/Library/UniXNULib/PianoBootFlag.c
+index 811e001..ac3f885 100644
+--- a/package/UniXNUPkg/Library/UniXNULib/PianoBootFlag.c
++++ b/package/UniXNUPkg/Library/UniXNULib/PianoBootFlag.c
+@@ -41,16 +41,19 @@ Poll (
+   return -2;
+ }
+ 
+-STATIC
+ INTN
+-FindSdam (
++PianoSpmiFindPpid (
++  IN  UINT16   Ppid,
+   OUT BOOLEAN  *Ee0
+   )
+ {
+-  UINT32  N, I, Map;
+-  INTN    Apid = -1;
++  UINT32   N, I, Map;
++  INTN     Apid = -1;
++  BOOLEAN  FoundEe0 = FALSE;
+ 
+-  *Ee0 = FALSE;
++  if (Ee0 != NULL) {
++    *Ee0 = FALSE;
++  }
+   if ((Rd (SPMI_CORE) >> 28) != 7) {
+     return -1;
+   }
+@@ -59,30 +62,39 @@ FindSdam (
+     return -1;
+   }
+   for (I = 0; I < N; I++) {
++    BOOLEAN  IsEe0;
+     Map = Rd (SPMI_CORE + 0x2000 + 4 * I);
+-    if ((Map == 0) || (((Map >> 8) & 0xFFF) != PIANO_BOOTFLAG_PPID)) {
++    if ((Map == 0) || (((Map >> 8) & 0xFFF) != Ppid)) {
+       continue;
+     }
+-    if ((Apid < 0) || (((Rd (SPMI_CNFG + 4 * I) & 7) == 0) && !*Ee0)) {
+-      Apid = (INTN)I;
+-      *Ee0 = (Rd (SPMI_CNFG + 4 * I) & 7) == 0;
++    IsEe0 = (Rd (SPMI_CNFG + 4 * I) & 7) == 0;
++    if ((Apid < 0) || (IsEe0 && !FoundEe0)) {
++      Apid     = (INTN)I;
++      FoundEe0 = IsEe0;
+     }
+   }
++  if (Ee0 != NULL) {
++    *Ee0 = FoundEe0;
++  }
+   return Apid;
+ }
+ 
+-STATIC
+ INTN
+-Read8 (
++PianoSpmiRead8 (
+   IN  INTN   Apid,
++  IN  UINT8  Offset,
+   OUT UINT8  *Val
+   )
+ {
+-  UINTN  Ch = SPMI_OBSV + 0x20 * (UINTN)Apid;
++  UINTN  Ch;
+   UINTN  T;
+ 
++  if (Apid < 0) {
++    return -1;
++  }
++  Ch = SPMI_OBSV + 0x20 * (UINTN)Apid;
+   for (T = 0; T < 5; T++) {
+-    Wr (Ch, 1U << 27 | (UINT32)PIANO_BOOTFLAG_OFFSET << 4);
++    Wr (Ch, 1U << 27 | (UINT32)Offset << 4);
+     if (Poll (Ch) == 0) {
+       *Val = (UINT8)Rd (Ch + 0x18);
+       return 0;
+@@ -92,20 +104,53 @@ Read8 (
+   return -1;
+ }
+ 
+-STATIC
+ INTN
+-Write8 (
++PianoSpmiWrite8 (
+   IN INTN   Apid,
++  IN UINT8  Offset,
+   IN UINT8  Val
+   )
+ {
+-  UINTN  Ch = SPMI_CHNL + 0x1000 * (UINTN)Apid;
++  UINTN  Ch;
+ 
++  if (Apid < 0) {
++    return -1;
++  }
++  Ch = SPMI_CHNL + 0x1000 * (UINTN)Apid;
+   Wr (Ch + 0x10, Val);
+-  Wr (Ch, 0U << 27 | (UINT32)PIANO_BOOTFLAG_OFFSET << 4);
++  Wr (Ch, 0U << 27 | (UINT32)Offset << 4);
+   return Poll (Ch);
+ }
+ 
++STATIC
++INTN
++FindSdam (
++  OUT BOOLEAN  *Ee0
++  )
++{
++  return PianoSpmiFindPpid (PIANO_BOOTFLAG_PPID, Ee0);
++}
++
++STATIC
++INTN
++Read8 (
++  IN  INTN   Apid,
++  OUT UINT8  *Val
++  )
++{
++  return PianoSpmiRead8 (Apid, PIANO_BOOTFLAG_OFFSET, Val);
++}
++
++STATIC
++INTN
++Write8 (
++  IN INTN   Apid,
++  IN UINT8  Val
++  )
++{
++  return PianoSpmiWrite8 (Apid, PIANO_BOOTFLAG_OFFSET, Val);
++}
++
+ /**
+   Apply a bootflag.h request and restart. Returns only when the flag could not be set (the caller stays in the menu).
+ **/
+diff --git a/package/UniXNUPkg/Library/UniXNULib/PianoBootGuard.c b/package/UniXNUPkg/Library/UniXNULib/PianoBootGuard.c
+new file mode 100644
+index 00000000..5c0005d9
+--- /dev/null
++++ b/package/UniXNUPkg/Library/UniXNULib/PianoBootGuard.c
+@@ -0,0 +1,464 @@
++/** @file
++  UniXNU-piano: Pre-XNU anti-bootloop and overnight battery-drain guard.
++
++  Arms ONLY on persistent (data-persist=2) XNU entries (never on RAM boots with
++  data-persist=0). Reads/updates PMIC SID 0 SDAM 0x7100[0x4A] via PianoBootFlag.c's
++  SPMI arbiter v7 EE 0 helpers using the shared state machine in PianoBootGuardSdam.h
++  (byte-for-byte copy of firmware/selector/bootguard_sdam.h):
++    - count == 0: write 0x51, launch primary XNU entry
++    - count == 1: write 0x56, show banner, launch validated "macos-rollback" entry
++                  (or escalate straight to halt if no valid rollback exists)
++    - count >= 2: write 0x58 (LAST_FAILED, count=0), show 5 s screen banner, then:
++                  * USB VBUS present or Volume-Down held -> set ABL restart reason
++                    0x7100[0x48] = bootloader (2) and cold-reset into ABL fastboot
++                  * unplugged -> gRT->ResetSystem(EfiResetShutdown) (clean power-off)
++    - foreign byte (!= 0x00 && (v & 0xF0) != 0x50): never written, read-only bypass
++
++  SPDX-License-Identifier: BSD-2-Clause-Patent
++**/
++
++#include "Internal.h"
++#include "PianoBootGuardSdam.h"
++
++#define PIANO_SPMI_PON_PPID       0x013u
++#define PIANO_SPMI_PON_RT_STS     0x10u
++#define PIANO_SPMI_PON_VOLDN_BIT  0x40u
++
++#define PIANO_RESTART_REASON_OFF  0x48u
++#define PIANO_REASON_BOOTLOADER   0x02u
++
++#define PIANO_CHG_SID             7u
++#define PIANO_CHG_REVID_PPID      0x701u
++
++STATIC
++BOOLEAN
++IsSpaceChar (
++  IN CHAR16  Ch
++  )
++{
++  return (Ch == L' ') || (Ch == L'\t') || (Ch == L'\r') || (Ch == L'\n');
++}
++
++/**
++  Returns TRUE iff Args contains the exact whitespace-delimited token "data-persist=2".
++  RAM boots (data-persist=0) and non-persistent entries return FALSE.
++**/
++BOOLEAN
++PianoBootGuardEntryIsPersistent (
++  IN CONST CHAR16  *Args
++  )
++{
++  STATIC CONST CHAR16  Token[] = L"data-persist=2";
++  CONST UINTN          TokenLen = (sizeof (Token) / sizeof (Token[0])) - 1;
++  UINTN                I;
++
++  if (Args == NULL) {
++    return FALSE;
++  }
++
++  I = 0;
++  while (Args[I] != L'\0') {
++    while (IsSpaceChar (Args[I])) {
++      I++;
++    }
++    if (Args[I] == L'\0') {
++      break;
++    }
++    if ((StrnCmp (&Args[I], Token, TokenLen) == 0) &&
++        ((Args[I + TokenLen] == L'\0') || IsSpaceChar (Args[I + TokenLen])))
++    {
++      return TRUE;
++    }
++    while ((Args[I] != L'\0') && !IsSpaceChar (Args[I])) {
++      I++;
++    }
++  }
++  return FALSE;
++}
++
++STATIC
++BOOLEAN
++VolDownHeld (
++  VOID
++  )
++{
++  INTN   PonApid;
++  UINT8  Val;
++  UINTN  Sample;
++
++  PonApid = PianoSpmiFindPpid (PIANO_SPMI_PON_PPID, NULL);
++  if (PonApid < 0) {
++    return FALSE;
++  }
++  for (Sample = 0; Sample < 4; Sample++) {
++    if (Sample > 0) {
++      gBS->Stall (10000);
++    }
++    Val = 0;
++    if ((PianoSpmiRead8 (PonApid, PIANO_SPMI_PON_RT_STS, &Val) != 0) ||
++        ((Val & PIANO_SPMI_PON_VOLDN_BIT) == 0))
++    {
++      return FALSE;
++    }
++  }
++  return TRUE;
++}
++
++STATIC
++BOOLEAN
++UsbVbusPresent (
++  VOID
++  )
++{
++  INTN    RevidApid;
++  UINT8   RevType = 0, Model = 0;
++  UINT16  Ppid;
++  INTN    ChgPpid = -1;
++  UINT8   ChgSubtype = 0;
++  UINT16  TypecPpid;
++  INTN    TypecApid;
++  UINT8   Snk = 0, Misc = 0;
++
++  // Match package/PianoPower/ChargerPmic.h discovery on PMIH010x (SID 7).
++  RevidApid = PianoSpmiFindPpid (PIANO_CHG_REVID_PPID, NULL);
++  if ((RevidApid < 0) ||
++      (PianoSpmiRead8 (RevidApid, 0x04, &RevType) != 0) ||
++      (PianoSpmiRead8 (RevidApid, 0x05, &Model) != 0) ||
++      (RevType != 0x51) || ((Model != 0x47) && (Model != 0x56)))
++  {
++    return FALSE;
++  }
++
++  for (Ppid = (UINT16)(PIANO_CHG_SID << 8); Ppid < (UINT16)((PIANO_CHG_SID + 1u) << 8); Ppid++) {
++    INTN   Apid = PianoSpmiFindPpid (Ppid, NULL);
++    UINT8  Type = 0, Subtype = 0;
++    if (Apid < 0) {
++      continue;
++    }
++    if ((PianoSpmiRead8 (Apid, 0x04, &Type) == 0) &&
++        (PianoSpmiRead8 (Apid, 0x05, &Subtype) == 0) &&
++        (Type == 0x02) &&
++        ((Subtype == 0x7F) || (Subtype == 0xA8) || (Subtype == 0xBA)))
++    {
++      ChgPpid    = (INTN)Ppid;
++      ChgSubtype = Subtype;
++      break;
++    }
++  }
++  if (ChgPpid < 0) {
++    return FALSE;
++  }
++
++  TypecPpid = (UINT16)(ChgPpid + ((ChgSubtype >= 0xBA && ChgSubtype <= 0xC4) ? 0x03 : 0x00) + 0x06);
++  TypecApid = PianoSpmiFindPpid (TypecPpid, NULL);
++  if (TypecApid < 0) {
++    return FALSE;
++  }
++  if ((PianoSpmiRead8 (TypecApid, 0x06, &Snk) != 0) ||
++      (PianoSpmiRead8 (TypecApid, 0x0B, &Misc) != 0))
++  {
++    return FALSE;
++  }
++  // Type-C attached (misc bit 0) with a source Rp advertised (snk bits 3:1).
++  return ((Misc & 0x01) != 0) && ((Snk & 0x0E) != 0);
++}
++
++STATIC
++VOID
++DrawBannerText (
++  IN EFI_GRAPHICS_OUTPUT_PROTOCOL  *Gop,
++  IN UINTN                         X,
++  IN UINTN                         Y,
++  IN CONST CHAR16                  *Text,
++  IN UINTN                         Scale,
++  IN EFI_GRAPHICS_OUTPUT_BLT_PIXEL Fg,
++  IN EFI_GRAPHICS_OUTPUT_BLT_PIXEL Bg
++  )
++{
++  UINTN                          Len = StrLen (Text);
++  UINTN                          Cw  = UNIXNU_GLYPH_WIDTH * Scale;
++  UINTN                          Ch  = UNIXNU_GLYPH_HEIGHT * Scale;
++  UINTN                          W;
++  EFI_GRAPHICS_OUTPUT_BLT_PIXEL  *Buf;
++  UINTN                          I, Row, Col, Sy, Sx;
++
++  if ((Len == 0) || (X >= Gop->Mode->Info->HorizontalResolution) ||
++      (Y + Ch > Gop->Mode->Info->VerticalResolution))
++  {
++    return;
++  }
++  if (Len * Cw > Gop->Mode->Info->HorizontalResolution - X) {
++    Len = (Gop->Mode->Info->HorizontalResolution - X) / Cw;
++  }
++  if (Len == 0) {
++    return;
++  }
++  W   = Len * Cw;
++  Buf = AllocatePool (W * Ch * sizeof (EFI_GRAPHICS_OUTPUT_BLT_PIXEL));
++  if (Buf == NULL) {
++    return;
++  }
++  for (I = 0; I < W * Ch; I++) {
++    Buf[I] = Bg;
++  }
++  for (I = 0; I < Len; I++) {
++    CHAR16       C      = Text[I];
++    CONST UINT8  *Glyph = gCaFontGlyphs[((C >= 0x20) && (C <= 0x7E)) ? (C - 0x20) : ('?' - 0x20)];
++    for (Row = 0; Row < UNIXNU_GLYPH_HEIGHT; Row++) {
++      for (Col = 0; Col < UNIXNU_GLYPH_WIDTH; Col++) {
++        UINTN  Base;
++        if ((Glyph[Row] & (0x80 >> Col)) == 0) {
++          continue;
++        }
++        Base = (Row * Scale) * W + I * Cw + Col * Scale;
++        for (Sy = 0; Sy < Scale; Sy++) {
++          for (Sx = 0; Sx < Scale; Sx++) {
++            Buf[Base + Sy * W + Sx] = Fg;
++          }
++        }
++      }
++    }
++  }
++  Gop->Blt (Gop, Buf, EfiBltBufferToVideo, 0, 0, X, Y, W, Ch, 0);
++  FreePool (Buf);
++}
++
++STATIC
++VOID
++ShowBanner (
++  IN CONST CHAR16  *Title,
++  IN CONST CHAR16  *Detail,
++  IN UINTN         Seconds
++  )
++{
++  EFI_GRAPHICS_OUTPUT_PROTOCOL   *Gop = NULL;
++  EFI_GRAPHICS_OUTPUT_BLT_PIXEL  Bg   = { 0x18, 0x14, 0x8A, 0 };  // deep red
++  EFI_GRAPHICS_OUTPUT_BLT_PIXEL  Fg   = { 0xFF, 0xFF, 0xFF, 0 };  // white
++  UINTN                          S;
++
++  UniXNULog ("bootguard: BANNER: %s | %s", Title, Detail);
++  Print (L"\n*** %s ***\n%s\n", Title, Detail);
++
++  if (!EFI_ERROR (gBS->LocateProtocol (&gEfiGraphicsOutputProtocolGuid, NULL, (VOID **)&Gop)) &&
++      (Gop != NULL) && (Gop->Mode != NULL) && (Gop->Mode->Info != NULL))
++  {
++    UINTN  W     = Gop->Mode->Info->HorizontalResolution;
++    UINTN  H     = Gop->Mode->Info->VerticalResolution;
++    UINTN  Scale = (W >= 2000) ? 3 : 2;
++    UINTN  BandY = H / 3;
++    UINTN  BandH = (UNIXNU_GLYPH_HEIGHT * Scale) * 5;
++    if (BandY + BandH <= H) {
++      Gop->Blt (Gop, &Bg, EfiBltVideoFill, 0, 0, 0, BandY, W, BandH, 0);
++      DrawBannerText (Gop, W / 16, BandY + (UNIXNU_GLYPH_HEIGHT * Scale) / 2, Title, Scale, Fg, Bg);
++      DrawBannerText (Gop, W / 16, BandY + (UNIXNU_GLYPH_HEIGHT * Scale) * 2 + 8, Detail, Scale, Fg, Bg);
++    }
++  }
++
++  for (S = 0; S < Seconds; S++) {
++    gBS->Stall (1000000);
++  }
++}
++
++STATIC
++UNIXNU_ENTRY *
++FindValidRollbackEntry (
++  IN UNIXNU_CONFIG  *Config
++  )
++{
++  UINTN  I;
++
++  if (Config == NULL) {
++    return NULL;
++  }
++  for (I = 0; I < Config->EntryCount; I++) {
++    UNIXNU_ENTRY  *E = &Config->Entries[I];
++    UINTN         PathLen;
++    CHAR16        *Aux;
++    BOOLEAN       Ok;
++
++    if ((E->Type != UniXNUEntryXnu) || (E->Id == NULL) ||
++        (AsciiStrCmp (E->Id, "macos-rollback") != 0) ||
++        (E->Volume == NULL) || (E->Path == NULL))
++    {
++      continue;
++    }
++    if (!UniXNUFileExists (E->Volume, E->Path)) {
++      continue;
++    }
++    PathLen = StrLen (E->Path);
++    Aux     = AllocatePool ((PathLen + 16) * sizeof (CHAR16));
++    if (Aux == NULL) {
++      continue;
++    }
++    UnicodeSPrint (Aux, (PathLen + 16) * sizeof (CHAR16), L"%s.adt", E->Path);
++    Ok = UniXNUFileExists (E->Volume, Aux);
++    if (Ok) {
++      UnicodeSPrint (Aux, (PathLen + 16) * sizeof (CHAR16), L"%s.trustcache", E->Path);
++      Ok = UniXNUFileExists (E->Volume, Aux);
++    }
++    FreePool (Aux);
++    if (Ok && ((E->Initrd == NULL) || UniXNUFileExists (E->Volume, E->Initrd))) {
++      return E;
++    }
++  }
++  return NULL;
++}
++
++STATIC
++VOID
++WriteGuardByte (
++  IN INTN     Apid,
++  IN BOOLEAN  Ee0,
++  IN UINT8    Old,
++  IN UINT8    Next
++  )
++{
++  UINT8  Back = 0;
++
++  if (!Ee0) {
++    UniXNULog ("bootguard: SDAM APID %d not owned by EE 0: no write", (INT32)Apid);
++    return;
++  }
++  if ((PianoSpmiWrite8 (Apid, PIANO_BOOTGUARD_OFFSET, Next) != 0) ||
++      (PianoSpmiRead8 (Apid, PIANO_BOOTGUARD_OFFSET, &Back) != 0) ||
++      (Back != Next))
++  {
++    UniXNULog ("bootguard: cell 0x714a 0x%02x -> 0x%02x write/verify failed (read 0x%02x)", Old, Next, Back);
++    return;
++  }
++  UniXNULog ("bootguard: cell 0x714a 0x%02x -> 0x%02x (verified)", Old, Back);
++}
++
++STATIC
++EFI_STATUS
++SetAblFastbootReason (
++  IN INTN     Apid,
++  IN BOOLEAN  Ee0
++  )
++{
++  UINT8  Old = 0, Next, Back = 0;
++
++  if (!Ee0) {
++    return EFI_ACCESS_DENIED;
++  }
++  if (PianoSpmiRead8 (Apid, PIANO_RESTART_REASON_OFF, &Old) != 0) {
++    return EFI_DEVICE_ERROR;
++  }
++
++  Next = (UINT8)((Old & 0x01u) | (PIANO_REASON_BOOTLOADER << 1));
++  if (((Old & 0xFEu) != 0) && (Old != Next)) {
++    UniXNULog ("bootguard: refusing foreign ABL restart reason 0x7148 = 0x%02x", Old);
++    return EFI_ACCESS_DENIED;
++  }
++  if (((Old != Next) && (PianoSpmiWrite8 (Apid, PIANO_RESTART_REASON_OFF, Next) != 0)) ||
++      (PianoSpmiRead8 (Apid, PIANO_RESTART_REASON_OFF, &Back) != 0) || (Back != Next))
++  {
++    UniXNULog ("bootguard: restart reason 0x7148 0x%02x -> 0x%02x failed (read 0x%02x)", Old, Next, Back);
++    return EFI_DEVICE_ERROR;
++  }
++  UniXNULog ("bootguard: ABL restart reason 0x7148 0x%02x -> 0x%02x (verified)", Old, Back);
++  return EFI_SUCCESS;
++}
++
++/**
++  Evaluate and advance the pre-XNU bootloop guard before launching a persistent
++  (data-persist=2) XNU entry.
++
++  @retval EFI_SUCCESS  Proceed to boot *EffectiveEntry (primary or macos-rollback).
++  @retval EFI_ABORTED  Guard halted the bootloop (rebooted to fastboot or powered off).
++**/
++EFI_STATUS
++PianoBootGuardPrepare (
++  IN  UNIXNU_CONFIG  *Config,
++  IN  UNIXNU_ENTRY   *Entry,
++  OUT UNIXNU_ENTRY   **EffectiveEntry
++  )
++{
++  BOOLEAN                          Ee0 = FALSE;
++  INTN                             Apid;
++  UINT8                            Old = 0;
++  UNIXNU_ENTRY                     *Rollback;
++  BOOLEAN                          UsbOrKey;
++  struct piano_bootguard_decision  Decision;
++
++  *EffectiveEntry = Entry;
++
++  if ((Entry == NULL) || (Entry->Type != UniXNUEntryXnu) ||
++      !PianoBootGuardEntryIsPersistent (Entry->Args))
++  {
++    return EFI_SUCCESS;
++  }
++
++  Apid = PianoSpmiFindPpid (PIANO_BOOTGUARD_PPID, &Ee0);
++  if ((Apid < 0) || (PianoSpmiRead8 (Apid, PIANO_BOOTGUARD_OFFSET, &Old) != 0)) {
++    UniXNULog ("bootguard: cell 0x714a unreadable (APID %d): bypassing", (INT32)Apid);
++    return EFI_SUCCESS;
++  }
++
++  Rollback = FindValidRollbackEntry (Config);
++  UsbOrKey = FALSE;
++  if (piano_bootguard_ours (Old) && (piano_bootguard_count (Old) >= 1u)) {
++    // Only probe USB/buttons when a halt decision may be needed.
++    UsbOrKey = VolDownHeld () || UsbVbusPresent ();
++  }
++
++  Decision = piano_bootguard_next_action (Old, (Rollback != NULL) ? 1 : 0, UsbOrKey ? 1 : 0, 0u);
++
++  switch (Decision.action) {
++    case PIANO_BG_FOREIGN_BYPASS:
++      UniXNULog ("bootguard: cell 0x714a = 0x%02x is foreign: untouched, bypassing", Old);
++      return EFI_SUCCESS;
++
++    case PIANO_BG_NORMAL:
++      if (Decision.write_byte) {
++        WriteGuardByte (Apid, Ee0, Old, (UINT8)Decision.next_byte);
++      }
++      *EffectiveEntry = Entry;
++      return EFI_SUCCESS;
++
++    case PIANO_BG_ROLLBACK:
++      if (Decision.write_byte) {
++        WriteGuardByte (Apid, Ee0, Old, (UINT8)Decision.next_byte);
++      }
++      ShowBanner (
++        L"Previous boot failed - booting rollback",
++        L"Launching verified macos-rollback payload automatically...",
++        2
++        );
++      *EffectiveEntry = Rollback;
++      return EFI_SUCCESS;
++
++    case PIANO_BG_HALT_FASTBOOT:
++      if (SetAblFastbootReason (Apid, Ee0) != EFI_SUCCESS) {
++        ShowBanner (
++          L"Bootloop guard tripped (2 failed boots)",
++          L"ABL restart reason could not be verified. Returning to the menu.",
++          5
++          );
++        return EFI_ABORTED;
++      }
++      if (Decision.write_byte) {
++        WriteGuardByte (Apid, Ee0, Old, (UINT8)Decision.next_byte);
++      }
++      ShowBanner (
++        L"Bootloop guard tripped (2 failed boots)",
++        L"USB or Vol-Down detected: entering ABL fastboot in 5 s...",
++        5
++        );
++      gRT->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
++      return EFI_ABORTED;
++
++    case PIANO_BG_HALT_SHUTDOWN:
++    default:
++      if (Decision.write_byte) {
++        WriteGuardByte (Apid, Ee0, Old, (UINT8)Decision.next_byte);
++      }
++      ShowBanner (
++        L"Bootloop guard tripped (2 failed boots)",
++        L"Unplugged: powering off cleanly in 5 s to protect battery...",
++        5
++        );
++      gRT->ResetSystem (EfiResetShutdown, EFI_SUCCESS, 0, NULL);
++      return EFI_ABORTED;
++  }
++}
+diff --git a/package/UniXNUPkg/Library/UniXNULib/PianoBootGuardSdam.h b/package/UniXNUPkg/Library/UniXNULib/PianoBootGuardSdam.h
+new file mode 100644
+index 0000000..7771b74
+--- /dev/null
++++ b/package/UniXNUPkg/Library/UniXNULib/PianoBootGuardSdam.h
+@@ -0,0 +1,158 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent */
++/*
++ * Pre-XNU anti-bootloop and overnight battery-drain guard (SDAM byte).
++ * Plain C99, zero library calls: shared by UEFI (UniXNULib), XNU (PianoDwc3 /
++ * PianoBootGuardSdam.h), and host unit tests.
++ *
++ * Storage: one byte in PMIC SID 0 SDAM 0x7100 (PPID 0x071), offset 0x4A,
++ * immediately adjacent to ABL's restart reason (0x48) and the OS-switch boot
++ * flag (0x49, bootflag.h).
++ *
++ * Byte encoding:
++ *   0x00                          clean / idle (0 failed attempts)
++ *   0x50 | (count & 3) | flags    ours: magic high nibble 0x5, count in 0..3,
++ *                                 bit 2 = USING_ROLLBACK (0x04),
++ *                                 bit 3 = LAST_FAILED    (0x08)
++ *   anything else                 foreign / unowned: NEVER written by any of
++ *                                 our writers; guard degrades to read-only bypass
++ *
++ * State transitions before launching a persistent (data-persist=2) XNU entry:
++ *   count == 0 -> NORMAL:        write 0x51 (count=1), boot primary entry
++ *   count == 1 (rollback avail)  -> ROLLBACK: write 0x56 (count=2 | ROLLBACK),
++ *                                   boot rollback entry
++ *   count == 1 (no rollback) or  -> HALT: write 0x58 (count=0 | LAST_FAILED) so
++ *   count >= 2                      the next manual power-on is not locked out:
++ *                                   - USB/VBUS present (or vol-down) AND battery
++ *                                     not low (< 3600 mV): HALT_FASTBOOT
++ *                                   - unplugged OR battery < 3600 mV:
++ *                                     HALT_SHUTDOWN (clean power-off)
++ *
++ * battery_low_mv parameter in piano_bootguard_next_action:
++ *   0                  unknown / not low (decision follows usb_present)
++ *   1 .. 3599          battery critically low (< 3600 mV) -> forces SHUTDOWN
++ *   >= 3600            battery voltage OK (mV) -> follows usb_present
++ */
++#ifndef PIANO_BOOTGUARD_SDAM_H
++#define PIANO_BOOTGUARD_SDAM_H
++
++#define PIANO_BOOTGUARD_PPID            0x071u  /* SID 0, SDAM 0x7100 */
++#define PIANO_BOOTGUARD_OFFSET          0x4Au
++#define PIANO_BOOTGUARD_MAGIC           0x50u
++#define PIANO_BOOTGUARD_MAGIC_MASK      0xF0u
++#define PIANO_BOOTGUARD_COUNT_MASK      0x03u
++#define PIANO_BOOTGUARD_FLAG_ROLLBACK   0x04u   /* bit 2: USING_ROLLBACK */
++#define PIANO_BOOTGUARD_FLAG_LAST_FAIL  0x08u   /* bit 3: LAST_FAILED */
++#define PIANO_BOOTGUARD_FLAGS_MASK      0x0Cu
++#define PIANO_BOOTGUARD_MAX_FAILS       2u
++#define PIANO_BOOTGUARD_LOW_BATT_MV     3600u
++
++enum piano_bootguard_action {
++	PIANO_BG_NORMAL = 0,         /* boot primary persistent XNU entry */
++	PIANO_BG_ROLLBACK = 1,       /* boot fallback macos-rollback entry */
++	PIANO_BG_HALT_FASTBOOT = 2,  /* stop loop: set bootloader reason + cold reset */
++	PIANO_BG_HALT_SHUTDOWN = 3,  /* stop loop: clean EfiResetShutdown */
++	PIANO_BG_FOREIGN_BYPASS = 4  /* foreign byte in 0x4A: never write, boot primary */
++};
++
++struct piano_bootguard_decision {
++	enum piano_bootguard_action action;
++	int write_byte;              /* 1: write next_byte to 0x4A; 0: untouched */
++	unsigned next_byte;          /* value to write when write_byte == 1 */
++	unsigned prev_count;         /* count decoded from v (0 if foreign) */
++};
++
++/* 1 when v is 0x00 (clean baseline) or carries our 0x5x magic nibble; 0 if foreign. */
++static inline int piano_bootguard_ours(unsigned v)
++{
++	if (v == 0u)
++		return 1;
++	if (v > 0xFFu)
++		return 0;
++	return (v & PIANO_BOOTGUARD_MAGIC_MASK) == PIANO_BOOTGUARD_MAGIC;
++}
++
++/* Decoded failed-attempt count (0..3); returns 0 for foreign bytes. */
++static inline unsigned piano_bootguard_count(unsigned v)
++{
++	if (!piano_bootguard_ours(v))
++		return 0u;
++	return v & PIANO_BOOTGUARD_COUNT_MASK;
++}
++
++/* Decoded flag bits (USING_ROLLBACK / LAST_FAIL); returns 0 for foreign bytes. */
++static inline unsigned piano_bootguard_flags(unsigned v)
++{
++	if (!piano_bootguard_ours(v))
++		return 0u;
++	return v & PIANO_BOOTGUARD_FLAGS_MASK;
++}
++
++/* Encoded byte: 0x00 when count and flags are both 0, else 0x50 | count | flags. */
++static inline unsigned piano_bootguard_encode(unsigned count, unsigned flags)
++{
++	count &= PIANO_BOOTGUARD_COUNT_MASK;
++	flags &= PIANO_BOOTGUARD_FLAGS_MASK;
++	return (count || flags) ? (PIANO_BOOTGUARD_MAGIC | count | flags) : 0u;
++}
++
++/*
++ * Healthy-boot disarm value: sets *out = 0x00 and returns 0 ONLY when old is
++ * ours (0x00 or 0x5x). Returns -1 on any foreign byte (caller must not write).
++ */
++static inline int piano_bootguard_clear_value(unsigned old, unsigned *out)
++{
++	if (!piano_bootguard_ours(old))
++		return -1;
++	*out = 0x00u;
++	return 0;
++}
++
++/*
++ * Decide the pre-XNU action and next SDAM byte from the current byte v.
++ * Never requests a write when v is foreign.
++ */
++static inline struct piano_bootguard_decision piano_bootguard_next_action(
++	unsigned v,
++	int has_rollback,
++	int usb_present,
++	unsigned battery_low_mv)
++{
++	struct piano_bootguard_decision d;
++	unsigned count;
++	int batt_low;
++
++	d.action = PIANO_BG_FOREIGN_BYPASS;
++	d.write_byte = 0;
++	d.next_byte = v;
++	d.prev_count = 0u;
++
++	if (!piano_bootguard_ours(v))
++		return d;
++
++	count = piano_bootguard_count(v);
++	d.prev_count = count;
++
++	if (count == 0u) {
++		d.action = PIANO_BG_NORMAL;
++		d.write_byte = 1;
++		d.next_byte = piano_bootguard_encode(1u, 0u);  /* 0x51 */
++		return d;
++	}
++
++	if (count == 1u && has_rollback) {
++		d.action = PIANO_BG_ROLLBACK;
++		d.write_byte = 1;
++		d.next_byte = piano_bootguard_encode(2u, PIANO_BOOTGUARD_FLAG_ROLLBACK);  /* 0x56 */
++		return d;
++	}
++
++	/* count >= 2, or count == 1 with no valid rollback payload: stop the loop. */
++	batt_low = (battery_low_mv > 0u && battery_low_mv < PIANO_BOOTGUARD_LOW_BATT_MV);
++	d.action = (usb_present && !batt_low) ? PIANO_BG_HALT_FASTBOOT : PIANO_BG_HALT_SHUTDOWN;
++	d.write_byte = 1;
++	/* Clear count to 0 and set LAST_FAILED (0x58) so the next manual power-on works. */
++	d.next_byte = piano_bootguard_encode(0u, PIANO_BOOTGUARD_FLAG_LAST_FAIL);  /* 0x58 */
++	return d;
++}
++
++#endif
+diff --git a/package/UniXNUPkg/Library/UniXNULib/UniXNULib.inf b/package/UniXNUPkg/Library/UniXNULib/UniXNULib.inf
+index d9c5d11..d9d57ac 100644
+--- a/package/UniXNUPkg/Library/UniXNULib/UniXNULib.inf
++++ b/package/UniXNUPkg/Library/UniXNULib/UniXNULib.inf
+@@ -41,6 +41,8 @@
+   Volume.c
+   PianoBootFlag.h
+   PianoBootFlag.c
++  PianoBootGuardSdam.h
++  PianoBootGuard.c
+ 
+ [Packages]
+   MdePkg/MdePkg.dec

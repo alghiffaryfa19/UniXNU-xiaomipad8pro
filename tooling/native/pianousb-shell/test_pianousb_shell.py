@@ -134,20 +134,28 @@ ssize_t probeWrite(int fd, const void *buf, size_t n)
 
 static int relayProbe(void)
 {
-  if (copy(3, 4) != -1 || writes != 4 || conveyedSize != 5 || memcmp(conveyed, "hello", 5)) return 1;
+  struct pending p = {0};
+  if (readPending(3, &p) || p.begin || p.end != 5) return 1;
+  for (int i = 0; i < 4; ++i) {
+    const size_t expected = i < 3 ? 2 : 5;
+    if (writePending(4, &p) || p.begin != expected || p.end != 5) return 2;
+  }
+  if (writes != 4 || conveyedSize != 5 || memcmp(conveyed, "hello", 5)) return 3;
+  p.begin = 0;
   writeError = EIO;
-  if (copy(3, 4) != 4) return 2;
+  if (writePending(4, &p) != -1) return 4;
   writeError = EPIPE;   // the shim returns a zero-byte write
-  if (copy(3, 4) != 4) return 3;
+  if (writePending(4, &p) != -1) return 5;
   readSize = 0;
-  if (copy(3, 4) != 3) return 4;
+  if (readPending(3, &p) != -1) return 6;
   readSize = -1;
+  p.end = 0;
   readError = EINTR;
-  if (copy(3, 4) != -1) return 5;
+  if (readPending(3, &p) || p.begin || p.end) return 7;
   readError = EAGAIN;
-  if (copy(3, 4) != -1) return 6;
+  if (readPending(3, &p) || p.begin || p.end) return 8;
   readError = EIO;
-  if (copy(3, 4) != 3) return 7;
+  if (readPending(3, &p) != -1) return 9;
   return 0;
 }
 
@@ -311,6 +319,33 @@ class PianoUsbShellTest(unittest.TestCase):
         self.assertIn(b'a new shell', self.read_until(b'(exit starts another)', 5))
         os.write(self.master, b"printf 'piano%sok\\n' -stdin-\n")
         self.assertIn(b'piano-stdin-ok', self.read_until(b'piano-stdin-ok', 5))
+
+    def test_backpressure_in_one_direction_keeps_other_direction_live(self):
+        marker = self.directory / 'read-under-backpressure'
+        self.start(self.device)
+        self.assertIn(b'a new shell', self.read_until(b'(exit starts another)', 5))
+        command = (
+            "stty -echo; printf 'pressure%sready\\n' -; "
+            "(head -c 131072 /dev/zero | tr '\\000' Q) & "
+            f"IFS= read -r answer; printf '%s' \"$answer\" > {shlex.quote(str(marker))}; "
+            "wait; printf '\\npressure%sdrained\\n' -\n"
+        )
+        os.write(self.master, command.encode())
+        got = self.read_until(b'pressure-ready\r\n', 5)
+        self.assertIn(b'pressure-ready\r\n', got)
+        time.sleep(0.3)
+        os.write(self.master, b'frag')
+        time.sleep(0.05)
+        os.write(self.master, b'mented\n')
+        until = time.monotonic() + 5
+        while not marker.exists() and time.monotonic() < until:
+            time.sleep(0.025)
+        self.assertTrue(marker.exists(), 'the shell must receive input while its output is backed up')
+        got += self.read_until(b'pressure-drained\r\n', 10)
+        self.assertEqual(marker.read_bytes(), b'fragmented')
+        self.assertTrue(got.endswith(b'pressure-drained\r\n'))
+        longest = max((len(run) for run in re.findall(rb'Q+', got)), default=0)
+        self.assertEqual(longest, 131072)
 
     def test_disconnect_reopens_with_a_fresh_shell(self):
         with tempfile.TemporaryDirectory(dir=self.directory) as directory:

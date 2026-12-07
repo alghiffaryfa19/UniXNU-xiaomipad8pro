@@ -44,6 +44,7 @@ constexpr uint32_t cba2rOffset(unsigned n) { return 0x1800 + 4 * n; }
 constexpr uint32_t kSctlr = 0x000, kResume = 0x008, kTcr2 = 0x010, kTtbr0Lo = 0x020, kTtbr0Hi = 0x024, kTcr = 0x030, kMair0 = 0x038,
                    kMair1 = 0x03c, kFsr = 0x058, kFarLo = 0x060, kFarHi = 0x064, kFsynr0 = 0x068, kTlbiAll = 0x618,
                    kTlbSync = 0x7f0, kTlbStatus = 0x7f4;
+constexpr uint32_t kTlbival = 0x620, kTlbiipas2l = 0x638;
 // SCTLR: M translation, CFRE fault reporting (abort), CFIE fault interrupt, CFCFG 1 stall / 0 terminate.
 constexpr uint32_t kSctlrM = 1u << 0, kSctlrCfre = 1u << 5, kSctlrCfie = 1u << 6, kSctlrCfcfg = 1u << 7;
 // FSR: TF 1, AFF 2, PF 3, EF 4, TLBMCF 5, TLBLKF 6, ASF 7, UUT 8, SS 30 (a stalled transaction), MULTI 31; write one to clear.
@@ -54,6 +55,9 @@ constexpr uint32_t kT0sz = 32;                                   // 32-bit IOVA:
 constexpr uint32_t kTcrS1 = kT0sz | 1u << 23;                    // non-cacheable non-shareable walks, 4 KiB, no TTBR1
 constexpr uint32_t tcrS2(unsigned ps) { return kT0sz | 1u << 6 /* SL0: level 1 */ | uint32_t(ps) << 16; }
 constexpr uint32_t tcr2S1(unsigned pasize) { return uint32_t(pasize) | 7u << 15; }
+// tcr2S1 leaves AS clear. The upper byte of the retained TTBR ASID is
+// ignored on lookup and reserved in a TLBIVAL operand.
+constexpr uint8_t installedAsid(uint32_t ttbr0hi) { return uint8_t(ttbr0hi >> 16); }
 constexpr uint32_t kMair0Nc = 0x44;                              // attribute 0: Normal, inner and outer non-cacheable
 
 // ------------------------------------------------------------------------------------------------------- the descriptors
@@ -279,15 +283,34 @@ inline BankRegs wantRegs(const BankPlan &p, const BankRegs &found, uint64_t tabl
 // TLBIALL then TLBSYNC on the bank's page, TLBSTATUS.SACTIVE polled (bounded); written values are ignored by the SMMU and never 0
 // (the trap path). True when the sync completed.
 template <class Io>
-bool tlbSync(Io &io, uint32_t cb)
+bool waitTlb(Io &io, uint32_t cb, unsigned polls)
 {
-  io.wr(cb + kTlbiAll, 0xffffffffu);
   io.wr(cb + kTlbSync, 0xffffffffu);
-  for (unsigned i = 0; i < 100000; ++i) {
+  for (unsigned i = 0; i < polls; ++i) {
     if (!(io.rd(cb + kTlbStatus) & 1u)) return true;
     io.delayUs(1);
   }
   return false;
+}
+
+template <class Io>
+bool tlbSync(Io &io, uint32_t cb)
+{
+  io.wr(cb + kTlbiAll, 0xffffffffu);
+  return waitTlb(io, cb, 100000);
+}
+
+// IHI 0062D.c: last-level invalidation of a 4 KiB VA or IPA. Upper
+// descriptors must remain linked. AArch64 commands are single 64-bit stores.
+template <class Io>
+bool invalidateLeaves(Io &io, const BankPlan &p, uint16_t asid, uint32_t iova, unsigned pages)
+{
+  const bool s1 = p.stage == Stage::s1;
+  const uint64_t tag = s1 ? uint64_t(asid) << 48 : 0;
+  const uint32_t reg = p.cb + (s1 ? kTlbival : kTlbiipas2l);
+  for (unsigned i = 0; i < pages; ++i) io.wr64(reg, tag | ((iova >> 12) + i));
+  io.barrier();
+  return waitTlb(io, p.cb, 5000);
 }
 
 struct EnableResult {
@@ -381,6 +404,7 @@ struct Slot {
   void *cookie = nullptr;    // the caller's (its wired memory, its mappings)
   unsigned pages = 0;
   uint64_t used = 0;
+  bool quarantined = false;  // cleared PTEs with an unacknowledged invalidation
 };
 struct Slots {
   Slot slot[kSlots];
@@ -389,7 +413,7 @@ struct Slots {
   int find(const void *key, const void *key2)
   {
     for (unsigned i = 0; i < kSlots; ++i)
-      if (slot[i].key && slot[i].key == key && slot[i].key2 == key2) {
+      if (!slot[i].quarantined && slot[i].key && slot[i].key == key && slot[i].key2 == key2) {
         slot[i].used = ++clock;
         return int(i);
       }
@@ -400,7 +424,7 @@ struct Slots {
   {
     int pick = -1;
     for (unsigned i = 0; i < kSlots; ++i) {
-      if (int(i) == shown || int(i) == pending) continue;
+      if (slot[i].quarantined || int(i) == shown || int(i) == pending) continue;
       if (!slot[i].key) return int(i);
       // Compare elapsed uses so timestamps on either side of clock wrap keep their order.
       if (pick < 0 || clock - slot[i].used > clock - slot[pick].used) pick = int(i);
@@ -409,7 +433,7 @@ struct Slots {
   }
   void take(unsigned i, const void *key, const void *key2, void *cookie, unsigned pages)
   {
-    slot[i] = Slot{key, key2, cookie, pages, ++clock};
+    slot[i] = Slot{key, key2, cookie, pages, ++clock, false};
   }
   void clear(unsigned i) { slot[i] = Slot{}; }
   unsigned used() const

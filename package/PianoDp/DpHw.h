@@ -14,8 +14,8 @@
 // The shared facts are included, not copied: the DPU's (package/PianoDpu/DpuHw.h: MDP base, CTL/LM/INTF/MERGE_3D offsets, DISPCC's
 // MDSS words) and the USB side's (package/PianoUsbHost/UsbHostHw.h: the QMP base, DP_COM, the GCC PHY clocks, the TLMM pins).
 // docs/drivers/displayport.md section 2 has the same facts with their state (verified / inferred / needs-boot).
-// No DP PHY tuning value is here (serdes tables, swing and pre-emphasis matrices, AUX_CFG init words): an open owner decision
-// (docs/BACKLOG-hardware.md section 4). Nothing here writes them, and nothing in PianoDp writes the PHY at all.
+// data/dp/ supplies the PHY tuning values to the injectable register engine.
+// The live PianoDp survey uses the register facts for reads.
 #pragma once
 #include <stdint.h>
 
@@ -45,7 +45,7 @@ constexpr uint32_t kAuxHpdCtrl = 0x00, kAuxHpdIntStatus = 0x04, kAuxHpdIntMask =
                    kAuxStatus = 0x44;
 constexpr uint32_t kAuxDataNeverRead = 0x34, kAuxHpdAckNeverRead = 0x08;
 // link (msm dp_reg.h): MAINLINK_CTRL bit 0 enable, bit 1 reset; STATE_CTRL TPS1..4 bits 0..3, bit 7 SEND_VIDEO, bit 8 PUSH_IDLE;
-// CONFIGURATION_CTRL lanes - 1 in 5:4, bpc code in 10:8; lane map 0x38 (2 bits a lane); MAINLINK_READY bit 0 ready for video.
+// CONFIGURATION_CTRL lanes - 1 in 5:4, bpc code in 9:8; lane map 0x38 (2 bits a lane); MAINLINK_READY bit 0 ready for video.
 constexpr uint32_t kLinkMainlinkCtrl = 0x00, kLinkStateCtrl = 0x04, kLinkConfigCtrl = 0x08, kLinkTotalHorVer = 0x1c,
                    kLinkActiveHorVer = 0x28, kLinkMisc = 0x2c, kLinkLaneMap = 0x38, kLinkMainlinkReady = 0x40, kLinkLevels = 0x44,
                    kLinkTu = 0x4c;

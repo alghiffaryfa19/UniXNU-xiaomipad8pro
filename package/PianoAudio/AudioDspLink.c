@@ -63,6 +63,7 @@ void audio_inbox_init(AudioInbox *b) {b->head = b->tail = 0; b->dropped = b->too
 
 int audio_inbox_put(AudioInbox *b, const uint8_t *data, uint32_t length)
 {
+    if (!length) return -1;
     if (length > AUDIO_INBOX_BYTES) {__atomic_fetch_add(&b->too_long, 1, __ATOMIC_RELAXED); return -1;}
     const uint32_t head = b->head, tail = __atomic_load_n(&b->tail, __ATOMIC_ACQUIRE);
     if (head - tail >= AUDIO_INBOX_SLOTS) {__atomic_fetch_add(&b->dropped, 1, __ATOMIC_RELAXED); return -1;}

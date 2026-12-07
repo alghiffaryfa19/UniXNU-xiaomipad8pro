@@ -3,6 +3,7 @@
  * and redirected by dyld interposing. Never built for the tablet. */
 #include <IOKit/IOKitLib.h>
 #include <mach/mach.h>
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -28,6 +29,7 @@ static kern_return_t translate(int fixture_status) {
     case 6:return kIOReturnNotReady;
     case 7:return kIOReturnIOError;
     case 8:return kIOReturnTimeout;
+    case 9:return kIOReturnNotResponding;
     default:return kIOReturnError;
     }
 }
@@ -37,6 +39,7 @@ static kern_return_t translate(int fixture_status) {
  * admitted selector (kAdmitted, deliberately not 0), "NativeAdrenoGpuPublished" is the unrestricted direct form. */
 static const uint32_t kAdmitted = 5, kTunnelMagic = 0x4e544e4c;
 static uint32_t gOpenKind;   /* 1 direct, 2 tunnel only */
+static std::atomic<unsigned> gViewUnmaps{0};
 /* Every other service and connection is the host's own, reached through the real functions (an interposing image's own calls are not
  * interposed): IOSurface opens IOSurfaceRoot through these, and a test over real surfaces needs it (AdrenoMetal bridge/surface_seed_host.mm). */
 static const io_connect_t kConnection = 7;
@@ -45,6 +48,16 @@ static const io_connect_t kConnection = 7;
     __attribute__((section("__DATA,__interpose"))) = {reinterpret_cast<const void *>(&replacement), reinterpret_cast<const void *>(&replacee)}
 
 extern "C" {
+unsigned host_iokit_view_unmaps() {return gViewUnmaps.load();}
+
+static kern_return_t dispatch_fixture(uint32_t method,const void *in,size_t in_size,void *out,size_t *out_size) {
+    const kern_return_t status=translate(host_gpu_call(method,in,in_size,out,out_size?*out_size:0));
+    if(const char *shortMethod=getenv("HOSTSIM_SHORT_REPLY"); status==KERN_SUCCESS && out_size && *out_size &&
+        shortMethod && method==strtoul(shortMethod,nullptr,0))
+        --*out_size;
+    return status;
+}
+
 static CFMutableDictionaryRef shim_IOServiceMatching(const char *name) {
     if(trace())fprintf(stderr,"shim: IOServiceMatching(%s)\n",name);
     if(!strcmp(name,"NativeAdrenoGpuPublished"))return reinterpret_cast<CFMutableDictionaryRef>(1);
@@ -89,23 +102,25 @@ static kern_return_t shim_IOConnectCallStructMethod(mach_port_t connect,uint32_t
         /* HOSTSIM_STALL=<seconds>: the first BoAlloc (the first call vkCreateDevice makes) blocks that long, to exercise the plugin's watchdog. */
         static bool stalled=false;
         if(header[1]==2 && !stalled && getenv("HOSTSIM_STALL")) {stalled=true;sleep((unsigned)atoi(getenv("HOSTSIM_STALL")));}
-        const int status=host_gpu_call(header[1],static_cast<const uint8_t *>(in)+8,in_size-8,out,out_size?*out_size:0);
+        const kern_return_t status=dispatch_fixture(header[1],static_cast<const uint8_t *>(in)+8,in_size-8,out,out_size);
         if(trace())fprintf(stderr,"shim: method %u first word 0x%llx -> %d\n",header[1],in_size>=16?(unsigned long long)*reinterpret_cast<const uint64_t *>(static_cast<const uint8_t *>(in)+8):0ull,status);
-        if(trace() && status)fprintf(stderr,"shim: method %u (in %zu, out %zu) -> fixture status %d\n",header[1],in_size-8,out_size?*out_size:0,status);
-        return translate(status);
+        if(trace() && status)fprintf(stderr,"shim: method %u (in %zu, out %zu) -> status 0x%x\n",header[1],in_size-8,out_size?*out_size:0,status);
+        return status;
     }
-    return translate(host_gpu_call(selector,in,in_size,out,out_size?*out_size:0));
+    return dispatch_fixture(selector,in,in_size,out,out_size);
 }
 static kern_return_t shim_IOConnectMapMemory64(io_connect_t connect,uint32_t type,task_port_t task,mach_vm_address_t *address,mach_vm_size_t *size,IOOptionBits options) {
     if(connect!=kConnection)return IOConnectMapMemory64(connect,type,task,address,size,options);
     void *mapping=nullptr;uint64_t bytes=0;
     const kern_return_t kr=translate(host_gpu_map(type,&mapping,&bytes));
-    if(kr==KERN_SUCCESS) {*address=reinterpret_cast<mach_vm_address_t>(mapping);*size=bytes;}
+    if(kr==KERN_SUCCESS) {*address=reinterpret_cast<mach_vm_address_t>(mapping);*size=getenv("HOSTSIM_SHORT_CPU_VIEW")?1:bytes;}
     return kr;
 }
 static kern_return_t shim_IOConnectUnmapMemory64(io_connect_t connect,uint32_t type,task_port_t task,mach_vm_address_t address) {
     if(connect!=kConnection)return IOConnectUnmapMemory64(connect,type,task,address);
-    return getenv("HOSTSIM_FAIL_USER_UNMAP") ? kIOReturnIOError : KERN_SUCCESS;
+    if(getenv("HOSTSIM_FAIL_USER_UNMAP"))return kIOReturnIOError;
+    ++gViewUnmaps;
+    return KERN_SUCCESS;
 }
 /* HOSTSIM_PAGE_SIZE=4096: Turnip sizes and places BOs with the page size (os_get_page_size, getpagesize), 16 KiB on this Mac and 4 KiB on the
  * tablet, so a recording meant to match the tablet's GPU address layout reports the tablet's page size. */

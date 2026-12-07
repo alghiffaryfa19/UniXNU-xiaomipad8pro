@@ -10,7 +10,7 @@
 #                K27_KERNEL (for the import check; skipped when absent)
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
-. "$D/tooling/k27/k27-tree.sh"; K=$PIANO_K27_TREE
+. "$D/tooling/k27/kext-inputs.sh"; K=$K27_KEXT_TREE
 P=$D/package/PianoCamera; O=$D/out/native-kexts/PianoCamera; G=$O/gen
 INC=(-I "$P" -I "$D/package/PianoPower" -I "$D/package/PianoKeyboard")
 mkdir -p "$O/host-tests" "$G"

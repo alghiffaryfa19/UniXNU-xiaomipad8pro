@@ -272,6 +272,21 @@ int main() {
                          copy.writes == 0);
     // a kernel that asks for no binding (the 27.0.1 line's) reads it as an ordinary store of its seed, unchanged
     Overlay plain; CHECK(plain.open(m, pages, X.digest, true, bits.data()) == Open::Resumed && image(X, plain, m) == o3);
+    Overlay actual; CHECK(actual.open(m, pages, X.digest, false, bits.data(), false, 0, 0, here) == Open::Resumed);
+    Overlay moved; CHECK(moved.open(copy, pages, X.digest, false, bits.data(), true, 1, 0, there) == Open::Kept &&
+                         moved.boundElsewhere && !copy.writes);
+    Overlay replaced; CHECK(replaced.open(copy, pages, X.digest, false, bits.data(), true, 1, there, there) == Open::Kept &&
+                             replaced.boundElsewhere && !copy.writes);
+    Medium broken = m.fork();
+    broken.blocks[124] ^= 1;
+    Overlay damagedBinding;
+    CHECK(damagedBinding.open(broken, pages, X.digest, false, bits.data(), true, 1, 0, here) == Open::Kept && !broken.writes);
+    broken.blocks[60] ^= 1;
+    Overlay damagedHeader;
+    CHECK(damagedHeader.open(broken, pages, X.digest, false, bits.data(), true, 1, here, here) == Open::Failed && !broken.writes);
+    broken.blocks[0] ^= 1;
+    Overlay damagedMagic;
+    CHECK(damagedMagic.open(broken, pages, X.digest, false, bits.data(), false, 0, 0, here) == Open::Failed && !broken.writes);
     // another seed under the binding: still the seed guard
     Overlay y; CHECK(y.open(m, pages, Y.digest, false, bits.data(), false, 0, here) == Open::Kept && !y.boundElsewhere);
     // a store made without a binding (the first store) is never taken by a kernel asking for one, even with its own seed
@@ -290,6 +305,29 @@ int main() {
     CHECK(parseHeader(m.blocks.data(), &info) == 0 && (info.flags & kBound) && (info.flags & kSelfContained) && info.boundLba == here);
     Overlay after; CHECK(after.open(m, pages, Y.digest, false, bits.data(), false, 0, there) == Open::Kept);   // self-contained, but bound elsewhere
     Overlay ok2; CHECK(ok2.open(m, pages, Y.digest, false, bits.data(), false, 0, here) == Open::Resumed && ok2.selfContained);
+
+    const auto mode = OpenPolicy::ResumeOnly;
+    Medium resume = m.fork();
+    Overlay pool;
+    CHECK(pool.open(resume, pages, X.digest, false, bits.data(), false, 0, here, here, mode) == Open::Resumed &&
+          pool.active && pool.sameSeed && pool.boundLba == here && !resume.writes && !resume.syncs);
+    auto refuses = [&](Medium source, const uint8_t *digest, uint64_t bind = here, uint64_t actual = here,
+                       bool discard = false, uint32_t replace = 0) {
+      CHECK(pool.open(source, pages, digest, false, bits.data(), discard, replace, bind, actual, mode) == Open::Failed &&
+            !pool.active && !source.writes && !source.syncs);
+    };
+    refuses(resume, Y.digest);  // self-contained stores still require the matching seed
+    refuses(resume, X.digest, there, there);
+    refuses(resume, X.digest, here, there);
+    refuses(resume, X.digest, here, 0);
+    refuses(resume, X.digest, 0, here);
+    refuses(resume, X.digest, here, here, true);
+    refuses(resume, Y.digest, here, here, false, 1);
+    refuses(first.fork(), X.digest);
+    refuses(broken.fork(), X.digest);
+    refuses(Medium(windowBlocks(pages)), X.digest);
+    resume.blocks[kBlock + pages / 8] |= uint8_t(1U << (pages & 7));
+    refuses(resume, X.digest);
   }
 
   printf("%s: %u checks, %u failures (flatten: %llu writes, %u power cuts)\n", failures ? "FAIL" : "PASS", checks, failures,

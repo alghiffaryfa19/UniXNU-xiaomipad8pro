@@ -28,7 +28,7 @@ The native API probe is versioned to macOS 27.3 build `26C5035r`. Exit codes are
 
 `piano-cpufreq-android=1` arms root-only `machdep.piano_cpufreq_android` when governor mode and the explicit 2400/2438 MHz cap pair are present. The switch starts at 0. When set to 1, the governor can choose at most 2745.6 MHz for cpu0–5 and 2649.6 MHz for cpu6–7. Both SCMI domains must enumerate the expected base and next levels. The boost must have ended and both clusters must have usable temperature input with fresh CPU samples.
 
-The driver reads the actual `IOPMPowerSource.ExternalConnected` state and the published 32-bit `PianoPolicy.piano-policy-lpm` value at governor ticks. Saver, LPM, unknown power, battery, unavailable policy state, firmware sustained limits and thermal limits can restrict the runtime selection. The thread lowers an active experiment before parking for system sleep. Setting the switch to 0 reinstates the base pair, subject to stricter limits, by the next governor tick. SCMI still receives the firmware level keys and owns clock and voltage coordination.
+The driver reads the actual `IOPMPowerSource.ExternalConnected` state and the published 32-bit `PianoPolicy.piano-policy-lpm` value at governor ticks. When armed, battery power, unknown power, Low Power Mode, or an unavailable LPM value selects the battery caps and normal skin scene. The applicable skin, low-battery SOC, firmware sustained, and die temperature caps constrain the result. The thread requests the lower ceiling before parking for system sleep. Setting the switch to 0 reinstates the base pair, subject to stricter limits, by the next governor tick. SCMI receives the firmware level keys and owns clock and voltage coordination.
 
 ## Console witnesses
 

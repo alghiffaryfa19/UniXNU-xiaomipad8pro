@@ -301,7 +301,7 @@ public:
     bool requestDisplayRetire(uint64_t windowStart,uint64_t windowBytes);
     /* Only a scheduler's actual successful GPU completion may call this.
      * A timeout, interrupt bit alone or CPU-written timestamp is insufficient. */
-    IOReturn retireJobAfterCompletion(uint64_t handle);
+    IOReturn retireJobAfterCompletion(uint64_t handle,uint32_t fence=0);
     /* The fence the CP writes when a submission completed (memptrs + 4, the BR fence; 32 bits wrap) for unmap and idle. Null:
      * a mapping that was ever used counts as busy. */
     void setFenceSource(const volatile uint32_t *completed);

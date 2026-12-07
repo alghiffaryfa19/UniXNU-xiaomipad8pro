@@ -72,7 +72,7 @@ IOReturn NativeAdrenoQueryCpu4K(NativeAdrenoCpuState *out)
     __asm__ volatile("mrs %0, ttbr1_el1" : "=r"(out->ttbr1));
     __asm__ volatile("mrs %0, sctlr_el1" : "=r"(out->sctlr));
     out->kernel_page_bytes=page_size;
-    out->kernel_map_page_bytes=vm_map_page_size(kernel_map);
+    out->kernel_map_page_bytes=uint64_t(vm_map_page_size(kernel_map));
     enable_preemption();
     bool native=PAGE_SIZE==4096 && out->kernel_page_bytes==4096 && out->kernel_map_page_bytes==4096 &&
         ((out->tcr>>14)&3)==0 && ((out->tcr>>30)&3)==2 &&

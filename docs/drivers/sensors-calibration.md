@@ -1,13 +1,14 @@
 # B3/B13: sensor calibration, real-lux ALS and desktop autorotate
 
-Static analysis for Xiaomi Pad 8 Pro (`piano`, SM8750), 2026-11-27. **Status: HOLD.**
-The unit calibration pack supports installed automatic brightness; direct persist-backed
-calibration and physical desktop autorotate qualification remain open. This document
-authorizes no device operation, image installation or daily-default change.
+Static analysis and S6 host verification for Xiaomi Pad 8 Pro (`piano`, SM8750),
+2026-11-27. **Status: HOLD.** The unit calibration pack supports installed
+automatic brightness. Direct persist-backed calibration and physical desktop
+autorotate qualification remain open.
 
 ## Evidence boundary
 
-Our source baseline is commit `028ce22d65dff140c63129d9b944a4631c643758`.
+The original B3/B13 source baseline is commit `028ce22d65dff140c63129d9b944a4631c643758`.
+The S6 rows also cover the host reader and tests in this branch.
 The Ubuntu kernel reference is **exactly** commit
 `7f8d6bedde479a01f4a05d6d0581b43c7fd20a01`. Reference files were read from
 that commit's git objects, independently of the reference checkout's current HEAD
@@ -17,16 +18,14 @@ implementation is copied here.
 
 Evidence labels in the matrix mean:
 
-- `ours-OK`: the named implementation/check exists in this baseline. Its evidence
-  scope is stated: source, existing synthetic tests, or previously recorded hardware.
-  Source or a host test does not establish a physical pass.
-- `ours-missing`: a specified implementation or integration is absent from this baseline.
+- `ours-OK`: the branch has the named implementation or check. Each row states
+  whether its evidence comes from source, synthetic host tests or a hardware record.
+- `ours-missing`: a specified implementation or integration is absent from the branch.
 - `unknown`: the available source and public result records do not establish the
   physical behavior, per-unit equivalence or calibration accuracy.
 
-No new tablet observation, private calibration inspection or host sensor simulation
-was performed for this analysis. Existing test cases are cited as coverage, not as
-newly executed tests. The staged qualification below is future work.
+The S6 tests used synthetic registries, packs and ext4 images. Hardware findings
+come from the previously recorded results.
 
 [sensors.md](sensors.md) combines a current daily-status section with historical
 bring-up notes. Its November 11 pack record gives **338,020 bytes**, comprising 294
@@ -70,7 +69,7 @@ historical status paragraph.
 | P13 | [PianoKeyboard.cpp](../../package/PianoKeyboard/PianoKeyboard.cpp): `PianoKeyboard::acceptHall`, `PianoKeyboard::coverAttached`, `piano-keyboard-attached`, `piano-keyboard-hall`; [TouchRotation.h](../../package/PianoAuto/TouchRotation.h): `pat_rotate`, `pat_unrotate`, `pat_request`, `pat_latch` |
 | P14 | [PianoTouch.cpp](../../package/PianoTouch/PianoTouch.cpp): `PianoTouch::{gestures,setProperties,callPlatformFunction}`, `panelDisplayUuid`; [TouchMatrix.h](../../package/PianoTouch/TouchMatrix.h): `chooseOrientation`; [TouchMt.h](../../package/PianoTouch/TouchMt.h): `mtIdle`; [TouchNative.h](../../package/PianoTouch/TouchNative.h): `nativeUpdate`, `nativeIdle` |
 | P15 | [SensorsGuard.c](../../package/PianoSensors/SensorsGuard.c): `sg_observe`, `sg_may_request`, `sg_result`, `sg_file_call`, `sg_strike`; [SensorsRpc.c](../../package/PianoSensors/SensorsRpc.c): `invoke`, `ssr_core_step`; [PianoAdspContract.h](../../package/include/PianoAdspContract.h): client API |
-| P16 | Existing synthetic coverage: [persist_ext4_ro_host.cpp](../../package/PianoSensors/tests/persist_ext4_ro_host.cpp): `extraction`, `equivalenceFailures`; [streams.c](../../package/PianoSensors/tests/streams.c): `test_accel_sample_time`, `test_accel_wake_sample_time`; [auto_host.c](../../package/PianoAuto/tests/auto_host.c): `test_rotation_transitions`, `test_android_als`; [ambient_host.cpp](../../package/PianoAuto/tests/ambient_host.cpp): `test_trim`; [touch_native_host.cpp](../../package/PianoTouch/tests/touch_native_host.cpp): `testRotation` |
+| P16 | Synthetic coverage. [persist_ext4_ro_host.cpp](../../package/PianoSensors/tests/persist_ext4_ro_host.cpp) exercises extraction, htrees, checksums, bounds and equivalence failures. [run-host-tests.py](../../package/PianoSensors/tests/run-host-tests.py) produces and compares a synthetic calibration pack. Other coverage includes [streams.c](../../package/PianoSensors/tests/streams.c), [auto_host.c](../../package/PianoAuto/tests/auto_host.c), [ambient_host.cpp](../../package/PianoAuto/tests/ambient_host.cpp) and [touch_native_host.cpp](../../package/PianoTouch/tests/touch_native_host.cpp). |
 
 All K rows refer to kernel commit `7f8d6bedde479a01f4a05d6d0581b43c7fd20a01`.
 
@@ -80,7 +79,7 @@ All K rows refer to kernel commit `7f8d6bedde479a01f4a05d6d0581b43c7fd20a01`.
 | K2 | `drivers/misc/fastrpc.c`: `SENSORS_PD`, `fastrpc_init_attach`, `fastrpc_internal_invoke`, `fastrpc_get_args`, `fastrpc_invoke_send`, `fastrpc_release_current_dsp_process`; `include/uapi/misc/fastrpc.h`: `FASTRPC_IOCTL_INIT_ATTACH_SNS` | Sensor PD is 2; attach uses the init handle, one client-ID input and kernel client ID 0. Invoke constructs a payload even without buffers; message carries caller TID, context/PD and DMA metadata. Release belongs to teardown. P15 implements the reverse service on PianoPower's existing DSP; it is not a second remoteproc owner. |
 | K3 | `arch/arm64/boot/dts/qcom/sm8750-xiaomi-piano.dts`: `gpio-keys/switch-lid`, `keyboard@4c`; `drivers/hid/hid-nanosic-wn8030.c`: `nanosic_wn8030_handle_vendor` | GPIO80 active-low is `SW_LID`; MCU command `0xa2`, byte 9 bit 0, supplies attach, inverted for `SW_TABLET_MODE`. These are distinct from each other and from the keyboard's own accelerometer report. P13 likewise separates attachment from hall state. |
 | K4 | `arch/arm64/boot/dts/qcom/sm8750-xiaomi-piano.dts`, `arch/arm64/boot/dts/qcom/sm8750-xiaomi-piano-desktop.dts`, `arch/arm64/boot/dts/qcom/sm8750.dtsi` | These board/SoC descriptions contain the hub transport, not direct LSM6DSO/QMC6308/STK3BCX/SIP1328 sensor nodes. DTS absence does not establish physical absence behind SSC. Chip identities below are attributed to sensors.md's ROM/SSC evidence, not inferred from generic Linux IIO drivers. |
-| K5 | `fs/ext4/super.c`: `ext4_superblock_csum_verify`, `ext4_group_desc_csum_verify`; `fs/ext4/inode.c`: `ext4_inode_csum_verify`; `fs/ext4/namei.c`: `ext4_dirblock_csum_verify`; `fs/ext4/extents.c`: `ext4_extent_block_csum_verify` | Linux has filesystem metadata checksum verification. P4 accepts some checksum-bearing layouts but performs structural validation only. A successful P4 read is not equivalent to Linux ext4 integrity verification. |
+| K5 | `fs/ext4/super.c`: `ext4_superblock_csum_verify`, `ext4_group_desc_csum_verify`; `fs/ext4/inode.c`: `ext4_inode_csum_verify`; `fs/ext4/namei.c`: `ext4_dirblock_csum_verify`; `fs/ext4/extents.c`: `ext4_extent_block_csum_verify` | P4 independently checks metadata checksums for its supported on-disk subset and visited structures. Allocation ownership and integrity of other filesystem data remain outside P4's scope. |
 | K6 | `drivers/gpu/drm/msm/disp/dpu1/catalog/dpu_12_0_sm8750.h`: VIG `.features`; `drivers/gpu/drm/msm/disp/dpu1/dpu_hw_catalog.c`: `VIG_SDM845_MASK_SDMA`; `drivers/gpu/drm/msm/disp/dpu1/dpu_hw_sspp.c`: `MDSS_MDP_OP_FLIP_LR`, `MDSS_MDP_OP_FLIP_UD` | The SM8750 catalog does not give these VIGs inline quarter-turn rotation. Horizontal/vertical flips do not establish a 90° scanout path. WindowServer composition, surface layout and native copy/flip eligibility must be checked separately. |
 
 Ubuntu's libssc, sensorproxy, registry preparation and desktop brightness policy
@@ -88,7 +87,7 @@ are userspace, outside this kernel pin. Their historical descriptions in sensors
 are useful context; this analysis does not claim to have revalidated those external
 userspace revisions from the kernel tree.
 
-## Calibration and transport: pack today, persist reader separately
+## Calibration and transport
 
 The implemented chain is PianoPower's running ADSP → FastRPC sensor PD file
 service → registry/configuration from the in-memory pack → SSC QMI service
@@ -121,11 +120,12 @@ The exact `SSCPACK1` invariants are:
 
 P4's `Reader` only receives a read callback and image length. It has no write,
 mount, allocation or journal-replay API. Its initial superblock read is 1024 bytes
-at partition byte 1024. `open` requires magic `0xef53`, revision 0/1, state exactly
-1 and `s_last_orphan` at `0xe8` zero. Supported incompatibility mask is `0x26c2`;
+at partition byte 1024. `open` requires magic `0xef53`, Linux revision 1, an ext4
+format feature, state exactly 1 and `s_last_orphan` at `0xe8` zero. Supported incompatibility mask is `0xa6c2`;
 supported read-only-compatibility mask is `0xb57b`; other bits are refused.
-In particular, recovery-required, `meta_bg`, bigalloc, inline-data, encryption and
+In particular, recovery-required, `meta_bg`, bigalloc, encryption and
 casefold layouts are not accepted. Clean filesystems may have a journal; it is ignored.
+Inline files and directories use bounded inode data and an inode-local `system.data` xattr.
 
 The subset supports 1/2/4 KiB blocks, power-of-two inode sizes from 128 bytes to
 one block, contiguous primary descriptors of 32 bytes or 64 with the 64-bit feature,
@@ -133,17 +133,21 @@ and matching block/inode group counts. It checks filesystem/descriptor/inode-tab
 bounds and live regular-file/directory inode modes. Symlinks and special files are
 refused. Extents have depth at most four external levels, ordered nonoverlapping
 logical spans, valid physical ranges and no repeated block on the selected branch.
-Legacy direct and single/double/triple indirect maps also work; holes/unwritten
-extents read as zeros. Linear directory scanning skips unused/index/tail records;
-record lengths, names, inode numbers, duplicate lookup matches and ancestor cycles
-are checked. Limits are 255-byte components, 4096-byte paths, 32 components and
-4 MiB per directory. Partial output on any read error must be discarded (P4).
+Legacy direct and single/double/triple indirect maps also work. Holes and unwritten
+extents read as zeros in files. Directory iteration checks record lengths, names
+and inode numbers. Lookup rejects ambiguous matches and ancestor cycles. Indexed
+directories validate the root and up to one interior level, including reference
+coverage, out-of-range child pointers and repeated references. The iterator then
+scans the leaf records in logical order. Limits are 255-byte components, 4096-byte
+paths, 32 components and 4 MiB per directory. Discard partial output on read
+errors and reacquire inode handles after reopening (P4).
 
-These checks do **not** verify ext4 checksums, allocation ownership, all unvisited
-branches, or semantic validity of calibration JSON. Checksum feature acceptance
-does not imply checksum verification (K5). P4's immutable-image contract must also
-be enforced by any future block adapter; a const callback signature cannot prove
-the backing storage remains unchanged.
+For supported `metadata_csum` images, P4 verifies CRC32C on the primary superblock,
+group descriptors, Linux inodes, visited external extent nodes, directory leaves
+and htree index nodes. It accepts UUID-derived and stored checksum seeds, and
+checks legacy `gdt_csum` descriptors with CRC16. Allocation ownership, bitmaps,
+unvisited branches and calibration semantics remain outside its scope. The
+runtime adapter uses an immutable partition during preload (P4, K5).
 
 `verifyRegistry` validates the pack and compares image `/sensors/registry` against
 pack `/mnt/vendor/persist/sensors/registry`, including the inner `registry` and
@@ -155,27 +159,44 @@ bounded to 8192 live entries, 16 MiB of directory bytes, reader depth and the
 pack's 255-byte usable path length. Results are `Match`, `Mismatch`, `InvalidPack`,
 `ImageError` or `Limit`, carrying no calibration data (P4).
 
-There is **no runtime persist-reader call site, boot switch or build integration**: only the
-synthetic [persist reader test](../../package/PianoSensors/tests/persist_ext4_ro_host.cpp)
-includes the verifier. The S6 stage cannot currently replace the pack's registry. Even after
-registry integration, vendor/ODM configuration would still need a source. Real
-image/pack equivalence, the unit's current filesystem features and calibration
-quality remain unknown; the 338,020-byte record does not answer them.
+S6 is implemented with host evidence. The `piano-sensors-persist=1` preloader
+replaces the registry subtree while retaining vendor/ODM configuration from the
+base pack. The switch defaults to `0`. The unit's filesystem features, exact pack
+equivalence and calibration quality remain unknown. [Current S6 design](sensors.md#5b1-s6-read-only-persist)
 
 **Zero writes to persist is invariant.** `SensorsRpc.c:std_open` rejects modes
 containing `w`, `a` or `+`; `apps_std` refuses `fwrite`, remove, rename, truncate
 and rmdir. `std_mkdir` only acknowledges an already packed directory, never creates
-one; flush/fsync acknowledgments do not write. The current UFS path reads the ESP,
-not persist. A future S6 adapter must expose only bounded partition reads, preload
-and verify before DSP attach, and retain these RPC refusals. No mount/recovery,
-registry repair, DSP write-through or writable fallback is part of this plan.
+one; flush/fsync acknowledgments do not write. With S6 enabled, the partition
+adapter exposes bounded reads and validates the preload before DSP attach.
 
 The guard observes charger/link/DSP health, paces requests, detects file-call
 storms and latches sensors off after a fatal condition. The file service answers
 declined calls and releases an attached session on failure where the DSP is healthy
 enough to receive it. Sensors do not restart the ADSP; that DSP also supports
-charging. A future persist read failure must not leave an attached sensor PD waiting
-for storage or for an unanswered file request (P15, P1:`fileServiceStopped`).
+charging. Persist read errors stop the preload before the sensor PD attaches
+(P15, P1:`fileServiceStopped`).
+
+### S6 host verification
+
+- `python3 scripts/ci/self-tests.py --only package/PianoSensors/` passed all four
+  discovered entries. Both the inline ext4 test and the PianoSensors host runner
+  compiled the reader with `-Wall -Wextra -Werror -fsanitize=address,undefined`
+  and stopped on any sanitizer error. Fixtures exercised extent depths 0–4 and
+  rejected malformed geometry, inode and extent records, directory cycles,
+  htree reference errors and symlinks (P16).
+- The host runner generated a synthetic registry tar and ROM manifest, ran
+  `make-sensor-pack.py --registry-tar`, and obtained `Match` against the
+  checksummed ext4 fixture. The fixture includes nested registry directories,
+  binary and empty files, `sns_reg_version`, and `parsed_file_list.csv`. The
+  independent pack fixtures cover mismatched bytes and sizes, missing and
+  extra paths, malformed packs and image errors (P3, P16).
+- A separate e2fsprogs 1.47.4 check produced four regular-file images from
+  synthetic trees. All matched packs from the production tool and retained
+  identical SHA-256 digests before and after verification. The images covered a
+  4 KiB checksummed linear directory, 1 KiB and 2 KiB checksummed htrees, and a
+  4 KiB htree without metadata checksums. The 1 KiB htree had one interior level
+  and used a stored checksum seed. The 2 KiB htree used a UUID-derived seed.
 
 ## Real-lux ALS and the dark-room end
 
@@ -414,10 +435,8 @@ gyro/mag/proximity sample record is established by this analysis.
 
 ## Path & Check Matrix
 
-Keys resolve to exact file/symbol citations above. “Recorded” means the linked
-existing result, not a check performed during this analysis. Each row assesses
-one bounded claim; adjacent implementation and physical-check rows deliberately
-have separate verdicts.
+Keys resolve to the source citations above. “Recorded” refers to an earlier
+hardware result. “Host” refers to the synthetic verification described above.
 
 | ID | Path or check | Verdict | Evidence, boundary and closure condition |
 | --- | --- | --- | --- |
@@ -427,13 +446,14 @@ have separate verdicts.
 | C4 | Runtime pack payload authentication/checksum | ours-missing | P2:`ssp_open` sums only metadata; P3:`add_rom_config` hashes build inputs, not runtime payloads. Whole-pack provenance must be recorded separately. |
 | C5 | Unit factory registry carried by pack | ours-OK | Recorded 338,020-byte pack in sensors.md §5b and installed unit-pack status; P3:`add_registry_tar`. No new contents or digest inspection. |
 | C6 | Current pack equals this unit's current persist registry | unknown | P4:`verifyRegistry` exists, but no real-image `Match` is recorded here. Also identify the actually loaded pack and source (P1:`packOk`). |
-| C7 | Read-only ext4 subset and work limits | ours-OK | Source P4:`Reader`; synthetic test `extraction`, `indirect`, `wideAddresses`, `partitionBounds`, `corruptMetadata`, `pathAndDirectoryLimits`. |
-| C8 | ext4 metadata checksum/ownership verification | ours-missing | P4's structural checks omit these; K5 has distinct checksum verifiers. Treat trusted immutable-image provenance as a separate prerequisite. |
-| C9 | Registry path-set/byte equivalence checker | ours-OK | P4:`verifyRegistry`; synthetic `equivalenceFailures`. Nonempty regular-file set only, not whole-filesystem equivalence. |
-| C10 | Live persist adapter, registry replacement and opt-in | ours-missing | P1 loads only addon/ESP; P4 headers are included only by the host test. No runtime switch/build dependency. |
+| C7 | Read-only ext4 subset and work limits | ours-OK | Host P16 checks bounded block groups, inode and extent lookup, linear and indexed directories, path limits, cycles and symlink refusal. |
+| C8 | ext4 metadata checksums for visited structures | ours-OK | Host P16 covers CRC32C with UUID-derived and stored seeds, legacy descriptor CRC16 and corruption of visited structures (P4/K5). |
+| C9 | Registry path-set and byte equivalence | ours-OK | P4:`verifyRegistry` returned `Match` for the same nonempty regular-file set from synthetic ext4 images and packs from the production tool. P16 exercises mismatch cases. |
+| C10 | Live persist adapter, registry replacement and opt-in | ours-OK | Runtime adapter compiles for arm64e. Registry replacement matches parsed production pack entries in host tests. Hardware qualification is open. [S6 design](sensors.md#5b1-s6-read-only-persist) |
 | C11 | Actual persist geometry, clean state and supported features | unknown | P4:`Reader::open` requirements are known; a compatible immutable unit image has not been inspected in this task. |
-| C12 | Zero persist writes through current sensor service | ours-OK | P3:`std_open`, `apps_std`, `std_mkdir`; P1:`partitionRead` reads ESP; P4:`ReadBlocks` exposes no write API. |
+| C12 | Zero persist writes through current sensor service | ours-OK | P3:`std_open`, `apps_std`, `std_mkdir`; P1:`partitionRead` and P4:`ReadBlocks` expose read-only access. |
 | C13 | DSP/charger guard and answered failure teardown | ours-OK | Source P15:`sg_observe`, `sg_file_call`, `ssr_core_step`; P1:`fileServiceStopped`. No new shared-DSP stability run. |
+| C14 | Whole-filesystem allocation ownership checks | ours-missing | P4 checks physical bounds and visited metadata. Image provenance and allocation integrity are separate concerns for the live qualification. |
 | A1 | Default front ALS discovery and sample parsing | ours-OK | P5:`send_request`, `ssc_parse_sensor_event`; P6:`ss_from_list`, `ss_receive`, `sample`; installed ALS recorded. |
 | A2 | NaN/negative rejection, zero darkness and endpoint saturation | ours-OK | P7:`pal_lux_valid`, `pal_event`; P8:`ps_als_end_lux`. Accuracy status is diagnostic, not a calibration gate. |
 | A3 | Smoothing, hysteresis and independent lux reporting | ours-OK | P8:`ps_als_step_curve`; P6:`light_target`, `ss_tick`, `SS_LUX_MS`; P1:`publishStatus`. Last target lux need not be newest raw lux. |
@@ -470,16 +490,14 @@ have separate verdicts.
 
 ## Staged read-only-first qualification plan
 
-This is a plan, not a record of work executed. It advances from immutable host
-inputs and output-only observation to bounded RAM experiments. No stage writes
-persist. Stages that change brightness/display/input require a later authorized
-candidate run; daily defaults remain untouched throughout this analysis.
+The synthetic host phase is complete. The remaining stages start with immutable
+unit inputs and proceed to bounded RAM experiments. Read-only live persist
+qualification and any RAM candidate run each require separate authorization.
 
-1. **Host/source and immutable-image checks first.** Pin both revisions and record
+1. **Immutable unit-image checks first.** Pin both revisions and record
    candidate pack identity/provenance without publishing its contents, paths or
-   per-unit identifiers. Use the existing synthetic persist, PianoSensors,
-   PianoAuto and native-touch suites as regression coverage. On an already
-   available immutable, read-only unit partition image, call `Reader::open` and
+   per-unit identifiers. On a separately authorized immutable, read-only unit
+   partition image, call `Reader::open` and
    `verifyRegistry` against the exact candidate pack. Require `Match`, no I/O or
    limit errors, known supported features and an unchanged image digest before/
    after. A dirty/unsupported image stops this phase; do not replay or repair it.
@@ -494,8 +512,8 @@ candidate run; daily defaults remain untouched throughout this analysis.
    sensor-facing path; levels 2–4 send RPC/QMI and are not passive observations.
    Record guard/charger/link generations, RPC/list/stream status and baseline
    counters. Stop on fatal/guard latch, file-call storm or charging regression;
-   do not reattach/restart the DSP to continue a test. S6 cannot be enabled on
-   this baseline; its later adapter needs separate review before a runtime trial.
+   do not reattach/restart the DSP to continue a test. Qualify S6 with the
+   separate control/candidate pair in the [S6 gate](sensors.md#fix-image-gate).
 
 3. **Attended real-light qualification.** Keep the tablet's pose fixed and expose
    the front ALS to repeatable bright→dark→bright changes, with at least 30 s
@@ -565,14 +583,15 @@ candidate run; daily defaults remain untouched throughout this analysis.
 
 ```text
 Status: HOLD
-Scope: analysis only; B3/B13 qualification remains open.
-Daily defaults: untouched; automatic desktop rotation stays off.
-Persist: zero writes; no mount, recovery, repair or write-through.
-S6: host reader/verifier only; no runtime registry replacement is enabled.
-Required closure: exact-pack/immutable-registry equivalence and separately
-reviewed runtime integration; attended bright-dark-bright and dark-room floor;
-physical four-edge/cover/hall/wake behavior; all-angle display and touch checks.
-Gyro/mag/proximity: discovery is implemented; native sampling is unimplemented
-and physical availability/calibration remain unqualified.
-Release action: none; no tablet access, installation or push in this task.
+Scope: S6 reader, verifier and runtime preload have host evidence. B3/B13 live qualification remains open.
+Daily defaults: v13.1y12u uses the existing calibration pack. Desktop autorotate stays off.
+Persist: read-only access only, with zero writes, mounts, recovery, repair or write-through.
+S6: piano-sensors-persist=1 selects the preloader. Default 0 selects the existing pack.
+S6 closure: separately authorize read-only live persist qualification, record supported
+geometry and clean state, and require Match against the exact unit pack with immutable
+inputs and unchanged image digests. Follow the control and candidate steps in sensors.md.
+B3/B13 closure: attended bright-dark-bright and dark-room floor checks, physical
+four-edge/cover/hall/wake behavior, and all-angle display and touch checks.
+Gyro/mag/proximity: discovery only. Native sampling and physical calibration remain open.
+Release action: local commits only.
 ```

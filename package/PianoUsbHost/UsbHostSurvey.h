@@ -199,9 +199,14 @@ struct Xhci {
 // The capability words are checked before any pointer in them is followed (a window full of zeroes or ones is not an xHCI).
 inline bool capsSane(const Xhci &x)
 {
+  const uint64_t opEnd = uint64_t(x.capLength) + kOpPortBase + uint64_t(x.maxPorts) * kOpPortStride;
+  const uint64_t dbEnd = uint64_t(x.dbOff) + (uint64_t(x.maxSlots) + 1) * 4;
+  const uint64_t rtEnd = uint64_t(x.rtsOff) + kRtIr0 + uint64_t(x.maxIntrs) * 0x20;
   return x.capLength >= 0x20 && x.capLength <= 0xff && (x.capLength & 3) == 0 && x.hciVersion >= 0x0090 && x.hciVersion <= 0x0120 &&
-         x.maxPorts >= 1 && x.maxPorts <= 16 && x.dbOff && x.dbOff < kXhciBytes && !(x.dbOff & 3) && x.rtsOff &&
-         x.rtsOff < kXhciBytes && !(x.rtsOff & 0x1f) && x.xecp && x.xecp * 4 < kXhciBytes;
+         x.maxSlots && x.maxIntrs && x.maxPorts >= 1 && x.maxPorts <= 16 &&
+         x.dbOff >= opEnd && dbEnd <= kXhciBytes && !(x.dbOff & 3) &&
+         x.rtsOff >= opEnd && rtEnd <= kXhciBytes && !(x.rtsOff & 0x1f) &&
+         (dbEnd <= x.rtsOff || rtEnd <= x.dbOff) && x.xecp && uint64_t(x.xecp) * 4 < kXhciBytes;
 }
 inline void decodeCaps(Xhci &x)
 {

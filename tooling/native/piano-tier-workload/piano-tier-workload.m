@@ -147,7 +147,8 @@ static void usage(FILE *f)
 {
     fprintf(f,
         "usage: piano-tier-workload [options]\n"
-        "       piano-tier-workload --tier-report BEFORE DURING AFTER [--expect-bos N] [--expect-mib M] [--slack-mib S]\n"
+        "       piano-tier-workload --tier-report BEFORE DURING AFTER [--expect-mode 1|2] [--expect-bos N] [--expect-mib M]\n"
+        "                                      [--slack-mib S]\n"
         "\n"
         "Reaches Turnip's GPU-private staging scratch (mesa 0015) through Metal: copyFromTexture:toTexture: between two\n"
         "MTLStorageModePrivate textures of one copy unit and different formats, which Turnip copies in two passes through\n"
@@ -168,15 +169,16 @@ static void usage(FILE *f)
         "  --linger N         after the hold, keep the process (and its scratch BOs) alive N seconds without GPU work so the\n"
         "                     caller can read machdep.piano_gpu_tier (default 10)\n"
         "  --keep-going       continue after a mismatch (default: stop the hold at the first mismatch)\n"
-        "  --require-tier     require mode=1 state=ready (piano-gpu-tier=1) before and during the workload. Exit 4\n"
+        "  --require-tier     require the expected mode and state=ready before and during the workload. Exit 4\n"
         "                     if private-req, allocs or used-mib fall short or a tier denial counter changes\n"
+        "  --expect-mode 1|2  expected piano-gpu-tier mode for --require-tier or --tier-report (default 1)\n"
         "  --dry-run          print the workload configuration without opening Metal or reading tier telemetry\n"
         "  --help             this text\n"
         "\n"
         "Output: line-oriented on stdout ('tier LABEL <sysctl line>', 'warm ...', 'phase ...', final 'RESULT pass|fail ...').\n"
         "Exit: 0 pass; 1 data mismatch, Metal error, no device or interruption; 2 usage; 4 --require-tier not met.\n"
         "--tier-report reads three files of one machdep.piano_gpu_tier line each (before the run, during --linger, after exit)\n"
-        "and exits 0 when all samples say mode=1 state=ready, private-req and allocs rose by --expect-bos, used-mib\n"
+        "and exits 0 when all samples match --expect-mode and say state=ready, private-req and allocs rose by --expect-bos, used-mib\n"
         "rose by --expect-mib, used-mib ended at most --slack-mib above BEFORE, and the denial counters stayed fixed.\n"
         "A failed report exits 1 and names the failed checks.\n");
 }
@@ -185,6 +187,13 @@ static bool parseUint(const char *s, uint64_t max, uint64_t *value)
 {
     const char *end;
     return !tier_decimal(s, &end, value) && !*end && *value <= max;
+}
+
+static unsigned parseMode(const char *s)
+{
+    if (s && (s[0] == '1' || s[0] == '2') && !s[1])
+        return (unsigned)(s[0] - '0');
+    return 0;
 }
 
 static bool parseDuration(const char *s, double *value)
@@ -272,11 +281,14 @@ static int tierReport(int argc, const char **argv)
 {
     if (argc < 5 || (argc - 5) % 2)
         return 2;
+    unsigned expectMode = 1;
     uint64_t bos = 6, mib = 126, slack = 2;
     for (int i = 5; i < argc; i += 2) {
         const char *arg = argv[i], *value = argv[i + 1];
         bool valid;
-        if (!strcmp(arg, "--expect-bos"))
+        if (!strcmp(arg, "--expect-mode"))
+            valid = (expectMode = parseMode(value)) != 0;
+        else if (!strcmp(arg, "--expect-bos"))
             valid = parseUint(value, UINT_MAX, &bos) && bos;
         else if (!strcmp(arg, "--expect-mib"))
             valid = parseUint(value, UINT64_MAX, &mib) && mib;
@@ -291,7 +303,7 @@ static int tierReport(int argc, const char **argv)
     for (int k = 0; k < 3; k++)
         if (readLineFile(argv[2 + k], &t[k]))
             t[k].valid = 0;
-    unsigned fail = tier_verdict(&t[0], &t[1], &t[2], (unsigned)bos, mib, slack);
+    unsigned fail = tier_verdict(&t[0], &t[1], &t[2], expectMode, (unsigned)bos, mib, slack);
     printf("tier-report %s", fail ? "FAIL" : "PASS");
     printFailures(fail);
     if (t[0].valid && t[1].valid && t[2].valid)
@@ -303,7 +315,8 @@ static int tierReport(int argc, const char **argv)
                (unsigned long long)t[0].refusals, (unsigned long long)t[1].refusals, (unsigned long long)t[0].cpu_map_denied,
                (unsigned long long)t[2].cpu_map_denied, (unsigned long long)t[0].import_denied,
                (unsigned long long)t[2].import_denied);
-    printf(" (expected bos %llu mib %llu slack %llu)\n", (unsigned long long)bos, (unsigned long long)mib, (unsigned long long)slack);
+    printf(" (expected mode=%u bos %llu mib %llu slack %llu)\n", expectMode, (unsigned long long)bos,
+           (unsigned long long)mib, (unsigned long long)slack);
     return fail ? 1 : 0;
 }
 
@@ -388,6 +401,7 @@ int main(int argc, const char **argv)
         size_t nsizes = 6;
         double seconds = 60, linger = 10;
         bool keepGoing = false, requireTier = false, dryRun = false;
+        unsigned expectMode = 0;
         for (int i = 1; i < argc; i++) {
             const char *a = argv[i];
             const char *v = i + 1 < argc ? argv[i + 1] : NULL;
@@ -407,6 +421,8 @@ int main(int argc, const char **argv)
                 keepGoing = true;
             } else if (!strcmp(a, "--require-tier")) {
                 requireTier = true;
+            } else if (!strcmp(a, "--expect-mode") && (expectMode = parseMode(v))) {
+                i++;
             } else if (!strcmp(a, "--dry-run")) {
                 dryRun = true;
             } else {
@@ -419,6 +435,13 @@ int main(int argc, const char **argv)
             usage(stderr);
             return 2;
         }
+        if (expectMode && !requireTier) {
+            fputs("--expect-mode needs --require-tier or --tier-report\n", stderr);
+            usage(stderr);
+            return 2;
+        }
+        if (!expectMode)
+            expectMode = 1;
         qsort(sizes, nsizes, sizeof sizes[0], cmpU64);
 
         uint64_t stagingBytes[32];
@@ -447,9 +470,9 @@ int main(int argc, const char **argv)
         tier_line before = {0};
         printTier("before", &before);
         if (requireTier) {
-            unsigned fail = tier_snapshot_failure(&before);
+            unsigned fail = tier_snapshot_failure(&before, expectMode);
             if (fail) {
-                printf("RESULT fail-tier (expected mode=1 state=ready)");
+                printf("RESULT fail-tier (expected mode=%u state=ready)", expectMode);
                 printFailures(fail);
                 putchar('\n');
                 return 4;
@@ -560,9 +583,9 @@ int main(int argc, const char **argv)
 
         int rc = bad || gStop ? 1 : 0;
         if (!rc && requireTier) {
-            unsigned fail = tier_live_verdict(&before, &lingerLine, expectBos, expectBytes >> 20);
+            unsigned fail = tier_live_verdict(&before, &lingerLine, expectMode, expectBos, expectBytes >> 20);
             if (fail) {
-                printf("require-tier not met (expected mode=1 state=ready)");
+                printf("require-tier not met (expected mode=%u state=ready)", expectMode);
                 printFailures(fail);
                 putchar('\n');
                 rc = 4;

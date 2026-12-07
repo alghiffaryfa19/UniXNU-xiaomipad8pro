@@ -69,8 +69,8 @@ stage=$(mktemp -d "$A/.release-assets.XXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 cp -- "$A/$build_sums" "$stage/BUILD-SHA256SUMS"
 # Take recipes and the skill from the release commit so local files and edits stay out of the archives.
-git archive --format=tar.gz -o "$stage/piano-recipes.tar.gz" HEAD -- unixnu.lock feeds.toml board.toml patches configs tooling/ci tooling/k27/fetch-k27-tree.sh \
-  tooling/k27/build-native-image.sh tooling/k27/kext tooling/k273 tooling/kc scripts/fetch-pins.py docs/ci.md
+git archive --format=tar.gz -o "$stage/piano-recipes.tar.gz" HEAD -- \
+  unixnu.lock feeds.toml board.toml patches configs tooling package firmware dts scripts docs
 # The install skill (skills/install-piano-macos): the user side builds the root image and the kernel collection with it.
 if [ "$has_skill" = 1 ]; then
   git archive --format=tar.gz -o "$stage/install-piano-macos-skill.tar.gz" HEAD -- "$skill"
@@ -83,7 +83,7 @@ fi
   echo
   echo "| Asset | What |"
   echo "| --- | --- |"
-  echo "| \`kernel-k27-native.macho\` | the k27 native kernel (xnu-12377.121.6 + patches/k27-tree's series + patches/k27), built from source |"
+  echo "| \`kernel-k27-native.macho\` | the k27 native kernel (xnu-12377.121.6 + SHA-256-pinned baseline + patches/k27), built from source |"
   echo "| \`kernel-k273-native.macho\` | the same kernel relinked at the macOS 27.3 collection's addresses (+ patches/k273, patches/k27 past 0066) |"
   echo "| \`piano-kexts.tar.gz\` | our native kexts' objects and descriptors (the kernel collection is linked on your side) |"
   echo "| \`piano-recipes.tar.gz\` | the pins, patches and build scripts these were built from |"

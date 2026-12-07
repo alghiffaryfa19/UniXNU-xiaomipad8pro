@@ -35,6 +35,7 @@ constexpr bool isXhciReg(uint32_t off) { return off < 0x8000; }
 constexpr uint32_t GUSB2PHYCFG_SUSPHY = 1u << 6, GUSB2PHYCFG_ENBLSLPM = 1u << 8, GUSB3PIPECTL_SUSPHY = 1u << 17;
 // GEVNTSIZ
 constexpr uint32_t GEVNTSIZ_INTMASK = 1u << 31;
+constexpr uint32_t GEVNTCOUNT_BYTES = 0xfffcu;
 // DCFG
 constexpr uint32_t DCFG_DEVSPD_MASK = 7u, DCFG_SPEED_HS = 0u, DCFG_DEVADDR_MASK = 0x7fu << 3, DCFG_NUMP_MASK = 0x1fu << 17,
                    DCFG_LPM_CAP = 1u << 22;
@@ -46,9 +47,12 @@ constexpr uint32_t DCTL_RUN_STOP = 1u << 31, DCTL_CSFTRST = 1u << 30, DCTL_ULSTC
 // DSTS
 constexpr uint32_t DSTS_CONNECTSPD_MASK = 7u, DSTS_DEVCTRLHLT = 1u << 22, DSTS_COREIDLE = 1u << 23;
 constexpr uint32_t dstsLinkState(uint32_t v) { return (v >> 18) & 0xfu; }
+constexpr uint32_t kLinkDisconnected = 4;
+// This gadget runs at HS/FS. State 3 is U3/L2 and state 5 is USB2 early suspend.
+constexpr bool linkSuspended(uint32_t state) { return state == 3 || state == 5; }
 // DEVTEN
 constexpr uint32_t DEVTEN_DISCONN = 1u << 0, DEVTEN_USBRST = 1u << 1, DEVTEN_CONNECTDONE = 1u << 2, DEVTEN_ULSTCNG = 1u << 3,
-                   DEVTEN_ERRTICERR = 1u << 9;
+                   DEVTEN_WAKEUP = 1u << 4, DEVTEN_ERRTICERR = 1u << 9, DEVTEN_OVERFLOW = 1u << 11;
 // DSTS.CONNECTSPD values
 constexpr uint32_t SPEED_HS = 0, SPEED_FS_30_60 = 1, SPEED_LS = 2, SPEED_FS_48 = 3, SPEED_SS = 4;
 

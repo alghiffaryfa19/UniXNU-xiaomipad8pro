@@ -484,6 +484,59 @@ static void outputBoundsTests()
   }
 }
 
+static void cacheHandoffTests()
+{
+  constexpr unsigned count = 9;   // Reuse each RAW and BITSTREAM slot.
+  std::vector<uint8_t> reference;
+  for (bool mixed : {false, true}) {
+    Run r(320, 240);
+    r.peer.dma.mixedArena = mixed;
+    r.peer.outputOffset = 13;   // FBD can describe an unaligned subrange of the slot.
+    r.peer.rawBatch = kRaws;
+    r.peer.reorderFirstBatch = true;
+    r.t.set.frames = count;
+    CHECK(r.go() == 0 && r.t.r.pass());
+    CHECK(r.t.r.etb == count && r.t.r.ebd == count && r.t.r.fbd == count && r.t.r.empty == kBitstreams);
+    CHECK(r.peer.patternOk == count && r.peer.patternBad == 0);
+    CHECK(r.peer.hw.dmaWrites.empty());
+    if (!mixed) {
+      reference.assign(r.stream.begin(), r.stream.begin() + r.t.r.streamBytes);
+      CHECK(r.peer.hw.cleans.empty() && r.peer.hw.invalidates.empty());
+      continue;
+    }
+    CHECK(r.t.r.streamBytes == reference.size() && !memcmp(r.stream.data(), reference.data(), reference.size()));
+    CHECK(r.peer.hw.cleans.size() == count && r.peer.hw.invalidates.size() == count);
+    CHECK(r.peer.rawDmaReads.size() == count && r.peer.bitstreamDmaWrites.size() == count);
+    for (size_t i = 0; i < std::min(r.peer.rawDmaReads.size(), r.peer.hw.cleans.size()); ++i) {
+      const auto &read = r.peer.rawDmaReads[i];
+      CHECK(read.bytes == r.t.g.rawBytes && r.peer.hw.cleans[i].matches(read.base, read.bytes));
+    }
+    for (size_t i = 0; i < std::min(r.peer.bitstreamDmaWrites.size(), r.peer.hw.invalidates.size()); ++i) {
+      const auto &write = r.peer.bitstreamDmaWrites[i];
+      CHECK(r.peer.hw.invalidates[i].matches(write.base, write.bytes));
+    }
+  }
+  for (auto mode : {OutputReply::Empty, OutputReply::WrongIova, OutputReply::BadCapacity,
+                    OutputReply::BadOffset, OutputReply::BadLength, OutputReply::Wraparound, OutputReply::BadTimestamp}) {
+    Run r(320, 240);
+    r.peer.dma.mixedArena = true;
+    r.peer.firstOutput = mode;
+    CHECK(r.go() == kErrHfi && r.peer.hw.cleans.size() == 1);
+    CHECK(r.peer.hw.invalidates.empty() && r.stream[0] == 0xa5);
+  }
+  // A short export still acquires the completed DMA range.
+  Run r(320, 240, 16);
+  r.peer.dma.mixedArena = true;
+  r.peer.firstOutput = OutputReply::AtCapacity;
+  r.t.set.frames = 2;
+  CHECK(r.go() == 0 && r.t.r.truncated && r.stream[16] == 0xa5);
+  CHECK(r.peer.hw.invalidates.size() == 2 && r.peer.hw.dmaWrites.empty());
+  if (!r.peer.hw.invalidates.empty()) {
+    const auto &write = r.peer.bitstreamDmaWrites.front();
+    CHECK(write.bytes == r.t.g.bitstreamBytes - 4 && r.peer.hw.invalidates.front().matches(write.base, write.bytes));
+  }
+}
+
 static void patternTests()
 {
   Geometry g;
@@ -647,6 +700,95 @@ static void sessionTests()
   }
 }
 
+static void vtStreamingTests()
+{
+  {
+    Run r(1920, 1080);
+    r.t.streaming = r.peer.streaming = r.peer.dma.mixedArena = true;
+    r.peer.outputOffset = 3;  // the cache acquire includes partial edge lines
+    r.peer.rawBatch = 3;      // force DRAIN to progress the first submission
+    CHECK(!r.t.startSession());
+    CHECK(r.peer.sent[6].type == PropColorInfo && r.peer.sent[6].v0 == 0x34000003);
+    std::vector<uint8_t> raw(r.t.g.rawBytes);
+    std::vector<uint8_t> out(r.t.g.bitstreamBytes);
+    uint32_t bytes = 0;
+    uint64_t timestamp = 0;
+    CHECK(r.t.submitStream(raw.data(), uint32_t(raw.size() - 1), 0) == kErrArgument);
+    for (unsigned i = 0; i < 2; ++i) {
+      pattern(r.t.g, i, [&](uint32_t at, uint8_t v) { raw[at] = v; });
+      const auto first = r.peer.sent.size();
+      CHECK(!r.t.submitStream(raw.data(), uint32_t(raw.size()), frameNs(i, 30), i == 1));
+      CHECK(r.peer.sent.size() == first + 1 + i);
+      if (i) {
+        const auto &sync = r.peer.sent[first];
+        CHECK(sync.type == PropRequestSyncFrame && sync.port == PortRaw && sync.payload == PayloadEnum &&
+              sync.v0 == SyncWithoutHeader);
+      }
+      CHECK(r.peer.sent.back().type == Buffers && r.peer.sent.back().port == PortRaw && r.peer.sent.back().v0 == BufRaw);
+      CHECK(!r.t.pump() && !r.t.streamDrained());
+      CHECK(r.t.takeStream(out.data(), uint32_t(out.size()), bytes, timestamp) == 1);
+      CHECK(!r.t.drainStream() && !r.t.pump() && r.t.streamDrained());
+      CHECK(!r.t.takeStream(out.data(), uint32_t(out.size()), bytes, timestamp));
+      CHECK(bytes > 4 && timestamp == frameNs(i, 30) && out[3] == 1 && out[4] == (i ? 0x61 : 0x67));
+      CHECK(r.peer.hw.cleans.size() == i + 1 && r.peer.patternOk == i + 1 && !r.peer.patternBad);
+      CHECK(r.peer.hw.invalidates.size() == i + 1 && r.peer.hw.dmaWrites.empty());
+      CHECK(r.peer.hw.invalidates.back().matches(r.peer.bitstreamDmaWrites.back().base, bytes));
+      CHECK(!r.t.resumeStream() && !r.t.streamDrained() && r.peer.bitstreamQueue.size() == 4);
+    }
+    CHECK(!r.t.shutdown() && r.t.r.closed && r.peer.openedSessions.size() == 1 && r.peer.closedSessions.size() == 1);
+  }
+  {
+    Run r(640, 480);
+    r.t.streaming = r.peer.streaming = true;
+    CHECK(!r.t.startSession());
+    std::vector<uint8_t> raw(r.t.g.rawBytes);
+    for (unsigned i = 0; i < kRaws; ++i) {
+      pattern(r.t.g, i, [&](uint32_t at, uint8_t v) { raw[at] = v; });
+      CHECK(!r.t.submitStream(raw.data(), uint32_t(raw.size()), frameNs(i, 30)));
+    }
+    const auto before = r.peer.sent.size();
+    CHECK(r.t.submitStream(raw.data(), uint32_t(raw.size()), frameNs(kRaws, 30), true) == 1);
+    CHECK(r.peer.sent.size() == before && !r.t.pump());
+    uint8_t sentinel = 0xa5;
+    uint32_t bytes = 0;
+    uint64_t timestamp = 0;
+    CHECK(r.t.takeStream(&sentinel, 1, bytes, timestamp) == kErrHfi && sentinel == 0xa5 && !bytes);
+    CHECK(!r.t.shutdown() && r.t.r.closed);
+  }
+  {
+    Run r(640, 480);
+    r.t.streaming = r.peer.streaming = r.peer.dropOpenAck = true;
+    CHECK(r.t.startSession() == kErrHfiTimeout);
+    CHECK(r.peer.sent.size() == 1);  // ring consumption alone cannot start the encoder
+    CHECK(!r.t.shutdown() && r.t.r.closed);
+  }
+  {
+    Run r(640, 480);
+    r.t.streaming = r.peer.streaming = r.peer.wrongStartPort = true;
+    CHECK(r.t.startSession() == kErrHfi);
+    CHECK(indexOf(r.peer, Start, PortBitstream) == ~0u);
+    CHECK(!r.t.shutdown() && r.t.r.closed);
+  }
+  {
+    Run r(640, 480);
+    r.t.streaming = r.peer.streaming = r.peer.dropResumeAck = true;
+    CHECK(!r.t.startSession() && !r.t.drainStream() && !r.t.pump());
+    CHECK(r.t.resumeStream() == kErrHfiTimeout);
+    CHECK(!r.t.shutdown() && r.t.r.closed);
+  }
+  {
+    Run r(640, 480);
+    r.t.streaming = r.peer.streaming = r.peer.dma.mixedArena = true;
+    r.peer.firstOutput = OutputReply::BadOffset;
+    CHECK(!r.t.startSession());
+    std::vector<uint8_t> raw(r.t.g.rawBytes);
+    pattern(r.t.g, 0, [&](uint32_t at, uint8_t v) { raw[at] = v; });
+    CHECK(!r.t.submitStream(raw.data(), uint32_t(raw.size()), 0));
+    CHECK(r.t.pump() == kErrHfi && r.peer.hw.invalidates.empty());
+    CHECK(!r.t.shutdown() && r.t.r.closed);
+  }
+}
+
 static int writePattern(const char *file, uint32_t w, uint32_t h, unsigned n)
 {
   Geometry g;
@@ -685,11 +827,13 @@ int main(int argc, char **argv)
   timestampTests();
   settingsAndReopenTests();
   outputBoundsTests();
+  cacheHandoffTests();
   sessionTests();
+  vtStreamingTests();
   if (failures) {
     std::printf("enc_host: %u FAILED\n", failures);
     return 1;
   }
-  std::printf("enc_host: all E1 encoder checks passed\n");
+  std::printf("enc_host: all E1 and VT HFI encoder checks passed\n");
   return 0;
 }

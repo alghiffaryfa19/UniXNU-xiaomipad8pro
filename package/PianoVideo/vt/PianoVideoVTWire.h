@@ -136,11 +136,13 @@ inline bool plistString(const uint8_t *p, uint32_t n, char *out, uint32_t outSiz
 // the top one. Integers are written as 8 bytes, object references as 1 byte (at most 255 objects).
 class Plist {
 public:
-    enum Kind : uint8_t { False, True, Integer, String, Data, Array, Dict };
+    enum Kind : uint8_t { False, True, Integer, String, Data, Array, Dict, Real };
     static constexpr int MaxNodes = 160, MaxKids = 320;
 
     int boolean(bool v) { return add(v ? True : False); }
     int integer(int64_t v) { int n = add(Integer); if (n >= 0) nodes[n].value = v; return n; }
+    // An IEEE-754 double given by its bits, so a client's real can be echoed without kernel FP.
+    int real(uint64_t bits) { int n = add(Real); if (n >= 0) nodes[n].value = int64_t(bits); return n; }
     int string(const char *s) { int n = add(String); if (n >= 0) { nodes[n].bytes = reinterpret_cast<const uint8_t *>(s); nodes[n].length = uint32_t(strlen(s)); } return n; }
     int data(const uint8_t *d, uint32_t length) { int n = add(Data); if (n >= 0) { nodes[n].bytes = d; nodes[n].length = length; } return n; }
     int array(const int *items, uint32_t count) {
@@ -160,6 +162,7 @@ public:
         return n;
     }
     bool ok() const { return !failed && nodeCount > 0; }
+    void reset() { nodeCount = 0; kidCount = 0; failed = false; }
 
     // The bplist00 bytes of the tree whose top object is `top`, into out; 0 when it does not fit.
     uint32_t write(int top, uint8_t *out, uint32_t capacity) const {
@@ -181,6 +184,7 @@ public:
             case False: byte(0x08); break;
             case True: byte(0x09); break;
             case Integer: { uint8_t v[8]; put64(v, uint64_t(node.value)); byte(0x13); put(v, 8); break; }
+            case Real: { uint8_t v[8]; put64(v, uint64_t(node.value)); byte(0x23); put(v, 8); break; }
             case String: marker(0x50, node.length); put(node.bytes, node.length); break;
             case Data: marker(0x40, node.length); put(node.bytes, node.length); break;
             case Array:
@@ -245,6 +249,7 @@ public:
     void u32(uint32_t key, uint32_t v) { uint8_t b[4]; put32(b, v); para(key, cc("=u32"), b, 4); }
     void s64(uint32_t key, int64_t v) { uint8_t b[8]; put64(b, uint64_t(v)); para(key, cc("=s64"), b, 8); }
     void uuid(uint32_t key, const uint8_t *u) { para(key, cc("=uui"), u, 16); }
+    void sample(uint32_t key, const uint8_t *data, uint32_t size) { para(key, cc("=sbf"), data, size); }
     void plist(uint32_t key, const Plist &p, int top) {
         uint8_t prefix[16];
         const uint32_t start = len;

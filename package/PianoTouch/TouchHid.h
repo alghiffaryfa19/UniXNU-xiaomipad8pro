@@ -92,6 +92,7 @@ constexpr TouchDescriptor kTouchDescriptorDefault = makeTouchDescriptor(kTouchSc
 inline void tabletReport(uint8_t buttons, int32_t x, int32_t y, int32_t w, int32_t h, uint8_t out[kTabletBytes])
 {
   auto scale = [](int32_t v, int32_t size) {
+    if (size < 2) return uint32_t(0);
     if (v < 0) v = 0;
     if (v > size - 1) v = size - 1;
     return uint32_t(int64_t(v) * kHidMax / (size - 1));
@@ -133,6 +134,54 @@ inline unsigned modifierReport(uint8_t modifiers, uint8_t out[kMaxReportBytes])
   out[1] = modifiers;
   return 2;
 }
+
+struct PointerDelivery {
+  uint8_t modifiers = 0, buttons = 0;
+  bool releaseModifiers = false;
+  unsigned releaseBytes = 0;
+  uint8_t release[kMaxReportBytes];
+
+  template <typename Send> bool flush(const Send &send)
+  {
+    if (releaseModifiers) {
+      uint8_t bytes[kMaxReportBytes];
+      const unsigned n = modifierReport(0, bytes);
+      if (!send(bytes, n)) return false;
+      modifiers = 0;
+      releaseModifiers = false;
+    }
+    if (releaseBytes) {
+      if (!send(release, releaseBytes)) return false;
+      buttons = 0;
+      releaseBytes = 0;
+    }
+    return true;
+  }
+
+  template <typename Send>
+  void submit(const PointerReport &r, int32_t w, int32_t h, bool reportIds, const Send &send)
+  {
+    if (!flush(send)) return;
+    uint8_t bytes[kMaxReportBytes];
+    if (reportIds && r.modifiers != modifiers) {
+      const unsigned n = modifierReport(r.modifiers, bytes);
+      if (!send(bytes, n)) {
+        releaseModifiers = true;
+        flush(send);
+        return;
+      }
+      modifiers = r.modifiers;
+    }
+    const unsigned n = pointerReport(r, w, h, reportIds, bytes);
+    if (send(bytes, n)) {
+      buttons = r.buttons;
+      return;
+    }
+    releaseModifiers = modifiers != 0;
+    if (buttons || r.buttons) releaseBytes = pointerReport(PointerReport{0, r.x, r.y, 0, 0, 0}, w, h, reportIds, release);
+    flush(send);
+  }
+};
 
 }  // namespace pianotouch
 #endif

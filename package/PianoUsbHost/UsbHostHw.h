@@ -88,6 +88,8 @@ constexpr uint32_t kPortPlsMask = 0xfu << 5, kPortSpeedMask = 0xfu << 10, kPortP
                    kPortPlc = 1u << 22, kPortCec = 1u << 23, kPortCas = 1u << 24, kPortWce = 1u << 25, kPortWde = 1u << 26,
                    kPortWoe = 1u << 27, kPortDr = 1u << 30, kPortWpr = 1u << 31;
 constexpr uint32_t kPortChangeBits = kPortCsc | kPortPec | kPortWrc | kPortOcc | kPortPrc | kPortPlc | kPortCec;
+constexpr uint32_t kPortOvercurrent = kPortOca | kPortOcc;
+constexpr uint32_t portOvercurrentBits(uint32_t portsc) { return portsc == ~0u ? 0 : portsc & kPortOvercurrent; }
 constexpr uint32_t kPortNeutral = kPortCcs | kPortOca | kPortPlsMask | kPortPp | kPortSpeedMask | kPortPicMask | kPortWce | kPortWde |
                                   kPortWoe | kPortDr;
 // Runtime registers (from RTSOFF): interrupter 0 at +0x20.

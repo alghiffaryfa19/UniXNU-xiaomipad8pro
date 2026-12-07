@@ -365,7 +365,18 @@ def verify_image(a, path, data, info, ref, fd, dtb_bytes, payload_hash):
             elif info.get('extra_ram'):
                 check(False, 'extra-RAM placeholder is missing')
             check(ROOT_27_0_1 not in raw_adt.upper(), 'the ADT does not name the retired 27.0.1 root (configs/k27-adt.toml)')
-            check(ROOT_27_3 in raw_adt.upper(), 'the ADT names the 27.3 root (configs/k273-adt.toml root_match_volume_uuid)')
+            pool_cfg = files.get('EFI/UniXNU/unixnu.toml', (0, None, None))[2] or ''
+            if 'native-ufs-pool-only=1' in pool_cfg:
+                # pool-only (the 128 GiB pool's PianoOS lower and SystemOS upper): the image's ADT names the pool's volumes, which
+                # configs/k273-adt.toml (the old windowed 27.3 root) does not know
+                uuid = rb'[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}'
+                root = re.search(rb'<key>UUID</key><string>(' + uuid + rb')</string>', raw_adt.upper().replace(b'<KEY>UUID</KEY><STRING>', b'<key>UUID</key><string>').replace(b'</STRING>', b'</string>'))
+                upper = re.search(rb'OWNER-SYSTEMOS-UUID\0+[\s\S]{4}(' + uuid + rb')', raw_adt.upper())
+                print(f'        pool root: lower {root.group(1).decode() if root else None}, upper {upper.group(1).decode() if upper else None}')
+                check(bool(root and upper) and root.group(1) != upper.group(1),
+                      'pool-only: the ADT names a pool root (root-matching UUID and a different /chosen owner-systemos-uuid)')
+            else:
+                check(ROOT_27_3 in raw_adt.upper(), 'the ADT names the 27.3 root (configs/k273-adt.toml root_match_volume_uuid)')
     config = files.get('EFI/UniXNU/unixnu.toml', (0, None, None))[2]
     check(bool(config), 'EFI/UniXNU/unixnu.toml present and nonempty')
     if config:

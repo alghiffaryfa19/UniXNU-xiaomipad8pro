@@ -162,12 +162,61 @@ static void testPowerOrder()
     CHECK(feed(pan) == McaPanNotified && (m.pan_pending & 1));
 }
 
+static void testSourceLease()
+{
+    PianoUsbcSourceRequest request{};
+    PianoUsbcObservation observed{};
+    observed.version = PIANO_USBC_OBSERVATION_VERSION;
+    observed.ready = observed.owned = observed.valid = 1;
+    observed.connector = 1;
+    observed.status_bytes = 9;
+    observed.generation = 3;
+    observed.updated_ms = 100;
+    observed.expires_ms = 1000;
+    CHECK(!usbc_source_request(&request, &observed, 3, 1, 300, 100));
+    observed.host_flags |= PIANO_USBC_HOST_SOURCE_LEASE;
+    CHECK(!usbc_source_request(&request, &observed, 2, 1, 300, 100));
+    CHECK(!usbc_source_request(&request, &observed, 3, 1, 10101, 100));
+    CHECK(usbc_source_request(&request, &observed, 3, 1, 300, 100));
+    CHECK(!piano_usbc_source_valid(&observed, 1, 100));  // request is not a permit
+    CHECK(!usbc_source_request(&request, &observed, 3, 2, 400, 100));
+    observed.source_ticket = 1;
+    observed.source_expires_ms = 1000;
+    usbc_source_observe(&request, &observed);
+    CHECK(piano_usbc_source_valid(&observed, 1, 290));
+    CHECK(!piano_usbc_source_valid(&observed, 1, 301));
+    CHECK(!usbc_source_request(&request, &observed, 3, 1, 800, 301));
+    CHECK(!usbc_source_request(&request, &observed, 2, 1, 0, 301));
+    CHECK(usbc_source_request(&request, &observed, 3, 1, 0, 301));
+    CHECK(!piano_usbc_source_valid(&observed, 1, 301));
+    observed.source_ticket = 1;  // enable completion racing revoke
+    usbc_source_observe(&request, &observed);
+    CHECK(!observed.source_ticket);
+    CHECK(!usbc_source_request(&request, &observed, 3, 1, 800, 302));
+    CHECK(!usbc_source_request(&request, &observed, 3, 2, 800, 302));  // retirement unclear
+    observed.source_retired = 1;
+    observed.generation = 4;
+    CHECK(usbc_source_request(&request, &observed, 4, 2, 700, 303));
+    CHECK(usbc_source_request(&request, &observed, 4, 2, 800, 304));  // same lease renewed
+    observed.source_ticket = 1;
+    usbc_source_observe(&request, &observed);
+    CHECK(!observed.source_ticket);  // old generation/ticket can't authorize this lease
+    observed.source_ticket = 2;
+    observed.source_expires_ms = 600;
+    usbc_source_observe(&request, &observed);
+    CHECK(piano_usbc_source_valid(&observed, 2, 500));
+    CHECK(usbc_source_request(&request, &observed, 4, 2, 0, 500));
+    observed.source_retired = 2;
+    CHECK(!usbc_source_request(&request, &observed, 4, 1, 750, 500));
+}
+
 int main()
 {
     testRequests();
     testQueueAndLink();
     testClassify();
     testPowerOrder();
+    testSourceLease();
     if (failures) {
         std::printf("usbc_host: %d failure(s)\n", failures);
         return 1;

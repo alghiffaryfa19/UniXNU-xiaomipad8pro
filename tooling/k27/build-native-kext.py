@@ -16,8 +16,6 @@ import sys
 # UniXNU-piano: provenance in tooling/k27/UPSTREAM. The k27 tree (PIANO_K27_TREE, tooling/k27/k27_tree.py) is only read (the kernel
 # objects' compile recipes); the objects go to this repository's out/native-kexts/NAME (--out), never into that tree.
 from k27_tree import k27_tree
-ROOT = k27_tree()
-X = ROOT / 'out/x12377'
 PIANO = Path(__file__).resolve().parents[2]
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('name')
@@ -26,13 +24,15 @@ parser.add_argument('-I', dest='includes', action='append', default=[])
 parser.add_argument('-D', dest='defines', action='append', default=[], help='NAME[=VALUE], or U:NAME to undefine')
 parser.add_argument('--out', type=Path, help='output directory (default: out/native-kexts/NAME of this repository)')
 parser.add_argument('--obj', default='k27-native-obj', help='kernel object tree under out/x12377/build/xnu')
+parser.add_argument('--recipe-dir', type=Path, default=os.environ.get('K27_RECIPE_DIR') or None,
+                    help='directory containing the relocated kernel compile recipes')
 parser.add_argument('--c-recipe', default='bsd/DEVELOPMENT/bsd_init.o.json',
                     help="the kernel C file whose flags the C sources take (osfmk/DEVELOPMENT/startup.o.json for osfmk's private headers)")
 args = parser.parse_args()
-tree = X / 'build/xnu' / args.obj / 'DEVELOPMENT_ARM64_BCM2837'
+tree = args.recipe_dir or k27_tree() / 'out/x12377/build/xnu' / args.obj / 'DEVELOPMENT_ARM64_BCM2837'
 recipes = {suffix: json.JSONDecoder().raw_decode((tree / name).read_text())[0]   # C sources build like the kernel's C files
            for suffix, name in (('.cpp', 'iokit/DEVELOPMENT/IOPlatformExpert.cpo.json'), ('.c', args.c_recipe))}
-out = args.out or PIANO / 'out/native-kexts' / args.name
+out = args.out.resolve() if args.out else PIANO / 'out/native-kexts' / args.name
 out.mkdir(parents=True, exist_ok=True)
 objects = []
 for source in args.sources:
@@ -55,7 +55,7 @@ for source in args.sources:
             command.append(value)
         index += 1
     for include in args.includes:
-        command += ['-I', include]
+        command += ['-I', str(Path(include).resolve())]
     # The headers several drivers share (PianoPowerContract.h: the power contract, docs/power.md §4), after the driver's own.
     command += ['-I', str(PIANO / 'package/include')]
     # The kext's name, for the shared protocols that tag their holder with it (PianoSpmi.h: the SPMI lock's owner word).

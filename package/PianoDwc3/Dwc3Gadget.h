@@ -88,6 +88,7 @@ public:
     productId = product;
     traceLimit = traceEvents;
     netOn = net;
+    ringReady = false;
     wedged_ = false;
     wedgeWhy = "";
     wedgeInfo = 0;
@@ -130,7 +131,8 @@ public:
     }
     wakePhy();
     h->udelay(1000);
-    h->wr(DCTL, (h->rd(DCTL) & ~(DCTL_RUN_STOP | DCTL_ULSTCHNGREQ_MASK)) | DCTL_CSFTRST);
+    const uint32_t dctl = h->rd(DCTL);
+    if (!(dctl & DCTL_CSFTRST)) h->wr(DCTL, (dctl & ~(DCTL_RUN_STOP | DCTL_ULSTCHNGREQ_MASK)) | DCTL_CSFTRST);
     const uint32_t step = dwc31 ? 20000 : 10, limit = dwc31 ? 200000 : 100000;
     uint32_t waited = 0;
     while (h->rd(DCTL) & DCTL_CSFTRST) {
@@ -148,17 +150,20 @@ public:
   bool init()
   {
     using namespace dwc3;
+    if (!deviceRole()) return false;
     wedged_ = false;   // after a core soft reset (the takeover, recover()): no command of before is active any more
     uint8_t *m = h->dma();
     for (uint32_t i = 0; i < Layout::kEventBytes; ++i) m[Layout::kEvents + i] = 0;
+    for (uint32_t i = 0; i < 32 * kPhys; ++i) m[Layout::kTrbs + i] = 0;
     const uint64_t ring = h->dmaPhys() + Layout::kEvents;
     h->barrier();
     h->wr(GEVNTADRLO, uint32_t(ring));
     h->wr(GEVNTADRHI, uint32_t(ring >> 32));
     h->wr(GEVNTSIZ, GEVNTSIZ_INTMASK | Layout::kEventBytes);   // polled: the line stays quiet, events are still written
-    const uint32_t count = h->rd(GEVNTCOUNT) & 0xffffu;
+    const uint32_t count = h->rd(GEVNTCOUNT) & GEVNTCOUNT_BYTES;
     if (count) h->wr(GEVNTCOUNT, count);
     ringPos = 0;
+    ringReady = true;
     return initDevice();
   }
 
@@ -181,6 +186,7 @@ public:
     pendNetAlt = false;
     phase = kIdle;
     setupPending = false;
+    ep0Paused = false;
     noProgress = 0;
     resyncNotes = 0;
     ep0Mps = 64;
@@ -203,7 +209,8 @@ public:
     for (unsigned n = 1; n < fifoPlan.fifos; ++n)   // the core is halted and no IN endpoint is enabled
       if (fifoPlan.value[n]) h->wr(GTXFIFOSIZ0 + 4 * n, fifoPlan.value[n]);
     h->wr(DALEPENA, 3);
-    h->wr(DEVTEN, DEVTEN_DISCONN | DEVTEN_USBRST | DEVTEN_CONNECTDONE | DEVTEN_ULSTCNG | DEVTEN_ERRTICERR);
+    h->wr(DEVTEN, DEVTEN_DISCONN | DEVTEN_USBRST | DEVTEN_CONNECTDONE | DEVTEN_ULSTCNG | DEVTEN_WAKEUP | DEVTEN_ERRTICERR |
+                      DEVTEN_OVERFLOW);
     return true;
   }
 
@@ -229,30 +236,36 @@ public:
   {
     using namespace dwc3;
     if (!deviceRole()) return false;
-    h->wr(DCTL, h->rd(DCTL) & ~DCTL_RUN_STOP);
+    const uint32_t dctl = h->rd(DCTL);
+    if (dctl & DCTL_CSFTRST) return false;
+    h->wr(DCTL, dctl & ~DCTL_RUN_STOP);
     for (unsigned i = 0; i < waitMs * 10; ++i) {
+      // The controller can wait for software to acknowledge events before halting.
+      drainEvents(false);
       if (h->rd(DSTS) & DSTS_DEVCTRLHLT) return true;
       h->udelay(100);
     }
     return (h->rd(DSTS) & DSTS_DEVCTRLHLT) != 0;
   }
 
-  // Process the pending events; returns how many.
-  unsigned poll() { return drainEvents(true); }
+  // Process the pending events. Only halt or soft reset can consume bytes after a fault.
+  unsigned poll() { return ringReady && !wedged_ ? drainEvents(true) : 0; }
 
   // Keep one bulk OUT and one bulk IN transfer queued per port while configured.
   void pump()
   {
-    if (!configured()) return;
+    if (!configured() || wedged_ || busSuspended()) return;
     for (unsigned p = 0; p < portCount; ++p) {
       const unsigned out = physOf(bulkEp(p), false), in = physOf(bulkEp(p), true);
       if (!ep[out].busy && ep[out].configured && h->rxSpace(p) >= Layout::kOutBytes)
         startXfer(out, Layout::portOff(p) + Layout::kOutOff, Layout::kOutBytes, dwc3::TRBCTL_NORMAL, false);
+      if (wedged_) return;
       if (!ep[in].busy && ep[in].configured) {
         const unsigned n = h->txFill(p, h->dma() + Layout::portOff(p) + Layout::kInOff, Layout::kInBytes);
         // A transfer ending on a packet boundary gets a zero-length packet, so the host's read completes now.
         if (n) startXfer(in, Layout::portOff(p) + Layout::kInOff, n, dwc3::TRBCTL_NORMAL, n % ep[in].mps == 0);
       }
+      if (wedged_) return;
     }
     if (netOn) netPump();
   }
@@ -278,9 +291,17 @@ public:
   // not configured the device: a snapshot every 2 s (at most 30 per bus reset). Nothing while wedged (the USB thread recovers).
   void tick()
   {
+    if (!stats.connects || wedged_ || phase == kIdle) return;
     const uint64_t now = h->nowUs();
-    if (!stats.connects || wedged_) return;
-    if ((phase == kData || phase == kWaitStatus || phase == kStatus) && now - ep0Since > 1000000) {
+    if (busSuspended()) {
+      ep0Paused = true;
+      return;
+    }
+    if (ep0Paused) {
+      ep0Since = lastSetupUs = now;
+      ep0Paused = false;
+    }
+    if (ep0Active() && now - ep0Since > 1000000) {
       ++stats.ep0Timeouts;
       snapshot("EP0 stuck 1 s: stall and SETUP again");
       restartControl();
@@ -300,6 +321,7 @@ public:
     // most 3 times), so it enumerates once more and the trace shows whether it stops at the same request.
     if (stats.setups && !configured() && phase == kSetup && ep[0].busy && now - lastSetupUs > 10000000 && reconnects < 3) {
       ++reconnects;
+      stats.reconnects = reconnects;
       snapshot("no request for 10 s and not configured: soft disconnect, connect again");
       reconnect();
     }
@@ -308,59 +330,50 @@ public:
   // RUN_STOP off, the endpoints and the event buffer set up again, RUN_STOP on (the counters are kept).
   void reconnect()
   {
-    halt(100);
-    busReset(false);
-    const GadgetStats kept = stats;   // after busReset: address and configuration are 0 again
+    if (!quiesce()) return;   // the USB thread takes the soft-reset recovery path
     h->udelay(300000);   // long enough for the host to see the detach
-    poll();              // whatever the halt produced, with the state of now
-    const bool ok = initDevice();
-    stats = kept;
-    stats.reconnects = reconnects;
-    if (!ok || !run(50)) h->note("reconnect: the core did not restart (DSTS %08x)", h->rd(dwc3::DSTS));
+    sleepConnect();
   }
 
   // A system sleep without a host kept (UsbSleep.h): RUN_STOP off (the host sees a detach), the endpoints and the address
   // forgotten, the counters kept. sleepConnect() after the wake: what the halt produced drained, the device side set up again,
   // RUN_STOP on (the host enumerates afresh). Together what reconnect() does, without its 300 ms wait (the sleep is the gap).
-  bool sleepDisconnect()
-  {
-    if (!deviceRole()) return false;
-    const bool halted = halt(100);
-    busReset(false);
-    return halted;
-  }
+  bool sleepDisconnect() { return quiesce(); }
   bool sleepConnect()
   {
-    if (!deviceRole()) return false;
-    const GadgetStats kept = stats;
+    using namespace dwc3;
+    if (!deviceRole()) {
+      markWedged("the core did not return to the device role", 0);
+      return false;
+    }
+    if (wedged_) return false;
+    if (!(h->rd(DSTS) & DSTS_DEVCTRLHLT)) {
+      markWedged("device was not halted at reconnect", h->rd(DSTS));
+      return false;
+    }
     drainEvents(false);   // old events belong to endpoints that sleepDisconnect() tore down
-    const bool ok = initDevice();
-    stats = kept;
-    return ok && run(50);
+    if (wedged_) return false;
+    const GadgetStats kept = stats;
+    const unsigned ip = h->rd(GSNPSID) >> 16;
+    const bool dwc31 = ip == 0x3331 || ip == 0x3332;
+    uint32_t waited = 0;
+    if (dwc31 && !softReset(true, &waited)) {
+      markWedged("device soft reset timed out at reconnect", waited);
+      return false;
+    }
+    const bool ok = dwc31 ? init() : initDevice();
+    return restartDevice(kept, ok);
   }
 
-  // A loan also ends the gadget session. Release is confirmed only after the
-  // halt and endpoint commands finish, with old events discarded before the
-  // host takes over the controller.
-  bool quiesceForHandoff()
-  {
-    using namespace dwc3;
-    if (!deviceRole()) return false;
-    h->wr(GEVNTSIZ, GEVNTSIZ_INTMASK | Layout::kEventBytes);
-    h->barrier();
-    if (!halt(100) || wedged_) return false;
-    const uint32_t errors = stats.cmdErrors;
-    busReset(false);
-    drainEvents(false);
-    return !wedged_ && stats.cmdErrors == errors && !(h->rd(GEVNTCOUNT) & 0xffffu);
-  }
+  // The owner may lend the controller only after its transfers and events retire.
+  bool quiesceForHandoff() { return quiesce(); }
 
   // ------------------------------------------------------------------------------------------- wedged: the controller recovery
   // Wedged: an endpoint command whose CMDACT did not clear (the core still owns it; more commands on top of it are undefined, and
   // with a SETUP waiting for a TRB the core takes no END TRANSFER of any endpoint, so they pile up: energy-e4 after the replug), or
   // EP0 recovered kNoProgressMax times with no control transfer completed in between. From then on no endpoint command is issued;
   // the USB thread runs recover(). The reference's error recovery (Linux dwc3_err_recovery_work: soft disconnect, then soft connect
-  // with DCTL.CSFTRST) is the only way out; a replug alone is a disconnect and a bus reset to the core and does not end it.
+  // with DCTL.CSFTRST) retires hardware ownership before the gadget can run again.
   static constexpr unsigned kNoProgressMax = 4;
   static constexpr uint32_t kSetupNotes = 48;   // SETUP packets logged one by one after a bus reset
   bool wedged() const { return wedged_; }
@@ -372,8 +385,7 @@ public:
     wedgeWhy = why;
     wedgeInfo = info;
     ++stats.wedges;
-    h->note("wedge %u: %s (%#x): no further endpoint command; the USB thread resets the controller (DSTS %08x DEPCMD0 %08x DEPCMD1 %08x)",
-            stats.wedges, why, info, h->rd(dwc3::DSTS), h->rd(dwc3::depcmdBase(0) + 12), h->rd(dwc3::depcmdBase(1) + 12));
+    h->note("wedge %u: %s (%#x): no further endpoint command; the USB thread must reset the controller", stats.wedges, why, info);
   }
   // The recovery (the reference's soft disconnect + soft connect): the software state forgotten as after a disconnect (lines dropped,
   // the link down, the console's unconfirmed bytes counted) without one endpoint command (the soft reset ends every transfer), RUN_STOP
@@ -381,24 +393,28 @@ public:
   // detach and enumerates afresh. The counters are kept. False: the soft reset or the restart did not go through (still wedged).
   bool recover(bool dwc31, uint32_t *waitedUs)
   {
+    return recover(dwc31, waitedUs, [] { return false; });
+  }
+
+  template <class Pause> bool recover(bool dwc31, uint32_t *waitedUs, Pause pause)
+  {
     using namespace dwc3;
     *waitedUs = 0;
     if (!deviceRole()) return false;
     wedged_ = true;   // abandon() and the halt issue no command
     abandon();
-    h->wr(DCTL, h->rd(DCTL) & ~DCTL_RUN_STOP);
-    for (unsigned i = 0; i < 1000 && !(h->rd(DSTS) & DSTS_DEVCTRLHLT); ++i) {   // the reference: events acknowledged while it halts
-      const uint32_t count = h->rd(GEVNTCOUNT) & 0xffffu;
-      if (count) h->wr(GEVNTCOUNT, count);
-      h->udelay(100);
-    }
+    halt(100);   // allow the soft reset to retire ownership even if the halt timed out
     const GadgetStats kept = stats;
-    if (!softReset(dwc31, waitedUs)) return false;   // still wedged
+    // Let system sleep take over between stages, each with its own finite timeout.
+    if (pause() || !softReset(dwc31, waitedUs) || pause()) return false;
     const bool ok = init();   // clears wedged_; DEPSTARTCFG, EP0, the transfer resources, the TX FIFO plan
-    stats = kept;
+    const bool running = restartDevice(kept, ok && !pause());
     ++stats.recoveries;
-    return ok && run(50);
+    return running;
   }
+
+  // End the software session before the clock/role-sensitive cold restart.
+  void abandonSession() { abandon(); }
   // After a wake (the gadget kept across the freeze): a fresh budget for the event trace and the SETUP notes, so the requests the host
   // sent while the system was frozen (answered late) and their recovery show in the log.
   void traceMore(uint32_t events, uint32_t setups)
@@ -431,17 +447,19 @@ private:
   unsigned portCount;
   uint16_t productId;
   uint32_t ringPos;
+  bool ringReady = false;            // the DMA ring belongs to this gadget after init()
   uint32_t traceLimit, traceBudget;   // events still logged one by one since the last bus reset
-  uint32_t recent[8];                 // the last events, for snapshots
+  uint32_t recent[8] = {};            // the last events, for snapshots
   uint32_t recentPos;
   uint64_t ep0Since, lastSnapshot;    // EP0's last progress; the last periodic snapshot
   uint64_t lastSetupUs;               // the last SETUP packet
-  uint32_t snapshots, reconnects;
+  uint32_t snapshots, reconnects = 0;
   bool wedged_ = false;               // markWedged(): no endpoint command until recover()
   const char *wedgeWhy = "";
   uint32_t wedgeInfo = 0;
   uint32_t noProgress = 0;            // EP0 recoveries (watchdog, a stage the core owed) since the last completed control transfer
   bool setupPending = false;          // a data stage completed with TRBSTS SETUP_PENDING: stall and restart at its status stage
+  bool ep0Paused = false;             // restart the control and enumeration watchdog intervals on host resume
   uint32_t resyncNotes = 0;
   EpState ep[kPhys];
   uint32_t inEnded[kPorts] = {};   // takeInUnconfirmed(): bulk IN bytes ended unfinished
@@ -475,6 +493,47 @@ private:
   }
 
   volatile uint32_t *trb(unsigned phys) { return reinterpret_cast<volatile uint32_t *>(h->dma() + Layout::kTrbs + 32 * phys); }
+  bool busSuspended() { return dwc3::linkSuspended(dwc3::dstsLinkState(h->rd(dwc3::DSTS))); }
+
+  bool quiesce()
+  {
+    using namespace dwc3;
+    if (!deviceRole()) {
+      markWedged("device role lost during quiescence", 0);
+      abandon();
+      return false;
+    }
+    if (h->rd(DCTL) & DCTL_CSFTRST) {
+      markWedged("device reset still active during quiescence", 0);
+      abandon();
+      return false;
+    }
+    h->wr(GEVNTSIZ, GEVNTSIZ_INTMASK | Layout::kEventBytes);
+    h->barrier();
+    drainEvents(false);   // validate pending events before issuing any endpoint commands
+    if (!wedged_) busReset(false);
+    const bool halted = halt(100);
+    drainEvents(false);
+    if (!halted || (h->rd(GEVNTCOUNT) & 0xffffu))
+      markWedged("device quiescence unconfirmed", h->rd(DSTS));
+    if (wedged_) abandon();
+    return !wedged_;
+  }
+
+  bool restartDevice(const GadgetStats &kept, bool initialized)
+  {
+    const bool ok = initialized && run(50);
+    const GadgetStats attempts = stats;
+    stats = kept;
+    stats.cmdErrors += attempts.cmdErrors;
+    stats.cmdTimeouts += attempts.cmdTimeouts;
+    stats.startErrors += attempts.startErrors;
+    stats.cmdSkipped += attempts.cmdSkipped;
+    stats.wedges += attempts.wedges;
+    if (attempts.lastCmdFailure) stats.lastCmdFailure = attempts.lastCmdFailure;
+    if (!ok) markWedged("device restart failed", 0);
+    return ok;
+  }
 
   bool cmd(unsigned phys, uint32_t command, uint32_t p0, uint32_t p1, uint32_t p2, uint32_t *result)
   {
@@ -526,6 +585,7 @@ private:
   bool startXfer(unsigned phys, uint32_t off, uint32_t len, unsigned ctl, bool zlp)
   {
     using namespace dwc3;
+    if (wedged_) { ++stats.cmdSkipped; return false; }
     volatile uint32_t *t = trb(phys);
     const uint64_t buffer = h->dmaPhys() + off, zero = h->dmaPhys() + Layout::kZero;
     t[0] = uint32_t(buffer);
@@ -538,38 +598,62 @@ private:
       t[7] = TRB_HWO | TRB_LST | TRB_IOC | TRB_ISP_IMI | trbCtl(ctl);
       t[3] = TRB_HWO | TRB_CHN | trbCtl(ctl);
     } else {
+      t[7] = 0;
       t[3] = TRB_HWO | TRB_LST | TRB_IOC | TRB_ISP_IMI | trbCtl(ctl);
     }
     h->barrier();
     const uint64_t at = h->dmaPhys() + Layout::kTrbs + 32 * phys;
     uint32_t v = 0;
-    ep[phys].busy = true;   // even a refused START may have read the TRB: owned until END or reset
+    ep[phys].busy = true;
     ep[phys].posted = len;
     ep[phys].zlp = zlp;
     if (!cmd(phys, CMD_STARTTRANSFER, uint32_t(at >> 32), uint32_t(at), 0, &v)) {
       ++stats.startErrors;
-      endXfer(phys);
+      // A timeout leaves DMA ownership unknown. A completed rejection has
+      // assigned no resource, so only the CPU's TRB state needs retiring.
+      if (!wedged_) retireXfer(phys);
       return false;
     }
     ep[phys].resource = uint8_t(depcmdResource(v));
     return true;
   }
 
-  // END TRANSFER without the completion event: the 1 ms the programming model allows for it, then the TRB is ours again.
+  void retireXfer(unsigned phys)
+  {
+    using namespace dwc3;
+    for (unsigned p = 0; p < kPorts; ++p)   // a port's bulk IN ended unfinished: its bytes may not have reached the host
+      if (phys == physOf(bulkEp(p), true)) inEnded[p] += ep[phys].posted;
+    ep[phys].busy = false;
+    volatile uint32_t *t = trb(phys);
+    t[3] = 0;
+    t[7] = 0;
+  }
+
+  // END TRANSFER without the completion event: wait 1 ms before reusing the TRB.
   void endXfer(unsigned phys)
   {
     using namespace dwc3;
-    if (!ep[phys].busy) return;
-    for (unsigned p = 0; p < kPorts; ++p)   // a port's bulk IN ended unfinished: its bytes may not have reached the host
-      if (phys == physOf(bulkEp(p), true)) inEnded[p] += ep[phys].posted;
-    cmd(phys, CMD_ENDTRANSFER | DEPCMD_FORCERM | depcmdParam(ep[phys].resource), 0, 0, 0, nullptr);
+    if (!ep[phys].busy || wedged_) return;
+    h->barrier();
+    const volatile uint32_t *t = trb(phys);
+    if (!(t[3] & TRB_HWO) && (!ep[phys].zlp || !(t[7] & TRB_HWO))) {
+      // The terminal TRB has completed and only its event is outstanding.
+      ep[phys].busy = false;
+      return;
+    }
+    if (!cmd(phys, CMD_ENDTRANSFER | DEPCMD_FORCERM | depcmdParam(ep[phys].resource), 0, 0, 0, nullptr)) {
+      markWedged("END TRANSFER refused", phys);
+      return;   // only the soft reset can now release the slot
+    }
     h->udelay(1000);
-    ep[phys].busy = false;
+    retireXfer(phys);
   }
 
   bool armSetup()
   {
+    if (wedged_) return false;
     phase = kSetup;
+    ep0Paused = false;
     ep0Since = h->nowUs();
     volatile uint8_t *s = h->dma() + Layout::kSetup;
     for (unsigned i = 0; i < 8; ++i) s[i] = 0;
@@ -597,6 +681,14 @@ private:
     setupPending = false;
     armSetup();
   }
+
+  void closePorts()
+  {
+    for (unsigned p = 0; p < portCount; ++p) {
+      lineState[p] = 0;
+      h->lineState(p, 0);
+    }
+  }
   // The software state as after a disconnect, without one endpoint command (recover(): the core soft reset ends every transfer). The
   // console's bulk IN bytes still in flight are counted as not delivered (takeInUnconfirmed), as endXfer would.
   void abandon()
@@ -611,8 +703,7 @@ private:
     pendAddress = pendConfig = pendNetAlt = false;
     pendLinePort = outPort = -1;
     netDown();
-    for (unsigned p = 0; p < kPorts; ++p)
-      if (lineState[p]) { lineState[p] = 0; h->lineState(p, 0); }
+    closePorts();
     phase = kIdle;
     setupPending = false;
     noProgress = 0;
@@ -655,31 +746,35 @@ private:
   unsigned drainEvents(bool dispatch)
   {
     using namespace dwc3;
-    uint32_t count = h->rd(GEVNTCOUNT) & 0xffffu;
+    const uint32_t raw = h->rd(GEVNTCOUNT) & 0xffffu, count = raw & GEVNTCOUNT_BYTES;
+    if (raw != count || count > Layout::kEventBytes)
+      markWedged("event count out of range; event ring lost synchronization", raw);
     if (!count) return 0;
-    if (count > Layout::kEventBytes || (count & 3)) {
-      h->note("event count %#x out of range", count);
-      count = count > Layout::kEventBytes ? Layout::kEventBytes : count & ~3u;
-      if (!count) return 0;
-    }
-    if (dispatch) {
+    if (ringReady && !wedged_) {
       h->barrier();
       const volatile uint32_t *ring = reinterpret_cast<const volatile uint32_t *>(h->dma() + Layout::kEvents);
+      // Overflow invalidates the entire batch, including events before the overflow marker.
       for (uint32_t n = 0; n < count; n += 4) {
-        const uint32_t e = ring[ringPos / 4];
-        ringPos = (ringPos + 4) % Layout::kEventBytes;
-        handle(e);
+        const uint32_t e = ring[((ringPos + n) % Layout::kEventBytes) / 4];
+        if (eventIsDevice(e) && devEventType(e) == DEVT_OVERFLOW) {
+          ++stats.overflows;
+          markWedged("event buffer overflow; completions may be lost", e);
+          break;
+        }
       }
-    } else {
+      if (!wedged_ && dispatch)
+        for (uint32_t n = 0; n < count && !wedged_; n += 4)
+          handle(ring[((ringPos + n) % Layout::kEventBytes) / 4]);
       ringPos = (ringPos + count) % Layout::kEventBytes;
     }
     h->wr(GEVNTCOUNT, count);
-    return count / 4;
+    return wedged_ ? 0 : count / 4;
   }
 
   void handle(uint32_t e)
   {
     using namespace dwc3;
+    if (wedged_) return;
     ++stats.events;
     recent[recentPos++ & 7] = e;
     trace(e);
@@ -729,10 +824,6 @@ private:
       ++stats.erratic;
       h->note("erratic error (DSTS %08x)", h->rd(DSTS));
       break;
-    case DEVT_OVERFLOW:
-      ++stats.overflows;
-      h->note("event buffer overflow");
-      break;
     default:
       break;
     }
@@ -754,15 +845,15 @@ private:
         armSetup();
       }
     }
+    if (!rearm) {
+      endXfer(0);
+      endXfer(1);
+    }
     for (unsigned phys = 2; phys < kPhys; ++phys) {
       endXfer(phys);
       ep[phys].configured = false;
     }
     h->wr(DALEPENA, 3);
-    if (!rearm) {
-      endXfer(0);
-      endXfer(1);
-    }
     h->wr(DCFG, h->rd(DCFG) & ~DCFG_DEVADDR_MASK);
     stats.address = stats.configuration = 0;
     pendAddress = pendConfig = pendNetAlt = false;
@@ -770,9 +861,9 @@ private:
     netDown();
     setupNotes = 0;
     snapshots = 0;
+    ep0Paused = false;
     if (stats.resets + stats.disconnects <= 8) traceBudget = traceLimit;   // a host that resets in a loop does not flood the log
-    for (unsigned p = 0; p < kPorts; ++p)
-      if (lineState[p]) { lineState[p] = 0; h->lineState(p, 0); }
+    closePorts();
     noProgress = 0;
     if (!rearm) {
       phase = kIdle;
@@ -785,7 +876,7 @@ private:
     using namespace dwc3;
     if (type == EPT_XFER_COMPLETE) {
       volatile uint32_t *t = trb(phys);
-      if (!ep[phys].busy || (t[3] & TRB_HWO)) { ++stats.stale; return; }
+      if (!ep[phys].busy || (t[3] & TRB_HWO) || (ep[phys].zlp && (t[7] & TRB_HWO))) { ++stats.stale; return; }
       ep[phys].busy = false;
       ep0Since = h->nowUs();
       const uint32_t residual = trbResidual(t[2]), trbsts = trbStatus(t[2]);
@@ -810,8 +901,8 @@ private:
         return;
       case kStatus:
         if (phys != statusPhys) { ++stats.stale; return; }
-        statusDone();
         armSetup();
+        statusDone();
         return;
       default:
         ++stats.stale;
@@ -1058,8 +1149,15 @@ private:
     if (pendAddress) stats.address = newAddress;
     if (pendConfig) stats.configuration = newConfig;
     if (pendLinePort >= 0) {
-      lineState[pendLinePort] = pendLineValue;
-      h->lineState(unsigned(pendLinePort), pendLineValue);
+      const unsigned port = unsigned(pendLinePort);
+      const bool closing = (lineState[port] & 1) && !(pendLineValue & 1);
+      if (!(lineState[port] & 1) && (pendLineValue & 1)) inEnded[port] = 0;
+      if (closing) {
+        endXfer(physOf(bulkEp(port), false));
+        endXfer(physOf(bulkEp(port), true));
+      }
+      lineState[port] = pendLineValue;
+      h->lineState(port, pendLineValue);
     }
     if (pendNetAlt) netAltDone();
     pendAddress = pendConfig = pendNetAlt = false;
@@ -1129,8 +1227,14 @@ private:
   bool netSetAlt(uint8_t alt)
   {
     using namespace dwc3;
+    // Once the bulk pair is torn down, an abandoned status stage must
+    // leave carrier down. Keep the negotiated NTB input size on alt 1.
+    if (netAlt == 1) h->netLink(false, 0);
+    netStats.alt = netAlt = 0;
     endXfer(kNetOutPhys);
     endXfer(kNetInPhys);
+    endXfer(kNetNotifyPhys);
+    if (wedged_) return false;
     ep[kNetOutPhys].configured = ep[kNetInPhys].configured = false;
     uint32_t enable = h->rd(DALEPENA) & ~(1u << kNetOutPhys | 1u << kNetInPhys);
     bool ok = true;
@@ -1141,10 +1245,7 @@ private:
         ep[kNetOutPhys].configured = ep[kNetInPhys].configured = true;
         enable |= 1u << kNetOutPhys | 1u << kNetInPhys;
       }
-    } else {
-      netStats.ntbInSize = ncm::kNtbMax;
-      endXfer(kNetNotifyPhys);   // a "connected" the host has not read yet is not true any more
-    }
+    } else netStats.ntbInSize = ncm::kNtbMax;
     h->wr(DALEPENA, enable);
     netSeq = 0;
     netAltNew = alt;
@@ -1156,17 +1257,13 @@ private:
   // speed, then that the network is connected (6.3, in that order).
   void netAltDone()
   {
-    const bool was = netAlt == 1;
     netAlt = netAltNew;
     netStats.alt = netAlt;
     ++netStats.altChanges;
     if (netAlt == 1) {
       netNotifyPending = kNotifySpeed | kNotifyConnect;
       h->netLink(true, netBitrate());
-    } else {
-      netNotifyPending = 0;
-      if (was) h->netLink(false, 0);
-    }
+    } else netNotifyPending = 0;
   }
 
   // Configuration gone (SET_CONFIGURATION, bus reset, disconnect): the link is down and the function back at alternate 0.
@@ -1179,6 +1276,7 @@ private:
     netNotifyPending = 0;
     netSeq = 0;
     netStats.ntbInSize = ncm::kNtbMax;
+    netStats.filter = 0;
     if (was) h->netLink(false, 0);
   }
 
@@ -1187,10 +1285,10 @@ private:
     using namespace ncm;
     uint8_t *n = h->dma() + Layout::kNetNotify;
     uint32_t length = 8;
+    const uint8_t sending = netNotifyPending & kNotifySpeed ? kNotifySpeed : kNotifyConnect;
     n[0] = 0xa1;
     wr16(n + 4, netComm());
-    if (netNotifyPending & kNotifySpeed) {   // ConnectionSpeedChange: downstream and upstream bit rates
-      netNotifyPending &= uint8_t(~kNotifySpeed);
+    if (sending == kNotifySpeed) {   // ConnectionSpeedChange: downstream and upstream bit rates
       n[1] = kSpeedChange;
       wr16(n + 2, 0);
       wr16(n + 6, 8);
@@ -1198,13 +1296,14 @@ private:
       wr32(n + 12, netBitrate());
       length = 16;
     } else {                                 // NetworkConnection: connected
-      netNotifyPending &= uint8_t(~kNotifyConnect);
       n[1] = kNetworkConnection;
       wr16(n + 2, 1);
       wr16(n + 6, 0);
     }
-    ++netStats.notifications;
-    startXfer(kNetNotifyPhys, Layout::kNetNotify, length, dwc3::TRBCTL_NORMAL, false);
+    if (startXfer(kNetNotifyPhys, Layout::kNetNotify, length, dwc3::TRBCTL_NORMAL, false)) {
+      netNotifyPending &= uint8_t(~sending);
+      ++netStats.notifications;
+    }
   }
 
   // While the host runs the link: the notifications, one NTB OUT queued whenever an NTB's worth of frames fits on this side, one
@@ -1213,29 +1312,39 @@ private:
   {
     if (!configured()) return;
     if (netNotifyPending && !ep[kNetNotifyPhys].busy && ep[kNetNotifyPhys].configured) netNotify();
-    if (netAlt != 1) return;
+    if (netAlt != 1 || wedged_) return;
     EpState &out = ep[kNetOutPhys], &in = ep[kNetInPhys];
     if (!out.busy && out.configured && h->netRxSpace() >= ncm::kNtbMax)
       startXfer(kNetOutPhys, Layout::kNetOut, ncm::kNtbMax, dwc3::TRBCTL_NORMAL, false);
-    if (in.busy || !in.configured) return;
+    if (wedged_ || in.busy || !in.configured) return;
     uint8_t *const buffer = h->dma() + Layout::kNetIn;
     ncm::NtbWriter w;
     w.begin(buffer, netStats.ntbInSize);
+    uint32_t frames = 0, bytes = 0;
     while (const uint32_t room = w.room()) {
       const unsigned n = h->netTxNext(buffer + w.offset(), room);
       if (!n) break;
       w.add(n);
-      ++netStats.txFrames;
-      netStats.txBytes += n;
+      ++frames;
+      bytes += n;
     }
     const uint32_t total = w.finish(netSeq);
     if (!total) return;
-    ++netSeq;
-    ++netStats.txNtbs;
     // A block ending on a packet boundary gets a zero-length packet, unless it is exactly the host's NTB input size (3.8).
     const bool zlp = total % in.mps == 0 && total < netStats.ntbInSize;
+    if (!startXfer(kNetInPhys, Layout::kNetIn, total, dwc3::TRBCTL_NORMAL, zlp)) {
+      // Retry a completed rejection once with exactly the same bytes, before
+      // the next pass or session. A timeout leaves DMA ownership uncertain.
+      if (wedged_ || !startXfer(kNetInPhys, Layout::kNetIn, total, dwc3::TRBCTL_NORMAL, zlp)) {
+        netStats.txStartDrops += frames;
+        return;
+      }
+    }
+    ++netSeq;
+    ++netStats.txNtbs;
+    netStats.txFrames += frames;
+    netStats.txBytes += bytes;
     netStats.zlps += zlp;
-    startXfer(kNetInPhys, Layout::kNetIn, total, dwc3::TRBCTL_NORMAL, zlp);
   }
 
   // A bulk OUT completion may contain adjacent NTBs. Each block's offsets are relative to its own NTH16.
@@ -1294,6 +1403,8 @@ private:
       ep[phys].configured = false;
     }
     h->wr(dwc3::DALEPENA, 3);
+    stats.configuration = 0;   // the next configuration becomes active only on its status stage
+    closePorts();
     netDown();
   }
 
@@ -1301,7 +1412,7 @@ private:
   {
     volatile uint32_t *t = trb(phys);
     EpState &e = ep[phys];
-    if (!e.busy || (t[3] & dwc3::TRB_HWO)) { ++stats.stale; return; }
+    if (!e.busy || (t[3] & dwc3::TRB_HWO) || (e.zlp && (t[7] & dwc3::TRB_HWO))) { ++stats.stale; return; }
     e.busy = false;
     if (phys >= kNetNotifyPhys) {   // the network function (notifications and the NTB IN need nothing more)
       if (phys == kNetOutPhys) {

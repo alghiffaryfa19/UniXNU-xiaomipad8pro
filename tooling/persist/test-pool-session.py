@@ -444,6 +444,7 @@ def test_session(tmp, out, dual, seed273, pkg):
                 POOL_MS=str(seams / 'ms'), POOL_DISK_BOOT=str(seams / 'disk-boot'), POOL_GUI_GATES=str(seams / 'gui-gates'),
                 POOL_ARCHIVE_OS=str(a_os), POOL_ARCHIVE_SYSTEMOS=str(a_sys), POOL_RUNS=str(tmp / 'rounds'), POOL_ACCEPT_UNRESTRICTED='1',
                 MOCKD=str(mock), POOL_DISKUTIL=str(mock / 'bin/diskutil'), POOL_MOUNT=str(mock / 'bin/mount'),
+                POOL_SYSCTL=str(mock / 'bin/sysctl'), POOL_IOREG=str(mock / 'bin/ioreg'),
                 POOL_UMOUNT=str(mock / 'bin/umount'), POOL_CHFLAGS=str(mock / 'bin/chflags'), POOL_ID=str(mock / 'bin/id'),
                 POOL_SWVERS=str(mock / 'bin/sw_vers'), POOL_FSTAB=str(fstab), POOL_RAWDEV_PREFIX=str(mock / 'raw-'),
                 MOCK_ROOT_UUID=SYS_OLD, POOL_MS_BOOT='', POOL_MS_EXIT='')

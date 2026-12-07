@@ -783,3 +783,21 @@ Live `PianoPower` / `PianoCharge` telemetry on the Mac mini 5 V USB-C host port 
 - **Queue battery-net check (`OWNER-1015`):** the tablet test queue runs a lightweight read-only check
   (`tablet-batt-net.sh`) logging per-run battery net (`ABL mV` or macOS `%` + signed `BatteryMW`) and pausing runs
   only when consecutive checks show sustained net discharge below the safety floor. [November 27 results](../results-2026-11-27.md#live-5-v-usb-c-charging-and-low-power-check)
+
+## Ubuntu charging policy port (OWNER-0452 and OWNER-0453)
+
+The P1–P5 port is host-verified. With `piano-power-cp-mca=1` and
+`piano-power-health=0`, the strict policy tries an eligible PPS pump session
+from 5 V after MiPPS. The buck fallback prefers a fixed 9 V PDO over a
+9 V PPS APDO. With `piano-power-cp-full=1`, normal full charging uses a
+4.48 V float target and buck CV supervision. The 80/75% health profile
+uses the 4.40 V normal float, with the existing warm-cell policy.
+
+Verified MiPPS can negotiate up to 6 A for the shared input, subject to the
+adapter and cable. The SC8541 stage targets at most 3.8 A of bus current,
+and the PMIH010x buck can add up to 4 A of battery current. These limits
+give a nominal combined battery-current ceiling of 11.6 A. The host
+tests exercise the 67 W-class negotiation and current sharing. Delivered
+wattage and the full-charge endpoint await hardware measurement.
+
+See [the policy, fallback and safety details](charging-policy.md#26-ubuntu-charging-policy-port).

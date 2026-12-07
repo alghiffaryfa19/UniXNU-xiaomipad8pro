@@ -679,8 +679,10 @@ struct Model {
       d.arenaPages = sessionPa.data();
       sessionArena.assign(session::kArenaBytes,0);
       d.arena = sessionArena.data();
+      if (d.mixedArena) d.extraArenaBytes = 2 * 1024 * 1024;
       for (unsigned i=0; i<session::kArenaPages; ++i) {
-        d.arenaPages[i]=0x900000000ull+uint64_t((i*7907)%session::kArenaPages)*4096;
+        d.arenaPages[i] = i * 4096 < d.extraArenaBytes ? kExtraArenaBase + i * 4096 :
+                          0x900000000ull + uint64_t((i * 7907) % session::kArenaPages) * 4096;
         phys[d.arenaPages[i]]=sessionArena.data()+4096*i;
       }
     }
@@ -1665,6 +1667,7 @@ static void testNativeQuarantine()
   // precede every cleanup MMIO, PAS shutdown, domain detach and physical off.
   for (unsigned kind=0;kind<4;++kind) {
     Run x(6);
+    x.b->dma.mixedArena = kind == 2;
     CHECK(x.go()==kOk && x.b->dmaHeld && x.b->pst.on && x.m->fw.authed);
     session::Buffer *arp = nullptr;
     if (kind == 0) {
@@ -1676,7 +1679,15 @@ static void testNativeQuarantine()
       x.b->quarantineReason = kErrHfiTimeout;
     }
     if(kind==1)x.b->watchdogSeen=8;
-    if(kind==2)x.b->rep.fsr=2;
+    if(kind==2) {
+      const uint32_t seam = session::kArenaBase + x.b->dma.extraArenaBytes;
+      uint64_t pa = 0;
+      CHECK(x.m->translate(kStreamFirst, seam - 1, &pa) && pa == kExtraArenaBase + x.b->dma.extraArenaBytes - 1);
+      CHECK(x.m->translate(kStreamSecond, seam, &pa) && pa == x.b->dma.arenaPages[x.b->dma.extraArenaBytes / 4096]);
+      const auto &buf = *x.b->layout.find(session::Bitstream, 0);
+      CHECK(!x.m->translate(kStreamFirst, buf.iova() + buf.capacity, &pa));
+      CHECK(x.b->checkFault() == kErrFault);
+    }
     if(kind==3)x.m->R(kIris+kWrapperIntrStatus)=8;
     const unsigned reads=x.b->ops.reads,writes=x.b->log.writes,frees=x.m->dmaFrees;
     const auto calls=x.m->calls;
@@ -1688,8 +1699,26 @@ static void testNativeQuarantine()
       CHECK(arp->queued && vsmmu::walk(x.b->tables, arp->iova()) == x.b->dma.arenaPages[arp->off / 4096]);
     CHECK(x.b->teardown()==want && x.b->ops.reads==reads+(kind==3?1u:0u) && x.b->log.writes==writes);
     CHECK(x.m->logged("no-cleanup-MMIO 1 reboot-required 1"));
+    if (kind == 2) {
+      CHECK(x.b->dma.arena && x.b->dma.arenaPages && x.b->dma.tables && x.b->dma.extraArenaBytes == 2 * 1024 * 1024);
+      CHECK(x.m->logged("RAM16G HEVC mixed quarantine: region0 2 MiB XNU 254 MiB CPU-view-and-tables-held 1"));
+    }
     quiet(*x.m,"native failure quarantine");
   }
+
+  // Cold bring-up errors use v3fail before teardown. A latched SMMU fault
+  // must not trigger a second diagnostic read of Iris or its bank.
+  Run fault(6);
+  CHECK(fault.go()==kOk && fault.b->dmaHeld);
+  fault.b->rep.fsr=2;
+  const unsigned reads=fault.b->ops.reads,writes=fault.b->log.writes;
+  CHECK(fault.b->v3fail(kStepSmmuRoute,kErrFault)==kErrFault && fault.b->dmaHeld);
+  CHECK(fault.b->ops.reads==reads && fault.b->log.writes==writes && fault.m->dmaFrees==0);
+
+  Run watchdog(6);
+  watchdog.m->R(kIris+kWrapperIntrStatus)=8;
+  CHECK(watchdog.go()==kErrWatchdog && watchdog.b->dmaHeld);
+  CHECK(!watchdog.b->routed.bank && !watchdog.m->fw.authed && watchdog.m->dmaFrees==0);
 }
 
 static void testV3SepFault()

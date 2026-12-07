@@ -5,6 +5,7 @@
 //   pool-manifest [--strict-compression] [--no-mtime] [--exclude TOPLEVEL]... ROOT
 //   pool-manifest --paths LIST ROOT   (T-20 v2: per listed TAG<TAB>PATH the line of ROOT/PATH as seen through every mount and
 //                                      union on the way, TAG first; "#ls TAG PATH NAME" per directory entry; "#missing TAG PATH errno")
+//   pool-manifest --readonly-root PATH   (device of the APFS mount backing a lower-only regular file)
 //   pool-manifest --diff SOURCE COPY [--allow-decompressed] [--forbid-types 7,13] [--ignore-xattr NAME]... [--ignore-flags HEX]
 //
 // --diff compares two manifests entry by entry (both directions, every field) and prints EQUAL or DIFFERENT with counts per field
@@ -42,6 +43,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/acl.h>
+#include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/xattr.h>
 #include <unistd.h>
@@ -640,8 +642,30 @@ static int paths_main(const char *list, const char *root)
 	return n_errors ? 1 : 0;
 }
 
+static int readonly_root(const char *path)
+{
+	int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+	if (fd < 0) {
+		perror(path);
+		return 1;
+	}
+	struct stat st;
+	struct statfs fs;
+	int ok = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && fstatfs(fd, &fs) == 0;
+	close(fd);
+	if (!ok || strcmp(fs.f_fstypename, "apfs") || strcmp(fs.f_mntonname, "/") ||
+	    !(fs.f_flags & MNT_RDONLY) || (fs.f_flags & MNT_UNION)) {
+		fprintf(stderr, "%s: expected a regular file on the read-only APFS lower root\n", path);
+		return 1;
+	}
+	puts(fs.f_mntfromname);
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
+	if (argc == 3 && !strcmp(argv[1], "--readonly-root"))
+		return readonly_root(argv[2]);
 	if (argc == 4 && !strcmp(argv[1], "--paths"))
 		return paths_main(argv[2], argv[3]);
 	if (argc > 1 && !strcmp(argv[1], "--diff"))

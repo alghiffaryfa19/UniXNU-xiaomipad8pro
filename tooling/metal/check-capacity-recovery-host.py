@@ -50,6 +50,8 @@ def main():
     backend = (source / 'tu_knl_darwin.cc').read_text()
     device = (source / 'tu_device.cc').read_text()
     generated = 'static uint64_t darwin_retry_failed_ns;\n'
+    if '\ndw_connection_failed(' in backend:
+        generated += '#define TEST_NATIVE_TRANSPORT_FAILURES\n' + function(backend, 'dw_connection_failed') + '\n'
     for name in ['tu_darwin_capacity_retry', 'tu_darwin_capacity_result', 'tu_darwin_capacity_done', 'darwin_map_failure',
                  'darwin_bo_init', 'darwin_bo_init_host']:
         generated += function(backend, name) + '\n'

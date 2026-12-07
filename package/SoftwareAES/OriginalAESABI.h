@@ -2,16 +2,15 @@
 #pragma once
 #include <IOKit/IOService.h>
 #include <IOKit/IOMemoryDescriptor.h>
+#include "AesRequest.h"
 
 // Ordinary iOS ABI, qualified against the original component and live metadata.
 class IOCryptoAccelerator : public IOService {
   OSDeclareDefaultStructors(IOCryptoAccelerator)
-};
-struct IOAESIV { unsigned char bytes[16]; };
-struct IOAESKeyData {
-  uint32_t bits;
-  unsigned char bytes[32];
-  uint32_t selector;
+public:
+  // This parent introduces slot 272. Its declaration determines the arm64e
+  // discriminator for every override, including IOAESAccelerator's.
+  virtual const char *getAlgorithmName();
 };
 enum IOAESOperation : unsigned { IOAESEncrypt = 0, IOAESDecrypt = 1 };
 class IOAESAcceleratorCommand;
@@ -23,7 +22,7 @@ public:
   bool start(IOService *) override;
   IOWorkLoop *getWorkLoop() const override;
   IOReturn callPlatformFunction(const OSSymbol *, bool, void *, void *, void *, void *) override;
-  virtual const char *getAlgorithmName();
+  const char *getAlgorithmName() override;
   virtual IOReturn performAES(void *, void *, task_t, unsigned long long, IOAESIV *,
                              IOAESOperation, IOAESKeyData *, IOAESCompletion, void *);
   virtual IOReturn performAES(IOMemoryDescriptor *, IOMemoryDescriptor *, unsigned long long,

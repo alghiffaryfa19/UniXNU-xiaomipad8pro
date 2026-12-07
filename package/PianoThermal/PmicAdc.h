@@ -288,8 +288,9 @@ struct PinState {
   Err err = Err::none;
   uint8_t type = 0, mode = 0, pull = 0, en = 0;
   bool highZ() const { return !(en & kGpioMasterEn); }
+  bool known() const { return err == Err::none && type == kGpioType; }
   // A reading on this pin counts: it read, and it is high-impedance.
-  bool clear() const { return err == Err::none && highZ(); }
+  bool clear() const { return known() && highZ(); }
   bool same(const PinState &o) const
   {
     return apid == o.apid && err == o.err && type == o.type && mode == o.mode && pull == o.pull && en == o.en;
@@ -477,8 +478,7 @@ struct ChannelState {
 };
 
 // Every enabled channel once. A channel error disables that channel; a global error stops the ADC and so disables them all. A
-// channel on the firmware's pin is converted as any other, but its reading counts (valid) only while that pin, read just before,
-// is high-impedance; otherwise it stays enabled, not valid, and is tried again next round.
+// A conversion on the firmware's pin counts only when matching high-impedance readbacks bracket it.
 class Board {
  public:
   Adc adc;
@@ -515,19 +515,20 @@ class Board {
         break;
       }
       const int g = gatePin(i);
-      if (g >= 0) {
-        const PinState p = adc.readPin(kThermPins[g]);
-        s.pinChanged = !s.pinRead || !p.same(s.pin);
-        s.pin = p;
-        s.pinRead = true;
-      }
+      const PinState before = g >= 0 ? adc.readPin(kThermPins[g]) : PinState{};
       Reading r;
       const Err e = adc.convert(kChannels[i], r);
       if (e == Err::none) {
         s.last = r;
-        s.pinHeld = g >= 0 && !s.pin.clear();
-        s.valid = !s.pinHeld;
         s.atUs = adc.bus.io.nowUs(adc.bus.io.ctx);
+        if (g >= 0) {
+          const PinState after = adc.readPin(kThermPins[g]);
+          s.pinChanged = !s.pinRead || !after.same(s.pin) || !after.same(before);
+          s.pin = after;
+          s.pinRead = true;
+          s.pinHeld = !before.clear() || !after.same(before);
+        }
+        s.valid = !s.pinHeld;
         if (s.pinHeld) ++s.held;
         else ++s.ok;
         continue;

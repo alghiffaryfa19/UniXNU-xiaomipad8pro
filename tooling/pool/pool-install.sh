@@ -1,10 +1,8 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-or-later
 # pool-install.sh: the T-20 install session moves the System (OS) and SystemOS volumes into the Data container. Run
-# from the Mac mini, attached (Local Network privacy), with the tablet on the installed v13.1y10 at the desktop or the login window.
-# Wired to v13.1y10's own functions through the pool package (tooling/pool/mk-pool-package.sh: out/pool/install holds copies of the
-# v13.1y10 package's install-functions.sh, install-gate.sh, installed-check.py (the pool record kind accepted) and maintenance/, and
-# tooling/pool/pool-host.sh = install-v131y10.sh's host functions): rssh/rsudo, put, settle, desk_login,
+# from the Mac mini, attached (Local Network privacy), with the installed base at the desktop or the login window.
+# Uses the transport and gate helpers staged by mk-pool-package.sh: rssh/rsudo, put, settle, desk_login,
 # go_abl (macOS uptime >= 200 s, one resend), battery_preflight, disk_boot, live_boot, maint-session (backup, three sha256 checks,
 # read-back), the silent gates. PIANO_INSTALL_SILENT=1 is the default (owner 12:45: no speaker tone, no microphone take).
 #
@@ -15,13 +13,14 @@
 # each archive's source_sha256 = the capture's sha256 of that window. R1b (device, before any volume is created): the live old
 # volumes read through `/` (pool-device.sh live: pool-manifest --paths) and compared on this host with the archives' manifests
 # (pool-live-check.py: exact but for the tolerances T1-T7); pool-device.sh accept-live records the EQUAL verdict, create refuses
-# without it. The base is main's ledger (any k273-only ESP with the macos-27.3 default: v13.1y12c today); its G2 profile from
-# POOL_BASE_GATE_SPEC and POOL_PROFILE_ARGS from the matching base install. POOL_DATA_UUID names the expected Data volume.
+# without it. The base is the observer ledger's k273-only ESP with the macos-27.3 default. Legacy G2 uses
+# POOL_BASE_GATE_SPEC and POOL_PROFILE_ARGS. v10-daily uses the ESP's recorded cmdline/tail and the signed v10 boot_a.
+# POOL_DATA_UUID names the expected Data volume.
 #
 #   pre     the tablet lock; the inventory gates (pool-inventory-check.sh over tonight's INVENTORY-READS.sh folder: R1 window hashes =
 #           the archive sources, R2 SIP, R3 addVolume usable, R4 Data free >= 30 GB; RECORDED the rest); the archives and the package
 #           files against their records; the installed ESP = OUT/installed.json's = main's ledger (the rollback target); the battery
-#   device  the archives (os 11.8 GB, systemos 3.1 GB), manifests, lists, pool-manifest and pool-device.sh into /private/var/tmp/ROUND
+#   device  the archives (os 11.8 GB, systemos 3.1 GB), manifests, lists, pool-manifest, ino-advance and pool-device.sh into /private/var/tmp/ROUND
 #           (create_remote; each sha256 checked after the copy); pool-device.sh as root, each step detached with its own status file:
 #           preflight os/systemos (the old windows read raw again), create, extract, verify of each, fstab; the state fetched. Nothing is
 #           written to the ESP unless both copies verified. A refusal here undoes the copies. An unconfirmed step holds for recovery.
@@ -64,7 +63,7 @@ while [ $# -gt 0 ]; do
 done
 [[ "$NAME" =~ ^[a-zA-Z0-9][a-zA-Z0-9-]{7,63}$ ]] || { echo "bad round name $NAME" >&2; exit 1; }
 export PIANO_PERSIST_OUT=${PIANO_PERSIST_OUT:-$WORK/out/persistent}
-export PIANO_V110=$PACKAGE/maintenance
+export PIANO_V110=${PIANO_V110:-$PACKAGE/maintenance}
 export PIANO_MAINT_SHELL=${PIANO_MAINT_SHELL:-$WORK/tooling/native/maint-shell.py}
 if [ -z "${PIANO_BACKUP_DIR:-}" ]; then
     PIANO_BACKUP_DIR=$(awk -F= '$1=="PIANO_BACKUP_DIR" || $1=="export PIANO_BACKUP_DIR" {sub(/^[^=]*=/,"");gsub(/"/,"");print;exit}' "$HOME/.config/piano/env")
@@ -82,12 +81,13 @@ PHASE=pre
 LOCKED=0
 FINISHED=0
 COPIES_MAY_EXIST=0
+BOOT_SHA=''
 [ -d "$PACKAGE" ] && [ -f "$PACKAGE/PACKAGE.tsv" ] || { echo "no pool package $PACKAGE (tooling/pool/mk-pool-package.sh)" >&2; exit 1; }
 # Check the required inputs as well as every listed checksum before sourcing package code.
 (
     cd "$PACKAGE" &&
     awk '
-        BEGIN { split("install-functions.sh install-gate.sh pool-host.sh pool-device.sh pool-manifest", files) }
+        BEGIN { split("install-functions.sh install-gate.sh pool-host.sh pool-device.sh pool-manifest ino-advance", files) }
         { path = $2; sub(/^\*/, "", path); sub(/^\.\//, "", path); seen[path]++ }
         END { for (i in files) if (seen[files[i]] != 1) exit 1 }
     ' PACKAGE.sha256 &&
@@ -167,10 +167,21 @@ put_sized() {
     done
     return 1
 }
-root_os() {   # the volume UUID of the root mount itself (the first mount on /: the System volume, under the SystemOS union)
-    local dev
-    dev=$(rssh "mount | awk '\$3 == \"/\" { print \$1; exit }'")
-    [ -n "$dev" ] && rssh "diskutil info -plist $dev | plutil -extract VolumeUUID raw -o - -"
+check_boot_roots() {
+    local os=$1 systemos=$2 receipt=$3
+    [[ "$os" =~ ^[0-9A-F-]{36}$ && "$systemos" =~ ^[0-9A-F-]{36}$ ]] || return 1
+    rsudo "/bin/bash '$PR/pool-device.sh' root-check '$PR' '$os' '$systemos'" > "$receipt" &&
+        awk -F '\t' -v os="$os" -v sys="$systemos" 'NF == 6 && $3 == os && $5 == sys { valid++ } END { exit !(NR == 1 && valid == 1) }' "$receipt"
+}
+maint_map() {
+    local log=$1
+    shift
+    # MBOOT is either one supported maintenance step, or empty in host tests.
+    ms "$log" "$@" ${MBOOT:+"$MBOOT"} map || return 1
+    if [ -n "$BOOT_SHA" ] && [ "$(json "$MSESSION/state.json" 'd["boot_a_sha256"]')" != "$BOOT_SHA" ]; then
+        say 'maintenance map did not read back the pinned v10 boot_a'
+        return 1
+    fi
 }
 refuse() {   # WHY: before any ESP write; the copies made so far undone (pool-device.sh undo)
     say "refused: $1"
@@ -192,34 +203,42 @@ require_clear_hold() {
         [ ! -e "$hold" ] && [ ! -L "$hold" ] || refuse "install writes are on HOLD ($hold)"
     done
 }
+battery_live() {
+    battery_preflight && [ "${BATT_ABL_CHECK:-0}" = 0 ] || return 1
+    if [ "$BASE_IMG" = "$POOL_V10_ESP" ] && [ "${POOL_FAKE:-0}" != 1 ] &&
+        ! grep -q "^Now drawing from 'AC Power'" "$ROUND/battery-pmset.txt"; then
+        printf '%s\n' 'v10-daily requires AC power for the live copy and ESP write' >> "$ROUND/battery.txt"
+        return 1
+    fi
+}
 
 rollback() {   # WHY
-    local why=$1 previous=$PHASE r=$ROUND/rollback-$(date +%Y%m%d-%H%M%S) now
+    local why=$1 previous=$PHASE r=$ROUND/rollback-$(date +%Y%m%d-%H%M%S)
     mkdir "$r" || exit 3
     printf '%s\n' "$why" >> "$ROUND/rollback-reason"
     phase recovery
     say "rollback: $why"
     [ -s "$CONSOLE" ] && cp -p "$CONSOLE" "$r/pool-before-rollback.console"
     if [ "$previous" = gates ]; then silent_restore 'before the rollback' > /dev/null 2>&1 || true; fi
-    go_abl || { say 'recovery hold: no ABL'; exit 3; }
-    ms "$r/map.log" --esp "$BASE_IMG" $MBOOT map &&
+    pool_maintenance_entry rollback || { say 'recovery hold: cannot enter maintenance'; exit 3; }
+    maint_map "$r/map.log" --esp "$BASE_IMG" &&
         ms "$r/esp.log" --esp "$BASE_IMG" rollback esp &&
         ms "$r/check.log" --esp "$BASE_IMG" map check $MEXIT || { say 'recovery hold: the rollback session failed'; exit 3; }
-    read_ledger "$BASE_IMG" "$BASE_SHA" && publish_ledger "$BASE_IMG" "$BASE_SHA" ||
+    read_ledger "$BASE_IMG" "$BASE_SHA" ||
         { say "recovery hold: the ledger does not name $BASE_IMG after the rollback"; exit 3; }
     CONSOLE=$r/base-disk.console
     disk_boot && live_boot "$BASE_SHA" "$NEED" || { say 'recovery hold: the base entry does not boot or is not its profile'; exit 3; }
-    now=$(rssh "diskutil info -plist / | plutil -extract VolumeUUID raw -o - -")
-    [ "$now" = "$OLD_UUID" ] || { say "recovery hold: / reports $now after the rollback, not $OLD_UUID"; exit 3; }
-    now=$(root_os)
-    [ "$now" = "$OS_OLD" ] || { say "recovery hold: the root mount is $now after the rollback, not $OS_OLD"; exit 3; }
+    check_boot_roots "$OS_OLD" "$OLD_UUID" "$r/base-roots.txt" ||
+        { say 'recovery hold: cannot prove both original read-only roots after rollback'; exit 3; }
+    publish_ledger "$BASE_IMG" "$BASE_SHA" ||
+        { say 'recovery hold: cannot publish the verified rollback ledger'; exit 3; }
     rsudo "/bin/rm -f '$PR/os/volume.aar' '$PR/systemos/volume.aar'" > /dev/null 2>&1 || true
     if [ "${POOL_KEEP_VOLUMES:-0}" != 1 ]; then
         dev_step undo '' 600 && say '  the two copies deleted by UUID (pool-device.sh undo)' ||
             say "  the copies' undo did not finish (device-undo.log): they stay inert (noauto); delete them later by UUID"
     fi
     phase rolled-back
-    say "rolled back: $BASE_IMG (the y10 entry the default again), the root on the old System and SystemOS windows. Evidence: $ROUND"
+    say "rolled back: $BASE_IMG, the root on the old System and SystemOS windows. Evidence: $ROUND"
     exit 2
 }
 
@@ -273,14 +292,31 @@ BASE_JSON=$PIANO_PERSIST_OUT/${BASE_IMG%.img}.json
 [ "$(json "$BASE_JSON" 'd["kind"]')" = k273-only ] && [ "$(json "$BASE_JSON" 'd["default"]')" = macos-27.3 ] ||
     refuse "the installed ESP $BASE_IMG is not a k273-only ESP with the macos-27.3 default (the rollback entry)"
 cmp -s "$PIANO_PERSIST_OUT/installed.json" "${POOL_MAIN_LEDGER:-$MAIN/out/persistent}/installed.json" ||
-    refuse "OUT/installed.json is not main's ledger (after the v13.1y10 install: refresh with mk-pool-package.sh)"
+    refuse 'the session and observer installed receipts differ (refresh with mk-pool-package.sh)'
+if [ "$BASE_IMG" = "$POOL_V10_ESP" ]; then
+    [ -n "${POOL_MAIN_LEDGER:-}" ] || refuse 'set POOL_MAIN_LEDGER to the v10-daily observer ledger'
+    POOL_BOOT_IMAGE=${POOL_BOOT_IMAGE:-$POOL_V10_BOOT}
+    [ "$POOL_BOOT_IMAGE" = "$POOL_V10_BOOT" ] || refuse "v10-daily requires $POOL_V10_BOOT"
+    BOOT_SHA=$(pool_v10_boot_sha "$PIANO_PERSIST_OUT") || refuse 'v10-daily signed boot_a verification failed'
+    export PIANO_INSTALL_MIN_MV=${PIANO_INSTALL_MIN_MV:-3800}
+    if [ "${POOL_FAKE:-0}" != 1 ]; then MBOOT=${POOL_MAINT_ENTRY:-maint-attach}; fi
+elif [ "${POOL_FAKE:-0}" != 1 ]; then
+    MBOOT=${POOL_MAINT_ENTRY:-maint-boot}
+fi
+case "$MBOOT" in maint-attach|maint-boot|'') ;; *) refuse 'POOL_MAINT_ENTRY must be maint-attach or maint-boot';; esac
 NEED=$(pool_gate_args) || refuse 'set POOL_BASE_GATE_SPEC and POOL_PROFILE_ARGS for the verified base'
-say "  G2 profile: $POOL_PROFILE_ARGS"
+if [ "$BASE_IMG" = "$POOL_V10_ESP" ]; then
+    (cd "$PACKAGE" && awk '$2 == "./installed-check.py" || $2 == "installed-check.py" {n++} END {exit n!=1}' PACKAGE.sha256) &&
+        python3 "$PACKAGE/installed-check.py" profile "$PIANO_PERSIST_OUT" "$BASE_SHA" "$NEED" > "$ROUND/base-profile.json" ||
+        refuse 'v10-daily installed profile verification failed'
+    say "  v10-daily boot_a: $POOL_BOOT_IMAGE ${BOOT_SHA:0:16}; maintenance: ${MBOOT:-fixture}"
+else
+    say "  G2 profile: $POOL_PROFILE_ARGS"
+fi
 say "  base (installed, the rollback): $BASE_IMG ${BASE_SHA:0:16}"
 if [ "$PREFLIGHT_ONLY" = 1 ]; then say 'PREFLIGHT ONLY: every host-side pre gate passed (the battery and every device step not run)'; FINISHED=1; exit 0; fi
 abl && refuse 'the tablet is in ABL fastboot: the copies need the installed system running (boot it first)'
-battery_preflight || refuse "battery: $(tr '\n' ' ' < "$ROUND/battery.txt")"
-[ "${BATT_ABL_CHECK:-0}" = 0 ] || refuse "battery: pmset unread on macOS ($(tr '\n' ' ' < "$ROUND/battery.txt")); the copies run on macOS for up to an hour"
+battery_live || refuse "battery: $(tr '\n' ' ' < "$ROUND/battery.txt")"
 say "  battery: $(head -1 "$ROUND/battery.txt")"
 
 # == device ========================================================================================================================
@@ -293,23 +329,32 @@ for v in os systemos; do
     for g in $FILES $(cd "$a" && ls afsc-*.list 2>/dev/null); do pool_put "$a/$g" "$PR/$v/$g" || refuse "the copy of $v/$g"; done
 done
 pool_put "$PACKAGE/pool-manifest" "$PR/pool-manifest" || refuse 'the copy of pool-manifest'
+pool_put "$PACKAGE/ino-advance" "$PR/ino-advance" || refuse 'the copy of ino-advance'
 pool_put "$PACKAGE/pool-device.sh" "$PR/pool-device.sh" || refuse 'the copy of pool-device.sh'
-rssh "chmod 755 '$PR/pool-manifest'" || refuse 'chmod pool-manifest'
+rssh "chmod 755 '$PR/pool-manifest' '$PR/ino-advance'" || refuse 'chmod pool-manifest ino-advance'
 t0=$(date +%s)
 r1b() {   # T-20 v2 R1b: the live view of the old volumes on this boot = the capture (pool-live-check.py), then accept-live
-    local got want t1
+    local got want t1 f
     t1=$(date +%s)
-    rssh 'mount' > "$ROUND/live-mounts.txt" && [ -s "$ROUND/live-mounts.txt" ] || refuse 'R1b: no mount table from the tablet'
+    rssh 'sysctl -n kern.bootsessionuuid' > "$ROUND/live-boot.txt" &&
+        rssh 'mount' > "$ROUND/live-mounts.txt" && [ -s "$ROUND/live-mounts.txt" ] &&
+        [ "$(rssh 'sysctl -n kern.bootsessionuuid')" = "$(cat "$ROUND/live-boot.txt")" ] ||
+        refuse 'R1b: no same-boot mount table'
     python3 "$SELF/pool-live-check.py" list --systemos "$ARCH_systemos/expected.manifest" --os "$ARCH_os/expected.manifest" \
-        --mounts "$ROUND/live-mounts.txt" --out "$ROUND/live-paths.txt" >> "$LOG" 2>&1 || refuse 'R1b: the live list'
-    pool_put "$ROUND/live-paths.txt" "$PR/live-paths.txt" && pool_put "$ROUND/live-mounts.txt" "$PR/live-mounts.txt" || refuse 'R1b: the list copy'
+        --mounts "$ROUND/live-mounts.txt" --out "$ROUND/live-paths.txt" --lower-probe "$ROUND/live-lower-probe.txt" >> "$LOG" 2>&1 ||
+        refuse 'R1b: the live list'
+    for f in live-paths.txt live-mounts.txt live-boot.txt live-lower-probe.txt; do
+        pool_put "$ROUND/$f" "$PR/$f" || refuse "R1b: cannot stage $f"
+    done
     dev_step live '' 3600 || refuse "R1b: device step live: $(tail -1 "$ROUND/device-live.log")"
     want=$(rsudo "cat '$PR/state.env'" | sed -n 's/^live_sha256=//p' | tail -1)
     SSH_T=600 rssh "cat '$PR/live.txt'" > "$ROUND/live.txt" || refuse 'R1b: the live output fetch (user ssh)'
+    rssh "cat '$PR/live-root.txt'" > "$ROUND/live-root.txt" || refuse 'R1b: cannot fetch the root proof'
     got=$(shasum -a 256 "$ROUND/live.txt" | awk '{print $1}')
     [ -n "$want" ] && [ "$got" = "$want" ] || refuse "R1b: the fetched live output hashes to $got, the tablet's is ${want:-unread}"
     python3 "$SELF/pool-live-check.py" compare --systemos "$ARCH_systemos/expected.manifest" --os "$ARCH_os/expected.manifest" \
-        --mounts "$ROUND/live-mounts.txt" --list "$ROUND/live-paths.txt" --live "$ROUND/live.txt" --json "$ROUND/r1b.json" > "$ROUND/r1b.txt" 2>&1
+        --mounts "$ROUND/live-mounts.txt" --boot "$ROUND/live-boot.txt" --root-proof "$ROUND/live-root.txt" \
+        --list "$ROUND/live-paths.txt" --live "$ROUND/live.txt" --json "$ROUND/r1b.json" > "$ROUND/r1b.txt" 2>&1
     local rc=$?
     cat "$ROUND/r1b.txt" >> "$LOG"
     [ "$rc" = 0 ] || refuse "R1b: the live old volumes are not the capture: $(head -1 "$ROUND/r1b.txt")"
@@ -344,16 +389,11 @@ POOL_SHA=$(json "$PIANO_PERSIST_OUT/$POOL_NAME.json" 'd["sha256"]')
 
 # == esp ===========================================================================================================================
 phase esp-pre
-battery_preflight || { phase device; refuse "battery before the ESP write: $(tr '\n' ' ' < "$ROUND/battery.txt")"; }
-go_abl || { phase device; refuse 'not in ABL fastboot after the console reset (go-abl.txt)'; }
-battery=$(fb getvar battery-voltage | sed -nE 's/^(\(bootloader\) )?battery-voltage: ([0-9]{4,5})[[:space:]]*$/\2/p')
-if ! [[ "$battery" =~ ^[0-9]{4,5}$ ]] || [ "$battery" -lt 3500 ]; then
-    say "ABL battery-voltage ${battery:-unread} mV (minimum 3500): back to the installed system"
-    fb reboot > /dev/null || true
-    phase device; refuse 'ABL battery'
-fi
+battery_live || { phase device; refuse "battery before the ESP write: $(tr '\n' ' ' < "$ROUND/battery.txt")"; }
+pool_maintenance_entry install || { phase device; refuse 'maintenance entry failed (ABL or battery)'; }
 phase session
-if ! ms "$ROUND/maint-install.log" --esp "$POOL_IMG" --new-backup $MBOOT map esp-delta check $MEXIT; then
+if ! { maint_map "$ROUND/maint-map.log" --esp "$POOL_IMG" --new-backup &&
+       ms "$ROUND/maint-install.log" --esp "$POOL_IMG" esp-delta check $MEXIT; }; then
     say 'recovery hold: the maintenance session stopped (maint-install.log): read the live ESP, Data and session state under the retained lock'
     exit 3
 fi
@@ -367,7 +407,7 @@ phase gates
 REMOTE=$REMOTE-gates   # the gates' own folder on this boot (the device folder $PR stays for undo)
 create_remote || { phase recovery; say 'recovery hold: the gates folder'; exit 3; }
 p1() { [ "$(rssh "diskutil info -plist / | plutil -extract VolumeUUID raw -o - -")" = "$NEW_UUID" ]; }
-p2() { [ "$(root_os)" = "$NEW_OS" ]; }
+p2() { check_boot_roots "$NEW_OS" "$NEW_UUID" "$ROUND/pool-roots.txt"; }
 p3() {
     local r d
     r=$(rssh "df -k / | awk 'NR==2 {print \$4}'"); d=$(rssh "df -k /System/Volumes/Data | awk 'NR==2 {print \$4}'")

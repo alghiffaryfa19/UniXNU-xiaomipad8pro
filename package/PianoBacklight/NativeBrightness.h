@@ -41,6 +41,8 @@ constexpr char kNativeSync[] = "piano-backlight-sync";
 constexpr char kNativeManaged[] = "piano-backlight-managed";
 constexpr char kNativeMoved[] = "piano-backlight-moved";
 constexpr char kNativeRequested[] = "piano-backlight-native-requested";
+constexpr char kSyncGeneration[] = "piano-backlight-sync-generation";
+constexpr char kSyncGuarded[] = "piano-backlight-sync-guarded";
 constexpr uint32_t kManagedMaxS = 600;
 
 class Lease {
@@ -74,6 +76,11 @@ class NativeIntent {
     expect_ = fixed;
     expectUntil_ = nowMs + kExpectMs;
     ++syncs_;
+  }
+  void cancelSync()
+  {
+    if (expect_ >= 0) ++missed_;
+    expect_ = -1;
   }
   Kind classify(int64_t fixed, uint64_t nowMs)
   {

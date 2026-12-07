@@ -5,8 +5,8 @@
 # tree's scripts/make-macos-systemos.sh, which made it on a Linux host with linux-apfs): the SystemOS cryptex's files, the App
 # cryptex under /System/Volumes/Preboot/Cryptexes/App, the read-only firmlink targets of the OS volume's Data template (assets,
 # CoreTypes, Speech, cups, snmp) and its bulky read-only /Library parts under /System/Library/DroidVMData (the Data seed links
-# there), empty directories for the writable firmlinks and the Data mount point, cryptexd's state directories, the k27 tree's
-# boot shims (overlay/systemos-shims: fsck, mount; /sbin/mount stays reachable as mount.real), /var /etc /tmp links.
+# there), empty directories for the writable firmlinks and the Data mount point, cryptexd's state directories, the repo's
+# boot shims (tooling/k273/systemos-shims: fsck, mount; /sbin/mount stays reachable as mount.real), /var /etc /tmp links.
 # Files keep their owners, modes, flags and APFS compression (ditto --hfsCompression as root, ownership enabled on every mount).
 #
 #   sudo is used for: newfs_apfs, diskutil enableOwnership, ditto, mkdir/ln/install inside the new volume. Nothing outside OUT is
@@ -18,9 +18,8 @@
 set -euo pipefail
 OS=$1 CX=$2 APP=$3 OUT=$4 SIZE_MIB=${5:-6144}
 D=$(cd "$(dirname "$0")/../.." && pwd)
-. "$D/tooling/k27/k27-tree.sh"
-SHIMS=$PIANO_K27_TREE/overlay/systemos-shims
-[ -d "$SHIMS/sbin" ] || { echo "no $SHIMS/sbin (the k27 tree's boot shims)" >&2; exit 1; }
+SHIMS=$D/tooling/k273/systemos-shims
+for f in fsck mount; do [ -f "$SHIMS/sbin/$f" ] || { echo "missing SystemOS shim $f" >&2; exit 1; }; done
 [ -e "$OUT" ] && { echo "$OUT exists" >&2; exit 1; }
 WORK=$(mktemp -d /tmp/k273-systemos.XXXXXX)
 DISKS=()
@@ -89,7 +88,7 @@ done
 sudo mkdir -p "$M/System/Volumes/Preboot/com.apple.security.cryptexd/Cryptexes"
 sudo mkdir -p "$M/sbin"
 sudo install -m 755 -o root -g wheel "$WORK/os/sbin/mount" "$M/sbin/mount.real"
-for f in "$SHIMS"/sbin/*; do sudo install -m 755 -o root -g wheel "$f" "$M/sbin/$(basename "$f")"; done
+for f in fsck mount; do sudo install -m 755 -o root -g wheel "$SHIMS/sbin/$f" "$M/sbin/$f"; done
 sudo mkdir -p "$M/private/var" "$M/private/etc" "$M/private/tmp"
 sudo ln -s private/var "$M/var"
 sudo ln -s private/etc "$M/etc"

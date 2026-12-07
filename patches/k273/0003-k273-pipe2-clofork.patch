@@ -1,0 +1,13 @@
+diff --git a/bsd/kern/kern_descrip.c b/bsd/kern/kern_descrip.c
+--- a/bsd/kern/kern_descrip.c
++++ b/bsd/kern/kern_descrip.c
+@@ -2955,7 +2955,8 @@
+ 		goto out;
+ 
+ 	case F_GETFD:
+-		*retval = (fp->fp_flags & FP_CLOEXEC) ? FD_CLOEXEC : 0;
++		*retval = ((fp->fp_flags & FP_CLOEXEC) ? FD_CLOEXEC : 0) |
++		    ((fp->fp_flags & FP_CLOFORK) ? FD_CLOFORK : 0);
+ 		error = 0;
+ 		goto out;
+ 

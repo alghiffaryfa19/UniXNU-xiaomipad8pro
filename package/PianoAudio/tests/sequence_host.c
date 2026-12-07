@@ -84,7 +84,11 @@ static void drive(ArSeq *s, struct Dsp *d)
         if (k == d->abort_at) {ar_seq_abort(s, ArSeqErrAbort, 0); answer(d, pkt, n, rsp, 0); continue;}
         if (k == d->down_at) {ar_seq_abort(s, ArSeqErrDspDown, 1); continue;}
         const uint32_t m = answer(d, pkt, n, rsp, k == d->fail_at ? d->fail_status : 0);
-        CHECK(ar_seq_receive(s, rsp, m) != ArSeqIgnored);
+        const int received = ar_seq_receive(s, rsp, m);
+        if (d->no_handle && s->pending_opcode == AR_OP_MEM_MAP) {
+            CHECK(received == ArSeqIgnored && s->state == ArSeqWaiting);
+            ar_seq_timeout(s);
+        } else CHECK(received != ArSeqIgnored);
     }
     CHECK(0);   // never more than 100 packets
 }
@@ -301,7 +305,7 @@ static void testMapProblems(void)
     struct Dsp d = healthy();
     d.no_handle = 1;
     drive(&s, &d);
-    CHECK(s.state == ArSeqFailed && s.error == ArSeqErrAnswer && s.failed_step == 9 && s.handle == 0);
+    CHECK(s.state == ArSeqFailed && s.error == ArSeqErrTimeout && s.failed_step == 9 && s.handle == 0 && s.mapping_uncertain);
     expect_unwind(10, 9, 1);
     // a buffer the DSP cannot address (XNU's memory, above 4 GiB) is never mapped: the build fails at that step
     setup(&s);

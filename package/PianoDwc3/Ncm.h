@@ -159,6 +159,7 @@ template <class Sink> NtbResult parseNtb16(const uint8_t *b, uint32_t got, Sink 
 // What the gadget core counts for the network function (USB thread; others only read). "tx": to the host (bulk IN), "rx": from it.
 struct NetStats {
   uint32_t txNtbs, txFrames, rxNtbs, rxFrames, ntbErrors, badDatagrams, rxDrops, notifications, altChanges, zlps;
+  uint32_t txStartDrops;   // frames in an NTB with no confirmed STARTTRANSFER
   uint64_t txBytes, rxBytes;
   uint32_t ntbInSize;   // the host's NTB input size (SET_NTB_INPUT_SIZE), or kNtbMax
   uint16_t filter;      // the host's packet filter (SET_ETHERNET_PACKET_FILTER), accepted and not applied
@@ -219,7 +220,7 @@ public:
   template <class Copy> Result offer(FrameRing &ring, size_t length, bool up, bool flow, Copy &&copy)
   {
     if (length < kMinFrame || length > kMaxFrame) return Result::badLength;
-    if (!up || resetting) return Result::drop;
+    if (!up || needsReset()) return Result::drop;
     const uint32_t n = uint32_t(length);
     if (flow && !ring.fits(n)) {
       stalled = true;
@@ -238,13 +239,14 @@ public:
 
   void requestReset()
   {
-    resetting = true;
+    ++resetEpoch_;
     stalled = restart = false;
   }
 
-  void resetDone() { stalled = restart = resetting = false; }
-  bool needsReset() const { return resetting; }
-  bool needsService() const { return resetting || restart; }
+  uint64_t resetEpoch() const { return resetEpoch_; }
+  void resetDone(uint64_t epoch) { flushedEpoch_ = epoch; }
+  bool needsReset() const { return resetEpoch_ != flushedEpoch_; }
+  bool needsService() const { return needsReset() || restart; }
   bool takeRestart()
   {
     const bool pending = restart;
@@ -253,7 +255,8 @@ public:
   }
 
 private:
-  bool stalled = false, restart = false, resetting = false;
+  bool stalled = false, restart = false;
+  uint64_t resetEpoch_ = 0, flushedEpoch_ = 0;
 };
 
 }  // namespace ncm

@@ -66,7 +66,9 @@ The long run invokes the staged binary with `--onscreen --minutes 10 --width 192
 rsudo 'printf "BOOT="; /usr/sbin/sysctl -n kern.bootsessionuuid; /usr/sbin/sysctl -n machdep.piano_gpu_state; /usr/sbin/sysctl -n machdep.piano_gpu_recovery'
 ```
 
-The offline grader requires all 60 windows and the process exit receipt, unchanged boot UUID and recovery/fault/watchdog counters, and both console markers with an in-window GPU heartbeat and no hang, recovery, reset, or loss line. Every window needs matching CSV and summary counts, positive Metal GPU timestamps, and GPU frequency state. A sampled level 3 or below at the pre-run read or during the run must precede a sampled level above 3 during the run. The performance floor is **at least 30 completed frames/s and at most 40 ms completion p99 in every 10-second window**. The grader recomputes those metrics from per-frame completion timestamps and reports >50 ms stalls. `gpu_work_max_ms` gives the longest measured GPU execution in each window, computed from the CSV's GPU start and end timestamps. Read it alongside completion p99 to see whether GPU execution lengthened during a cadence stall. The grader reports whether drawable presentation timestamps were available. Record the thresholds and scene settings when comparing results. The RAM benchmark used different geometry, draw counts, and resolution.
+The offline grader requires all 60 windows and the process exit receipt, unchanged boot UUID and recovery/fault/watchdog counters, and both console markers with an in-window GPU heartbeat and no hang, recovery, reset, or loss line. Every submission window needs matching CSV and summary counts, positive Metal GPU timestamps, and GPU frequency state. A sampled level 3 or below at the pre-run read or during the run must precede a sampled level above 3 during the run.
+
+The performance floor is **at least 30 completed frames/s and at most 40 ms completion p99 in every 10-second window**. The grader globally sorts distinct positive completion timestamps and bins events by their own timestamps in the half-open measurement window. Each gap belongs to the later event, including gaps across ten-second boundaries. Completion and presentation each have p50/p95/p99/max, an inclusive histogram, counts of gaps over 20 ms and 50 ms, and an estimate of 60 Hz slots missed between observed events. That estimate excludes capture-edge gaps. The presentation series also gives the number of submitted frames without a positive timestamp. `gpu_work_max_ms` remains the longest GPU execution in the corresponding submission cohort. Record the thresholds and scene settings when comparing results. The RAM benchmark used different geometry, draw counts, and resolution.
 
 Keep the run unattended. The grader scans `console.txt` between the matching `BEGIN` and `END` markers for `PianoTouch` contact-down records and accelerator opens by Safari, Google Chrome, or `com.apple.WebKit` processes. It reports `touch_contacts` and `browser_accelerator_opens`. A process can produce multiple open records. The summary's `confound_windows` lists windows that may contain an event, using the logged accelerator-open timestamp or the surrounding GPU heartbeats for untimestamped records. If a heartbeat is missing on one side, the possible interval extends to the capture bound. `undisturbed_windows` counts windows outside those intervals. These fields locate the observed activity and leave the duration of any contention undetermined.
 
@@ -77,6 +79,20 @@ Keep the run unattended. The grader scans `console.txt` between the matching `BE
 | `2` | `VOID` (`CONFOUND`) | The capture and GPU checks are valid and the bounded console contains external interaction evidence. The grader reports any floor misses and the installed runner records `VOID` and returns 2. |
 
 Regrade a saved result locally with `python3 tooling/native/piano-metal-sustain/grade.py "$R/metal-sustain"`.
+
+### Saved PianoGpuBench CSV
+
+PianoGpuBench is maintained on its bench branch. Its live summary can count repeated presentation timestamps as frames and can
+mix GPU-end and host callback timestamps in one completion series. Use its saved `--frames-csv` output to recalculate those
+statistics from distinct events. Pass the recorded warmup, measurement duration and target display rate:
+
+```sh
+python3 tooling/native/piano-metal-sustain/grade.py --gpubench-csv frames.csv --warmup 2 --seconds 65 --fps 60
+```
+
+The report uses successful Metal completion callbacks for completion cadence and distinct positive `presentedTime` for presentation
+cadence. It counts pending and failed commands, nil drawables, skipped attempts, duplicate and out-of-window timestamps, and
+missing presentations. Use the benchmark's run receipt and hardware counters for full qualification.
 
 ## Host verification
 

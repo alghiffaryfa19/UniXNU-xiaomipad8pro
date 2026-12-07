@@ -46,6 +46,7 @@ with Night Shift routing and native panel sleep off. Display, EFI memory, batter
 - **Display pipeline and refresh.** [M2 cache clean](dpu-m2-analysis.md), [M3 modes](dpu-m3.md), [144 Hz qualification](dpu-m3-144.md),
   [144 Hz bandwidth and MM0 vote](dpu-m3-bandwidth.md), [DPU clock and DRV-2 readback](dpu-clkread.md), [120 Hz composition throughput](m120-throughput.md) and
   [drawable presentation feedback](presented-time.md); [27.3 120 Hz swap / frame-info static analysis](m120-swap-frameinfo-analysis.md) (both fix-image gates HOLD).
+- **Direct scanout.** [B1 fullscreen and two-plane design](dpu-direct-scanout-design.md) and the installed `detach-diag` gate.
 - **Display colour and power.** [M4 Night Shift PCC](dpu-m4-pcc-colour.md) and [M5 panel sleep and wake](dpu-m5-analysis.md).
 - **Storage and memory.** [Data concurrency and durability](data-store-m4-m5.md), [APFS write-back eligibility](m5-apfs.md),
   [RAM16G GPU memory](ram-extra.md), [GPU tier workload and crash analysis](ram16g-tier-crash.md) and [RAM16G ownership proof](ram16g-owners.md).
@@ -55,8 +56,11 @@ with Night Shift routing and native panel sleep off. Display, EFI memory, batter
   [E1 720p/1080p scaling and Apple 27.3 E2 contract analysis](video-encode-e2-analysis.md)
   (E1 30 fps RAM observe ready; E2 implementation image HOLD), and [4K VideoToolbox qualification](video-4k-qualification.md).
 - **Networking and USB.** [Wi-Fi menu](wifi-menu.md), [Wi-Fi toggle and rejoin](wifi-toggle-rejoin.md),
-  [WCN7860 Wi-Fi / Bluetooth coexistence](wifi-bt-coex.md), [USB debug network TX flow control](usb-net-reset.md)
+  [WCN7860 Wi-Fi / Bluetooth coexistence](wifi-bt-coex.md), [B9 A2DP / HFP / SCO analysis](bluetooth-audio-analysis.md),
+  [USB debug network TX flow control](usb-net-reset.md)
   and [USB host2 integration and Phase U qualification](usb-host2-qualification.md).
+- **Background services.** [BTM1 27.3 background-item notification analysis](btm-background-items-analysis.md)
+  (host analysis only; fix-image gate HOLD).
 - **Sensors and power.** [Auto-rotate](auto-rotate.md), [charging over the buck path](charging-buck-session.md),
   [charging compared with stock Android](charging-android-parity.md),
   [Android-reference brightness and CPU ceiling](android-reference-controls.md), [PMK8550 power-on history](pon-history.md) and

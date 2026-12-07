@@ -10,13 +10,12 @@
 //              survives (the Mac sees a device that does not answer while frozen and gets the backlog after the wake). The core's
 //              interrupt is masked at its source (GEVNTSIZ) and the thread goes on polling until the freeze: no USB event can end a
 //              suspend.
-//     quiesce  otherwise (no host, or piano-sleep-usb=0): a soft disconnect (RUN_STOP off: the Mac sees a detach; a cable plugged
-//              in while suspended is not enumerated half-way), the endpoints and the address forgotten, the interrupt masked; the
-//              thread stops touching the core.
+//     quiesce  otherwise (no host, or piano-sleep-usb=0): mask events, retire active transfers and clear RUN_STOP. The Mac sees a
+//              detach. The thread acknowledges pending events and parks until wake.
 //   off before the takeover finished (piano-usb-delay): nothing to do; the takeover waits for the wake.
 //   on: the glue's clocks are read first (GCC: the GDSC on, the master and AXI branches running). Off: the core is not touched
 //     again this boot (stuck; logged). On: keep -> the passes as before (the interrupt unmasked by the next wait); quiesce -> the
-//     events drained, the device side set up again, RUN_STOP on (the Mac enumerates afresh); and the QSCRATCH writes recorded
+//     device side set up again (with a DWC_usb31/32 soft reset), RUN_STOP on (the Mac enumerates afresh), and QSCRATCH writes recorded
 //     while asleep are applied, the last value per register, in the order first asked.
 //   QSCRATCH: a write goes to the glue only while awake with the glue clocked; otherwise it is recorded.
 #pragma once

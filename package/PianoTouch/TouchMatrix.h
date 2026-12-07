@@ -248,8 +248,8 @@ inline void toPanel(const Matrix &m, const Point &p, int32_t *x, int32_t *y)
     return;
   }
   int64_t u = p.x * kPanelW / (int64_t(m.cols) * 1024), v = p.y * kPanelH / (int64_t(m.rows) * 1024);
-  if (m.cfg.flipX) u = kPanelW - u;
-  if (m.cfg.flipY) v = kPanelH - v;
+  if (m.cfg.flipX) u = kPanelW - 1 - u;
+  if (m.cfg.flipY) v = kPanelH - 1 - v;
   *x = clampTo(u, kPanelW);
   *y = clampTo(v, kPanelH);
 }
@@ -259,12 +259,12 @@ inline void toPanel(const Matrix &m, const Point &p, int32_t *x, int32_t *y)
 inline Feed matrixFeed(Matrix &m, const uint8_t *p, uint32_t len)
 {
   using namespace detail;
-  if (len < 64) { ++m.skipped; return Feed::skipped; }
+  if (len < kPacketHeaderBytes) { ++m.skipped; return Feed::skipped; }
   if (packetChecksum(p, len) <= 0) { ++m.badChecksum; return Feed::badChecksum; }
   const uint32_t coveredEnd = 20 + le32(p + 8) * 4;   // bounded by len in packetChecksum
-  if (coveredEnd < 64) { ++m.skipped; return Feed::skipped; }
+  if (coveredEnd < kPacketHeaderBytes) { ++m.skipped; return Feed::skipped; }
   const uint32_t type = p[56], cols = p[48], rows = p[49], nodes = rows * cols;
-  if (!nodes || nodes > kMaxNodes || 64 + nodes * 2 > coveredEnd) { ++m.skipped; return Feed::skipped; }
+  if (!nodes || nodes > kMaxNodes || kPacketHeaderBytes + nodes * 2 > coveredEnd) { ++m.skipped; return Feed::skipped; }
   m.lastFrameNo = le16(p + 28);
   if (m.refType < 0) {
     if (type == 6 || type == 7 || type == 9 || type == 0x1d) return Feed::learning;

@@ -89,6 +89,7 @@ struct Gesture {
   unsigned frames1 = 0, candFrames = 0;
   int32_t landX = 0, landY = 0, anchorX = 0, anchorY = 0;
   uint64_t downMs = 0;
+  uint64_t lastMs = 0;
   bool pending = false;                    // one finger past slopPx, the drag not started yet (dragDelayMs)
   uint64_t pendingMs = 0;
   int32_t maxDev = 0;                      // one finger's farthest distance from its landing (the tap's note)
@@ -251,6 +252,8 @@ inline void gestureUpdate(Gesture &g, const GestureContact *all, unsigned count,
 {
   using namespace detail;
   o.n = o.noteCount = 0;
+  if (now < g.lastMs) return;
+  g.lastMs = now;
   GestureContact v[kMaxTracks];
   unsigned nv = 0;
   bool palmFollowed = false;
@@ -460,6 +463,9 @@ inline void gestureCancel(Gesture &g, GestureOut &o, uint64_t now)
 {
   using namespace detail;
   o.n = o.noteCount = 0;
+  if (now < g.lastMs) now = g.lastMs;
+  g.lastMs = now;
+  g.haveTap = false;
   const GestureMode was = g.mode;
   g.mode = GestureMode::idle;
   g.cand = 0;

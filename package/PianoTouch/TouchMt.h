@@ -81,7 +81,7 @@ struct MtRouter {
   uint8_t ids[kMtMaxFingers] = {};       // their tracker IDs
   MtFinger last[kMtMaxFingers] = {};     // what was sent for them
   int32_t ax = 0, ay = 0;                // the middle at the start (desktop pixels)
-  uint64_t downMs = 0;
+  uint64_t downMs = 0, lastMs = 0;
   uint8_t tapA = 0, tapB = 0;
   int32_t d0 = 0, maxTravel = 0, maxSpread = 0;
   bool tapPossible = false;
@@ -160,7 +160,8 @@ inline void mtUpdate(MtRouter &r, const Gesture &g, const GestureContact *all, u
 {
   using namespace detail;
   o = MtOut();
-  if (!r.cfg.enabled) return;
+  if (!r.cfg.enabled || now < r.lastMs) return;
+  r.lastMs = now;
   const GestureContact *v[kMaxTracks];
   unsigned nv = 0, visible = 0;
   bool palmFollowed = false, palmCounted = false;
@@ -340,6 +341,8 @@ inline void mtUpdate(MtRouter &r, const Gesture &g, const GestureContact *all, u
 inline void mtCancel(MtRouter &r, uint64_t now, MtOut &o)
 {
   o = MtOut();
+  if (now < r.lastMs) now = r.lastMs;
+  r.lastMs = now;
   if (r.mode == MtMode::multi) {
     o.claimed = true;
     detail::mtEnd(r, o, now, MtMode::idle);

@@ -3,6 +3,7 @@
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
+#include "../include/PianoDpDisplay.h"
 #include "DpPort.h"
 
 namespace pianodp {
@@ -84,9 +85,15 @@ struct EdidInfo {
   // Four base DTDs, up to six per extension, and one entry per supported VIC.
   static constexpr size_t kMaxModes = 4 + (kEdidMaxBlocks - 1) * 6 + 8;
   char manufacturer[4]{};
-  uint16_t productCode = 0;
+  uint16_t vendorCode = 0, productCode = 0, year = 0;
+  uint32_t serial = 0;
+  uint8_t week = 0;
+  pianodpd::Sink::Name name;
   uint16_t widthMm = 0, heightMm = 0;  // both zero when the base block gives only an aspect ratio or no size
   uint8_t extensionCount = 0;
+  bool digitalInput = false;
+  bool basicAudio = false, audioDataBlock = false;
+  bool underscan = false, ycbcr444 = false, ycbcr422 = false;
   size_t modeCount = 0;
   EdidMode modes[kMaxModes]{};  // modes[0] is the required base preferred timing
   uint32_t vicBits[8]{};        // includes advertised SVDs outside the model's timing table
@@ -94,6 +101,7 @@ struct EdidInfo {
   uint8_t hdmiVicBits = 0;     // HDMI VICs 1–4 from the HDMI VSDB
   EdidTile tile{};
 
+  constexpr bool hasAudio() const { return basicAudio || audioDataBlock; }
   constexpr bool hasVic(uint8_t vic) const { return (vicBits[vic / 32] >> (vic % 32)) & 1; }
   constexpr bool nativeVic(uint8_t vic) const
   {
@@ -170,12 +178,19 @@ constexpr DpTiming vicTiming(uint8_t vic)
   }
 }
 
+constexpr bool ctaSvdIsNative(uint8_t svd) { return svd >= 129 && svd <= 192; }
+
+constexpr uint8_t ctaVic(uint8_t svd)
+{
+  if (svd == 128 || svd >= 254) return 0;
+  return ctaSvdIsNative(svd) ? uint8_t(svd & 0x7f) : svd;
+}
+
 inline EdidStatus appendSvd(EdidInfo &info, uint8_t svd)
 {
-  const bool native = svd >= 129 && svd <= 192;
-  const uint8_t vic = native ? uint8_t(svd & 0x7f) : svd;
-  if (vic == 0 || vic == 128 || vic >= 254) return EdidStatus::BadExtension;
-  if (native) info.nativeVicBits |= uint64_t{1} << (vic - 1);
+  const uint8_t vic = ctaVic(svd);
+  if (!vic) return EdidStatus::BadExtension;
+  if (ctaSvdIsNative(svd)) info.nativeVicBits |= uint64_t{1} << (vic - 1);
   if (info.hasVic(vic)) return EdidStatus::Ok;
   info.vicBits[vic / 32] |= uint32_t{1} << (vic % 32);
   const DpTiming timing = vicTiming(vic);
@@ -218,6 +233,10 @@ inline EdidStatus parseCta(EdidInfo &info, const uint8_t *block)
   const unsigned revision = block[1];
   const size_t start = block[2];
   if (!revision || revision > 3 || (revision == 1 && block[3])) return EdidStatus::BadExtension;
+  info.underscan |= bool(block[3] & 0x80);
+  info.basicAudio |= bool(block[3] & 0x40);
+  info.ycbcr444 |= bool(block[3] & 0x20);
+  info.ycbcr422 |= bool(block[3] & 0x10);
   if (!start) return allZero(block + 4, end - 4) ? EdidStatus::Ok : EdidStatus::BadExtension;
   if (start < 4 || start > end) return EdidStatus::BadExtension;
 
@@ -240,7 +259,10 @@ inline EdidStatus parseCta(EdidInfo &info, const uint8_t *block)
     const size_t length = header & 31;
     const unsigned tag = header >> 5;
     if (!length || length > start - offset || !tag) return EdidStatus::BadExtension;
-    if (tag == 2) {
+    if (tag == 1) {
+      if (length % 3) return EdidStatus::BadExtension;
+      info.audioDataBlock = true;
+    } else if (tag == 2) {
       for (size_t i = 0; i < length; ++i) {
         const EdidStatus status = appendSvd(info, block[offset + i]);
         if (status != EdidStatus::Ok) return status;
@@ -248,6 +270,10 @@ inline EdidStatus parseCta(EdidInfo &info, const uint8_t *block)
     } else if (tag == 3) {
       const EdidStatus status = parseHdmiVsdb(info, block + offset, length);
       if (status != EdidStatus::Ok) return status;
+    } else if (tag == 7 && block[offset] == 0x0e) {
+      // YCbCr 4:2:0-only SVDs are ineligible for the RGB8 mode list.
+      for (size_t i = 1; i < length; ++i)
+        if (!ctaVic(block[offset + i])) return EdidStatus::BadExtension;
     }
     offset += length;
   }
@@ -334,7 +360,7 @@ inline EdidStatus parseEdid(const uint8_t *bytes, size_t length, EdidInfo &info)
   if (!edidHeaderOk(bytes)) return EdidStatus::BadHeader;
   for (size_t offset = 0; offset < length; offset += kEdidBlockBytes)
     if (!edidChecksumOk(bytes + offset)) return EdidStatus::BadChecksum;
-  if (bytes[18] != 1 || bytes[19] != 4) return EdidStatus::UnsupportedVersion;
+  if (bytes[18] != 1 || (bytes[19] != 3 && bytes[19] != 4)) return EdidStatus::UnsupportedVersion;
 
   EdidInfo parsed;
   const unsigned pnp = (unsigned(bytes[8]) << 8) | bytes[9];
@@ -344,7 +370,13 @@ inline EdidStatus parseEdid(const uint8_t *bytes, size_t length, EdidInfo &info)
     if (!letter || letter > 26) return EdidStatus::BadManufacturer;
     parsed.manufacturer[i] = char('A' + letter - 1);
   }
+  parsed.vendorCode = uint16_t(pnp);
+  parsed.serial = uint32_t(bytes[12]) | uint32_t(bytes[13]) << 8 |
+                  uint32_t(bytes[14]) << 16 | uint32_t(bytes[15]) << 24;
+  parsed.week = bytes[16];
+  parsed.year = 1990 + bytes[17];
   parsed.productCode = le16(bytes + 10);
+  parsed.digitalInput = bytes[20] & 0x80;
   if (bytes[21] && bytes[22]) {
     parsed.widthMm = uint16_t(bytes[21] * 10);
     parsed.heightMm = uint16_t(bytes[22] * 10);
@@ -352,7 +384,16 @@ inline EdidStatus parseEdid(const uint8_t *bytes, size_t length, EdidInfo &info)
   parsed.extensionCount = bytes[126];
   for (size_t i = 0; i < 4; ++i) {
     const uint8_t *descriptor = bytes + 54 + i * kDescriptorBytes;
-    if (i && isDisplayDescriptor(descriptor)) continue;
+    if (i && isDisplayDescriptor(descriptor)) {
+      if (descriptor[3] == 0xfc) {
+        unsigned n = 0;
+        for (; n < 13 && descriptor[5 + n] >= 0x20 && descriptor[5 + n] <= 0x7e; ++n)
+          parsed.name.text[n] = char(descriptor[5 + n]);
+        while (n && parsed.name.text[n - 1] == ' ') --n;
+        parsed.name.text[n] = 0;
+      }
+      continue;
+    }
     const EdidStatus status = appendDtd(parsed, descriptor);
     if (status != EdidStatus::Ok) return status;
   }

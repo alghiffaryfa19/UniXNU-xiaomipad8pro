@@ -399,8 +399,8 @@ class Scripts(unittest.TestCase):
                               'piano-uefi': 'piano-uefi-UniXNU-piano'}
         for name, checkout in expected_checkouts.items():
             self.assertIn(f'would fetch {name} -> {research / checkout} @ {pins[name]["commit"][:10]}', got.stdout)
-        self.assertIn(f'would fetch the k27 tree -> {research / "k27-tree"} @ '
-                      f'{pins["k27"]["commit"][:10]} + {pins["k27"]["patches"]}', got.stdout)
+        self.assertNotIn('k27', pins)
+        self.assertNotIn('macOS-DroidVM', got.stdout)
 
 
 if __name__ == '__main__':

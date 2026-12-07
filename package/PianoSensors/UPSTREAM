@@ -7,7 +7,6 @@ the same text as UniXNU-sheng's). Host-tested there only ("nothing here has met 
 sources (qualcomm/sensinghub, qualcomm/fastrpc), Linux and hexagonrpc read for facts only. drivers/PaganiSensors/:
   Taken unchanged (sha256 of the copies here = of the originals):
     SensorsPb.c      fb20086114de8fb2c48399c2082f2f1f3d65cc5640d9129baff15146490f7dda   SensorsPb.h      a3b60ae40dc924efad16e0b461809b61fd96f3b2beb07488b6918b44e0231a8e
-    SensorsSsc.c     0e7e2e60532463fcdfa9b37fa194f8e4ad76ca3964c0c2e38d726f82b7c8fd47   SensorsSsc.h     7dc21d2824c2f0dcbb531133769dfe7d1b8d4301369a5ab9c5527b9c70abddef
     SensorsPack.c    92359204eafd700e1110ccd6864bbecb389f153fa59b222e37ba29e278ab7964   SensorsPack.h    5bb9342cadb2b2873573ab9b15e34534f2a9e8fa8ee95d7a7f0cd4e949583553
     SensorsFixed.c   dba273ef2b9bc3fb8e01089612e7800bedcf5a75bd77dd36353db748915b8d15   SensorsFixed.h   81d537c44e495d09aab63e01a949908de191f8ab2582591116137ad8cd7e2f2d
     SensorsOrient.c  6f65dd1610942d138632388099aadfe59a0de5d46858dbc966530f18a02ca66f   SensorsOrient.h  bf9103d67dab911350cffbbb4be5f214357f546ec2e220173f013a977f72079c
@@ -18,6 +17,9 @@ sources (qualcomm/sensinghub, qualcomm/fastrpc), Linux and hexagonrpc read for f
   Their comments still speak of the 13T and iOS (units, context bank 4, the RAM Data seed); piano's values are SensorsPolicy.h's and
   sensors.md's, passed through SsrConfig / SnsConfig, not edited into these files.
   Derived:
+    SensorsSsc.c (0e7e2e60532463fcdfa9b37fa194f8e4ad76ca3964c0c2e38d726f82b7c8fd47) and SensorsSsc.h
+      (7dc21d2824c2f0dcbb531133769dfe7d1b8d4301369a5ab9c5527b9c70abddef): the opt-in B3 stream path adds strict SNS event
+      envelope validation using Qualcomm's sns_client.proto schema.
     SensorsRpc.c (ea11dc684c4196c860a07f0d44a2af9d7f832682cc01d43e0ea4106ce95e1def) and SensorsRpc.h
       (b8bf81c2a885182e9e73c815d35f00d4913bcd198dbd5720b04edaac79d5274d): one op added at the end of SsrOps, admit(), asked once for
       each call of the DSP before it is served (0: answered at once with SSR_EUNSUPPORTED and no out buffers), and a declined counter at
@@ -48,8 +50,8 @@ sources (qualcomm/sensinghub, qualcomm/fastrpc), Linux and hexagonrpc read for f
     SensorsHid.c, PaganiSensors*.cpp: iOS only.
 
 This repository's own packages, copied because their owners do not change them for this one:
-  package/PianoPower/FatVolume.c (sha256 a078920a1da5b073dad36817838cda66c7b1176399db48fb904776a5bd271932) and FatVolume.h
-    (sha256 7e4107f10c6a157ac167575a4ac7c02cfdfc678d8077717490e015fffa85bf45) -> FatVolume.c / FatVolume.h: byte for byte but for their
+  package/PianoPower/FatVolume.c (sha256 8d12366e7fd3988a1c3c6ff08643e1bea8fc9197af4f1ec9cd4842da0e244d8f) and FatVolume.h
+    (sha256 a9f3dd267cd020c2473b1b81ad0dad9f3c872d892f75034aad40199067c57dfe) -> FatVolume.c / FatVolume.h: byte for byte but for their
     first lines (the SPDX line kept, a provenance comment added), as PianoWifi's copies; tooling/k27/build-native-piano-sensors.sh fails
     when they drift.
   package/PianoDwc3/SmmuStream.h (sha256 8f566938f259730d15407aa2d84abb3f6ec3b06c7bf3dabaef78c7e7fbb930a3) -> SmmuStream.h: the namespace
@@ -63,6 +65,14 @@ the light curve, the rotation policy), SensorsClient.c/.h (level 3's SNS client:
 streams), SensorsLoad.c/.h (the pack from the ESP), SensorsAddon.c/.h and tools/sensor_addon.py (the pack carried by a RAM test
 image), tests/piano.c, tests/bringup.c, tests/streams.c, tests/load.c and tests/addon.c (their tests and the independent cross-checks),
 tests/qrtr_frame.h, tests/run-host-tests.py.
+
+2026-11-28 offline B3 extras: SensorsExtra.c/.h and tests/sensors_extra_host.cpp are original clean-room code using only the
+wire facts already recorded in SensorsSsc.h (sns_std_sensor_event, sns_proximity_event, sns_client_request_msg) and the existing
+BSD wire/fixed-point primitives. Android sensor-list and ROM registry group names establish LSM6DSO, QMC630x/QMC6308-profile,
+STK3BCx and SIP1328 identity facts; no per-unit data is included. macOS 27.3 cache inspection supplies consumer-path facts only,
+never implementation or binary bytes. No Linux driver implementation or Apple implementation was copied. The later B3 runtime
+path uses these helpers for opt-in mag and proximity sampling, including the recurrent proximity event defined in Qualcomm's
+sns_proximity.proto. Gyroscope decoding remains a host-test path.
 
 UniXNU's boot addon, as a format only (no code taken): the container layout of UniXNU's scripts/make-gpu-addon.py ("NGPUADD2", the
 count, the total, per file its path, mode, size, compressed size, the path and the zlib stream padded to 8 bytes) and DarwinBoot's
@@ -83,3 +93,9 @@ Shared FAT refresh (2026-11-17): UniXNU-piano commit 8f4ce8914c0b,
   package/PianoPower/FatVolume.{c,h}, BSD-2-Clause-Patent. The optional bounded
   prefix API is used by Bluetooth only; default strict mounts are unchanged.
   Local copies retain the existing byte-for-byte owner integrity checks.
+
+Phase 4 resynchronizes the local FatVolume copies with package/PianoPower.
+BSD-2-Clause-Patent notice and provenance comments are retained. Source
+digests before the local provenance lines are inserted:
+  FatVolume.c 8d12366e7fd3988a1c3c6ff08643e1bea8fc9197af4f1ec9cd4842da0e244d8f
+  FatVolume.h a9f3dd267cd020c2473b1b81ad0dad9f3c872d892f75034aad40199067c57dfe

@@ -10,10 +10,12 @@
 namespace pianousbhost {
 struct AppleDmaReadback {
   uint64_t dcbaap, crcr, erstba, erdp;
-  const char *failure() const
+  uint32_t slots, segments;
+  const char *failure(const Xhci &x) const
   {
-    if (!identityRange(dcbaap & ~0x3full, 64)) return "apple-dma-dcbaap";
-    if (!identityRange(erstba & ~0x3full, 16)) return "apple-dma-erstba";
+    if (!slots || slots > x.maxSlots || !identityRange(dcbaap & ~0x3full, uint64_t(slots + 1) * 8)) return "apple-dma-dcbaap";
+    if (!segments || segments > hcsErstMax(x.cap[2]) || !identityRange(erstba & ~0x3full, uint64_t(segments) * 16))
+      return "apple-dma-erstba";
     if (!identityRange(erdp & ~0xfull, 16)) return "apple-dma-erdp";
     return nullptr;
   }
@@ -22,6 +24,7 @@ template <class Hal> AppleDmaReadback appleDmaReadback(Hal &h, const Xhci &x)
 {
   const XhciAt at = xhciAt(x);
   return {rd64(h, at.op + kOpDcbaap), rd64(h, at.op + kOpCrcr),
-          rd64(h, at.rt + kRtIr0 + kIrErstba), rd64(h, at.rt + kRtIr0 + kIrErdp)};
+          rd64(h, at.rt + kRtIr0 + kIrErstba), rd64(h, at.rt + kRtIr0 + kIrErdp),
+          h.rd(at.op + kOpConfig) & 0xffu, h.rd(at.rt + kRtIr0 + kIrErstsz) & 0xffffu};
 }
 }  // namespace pianousbhost

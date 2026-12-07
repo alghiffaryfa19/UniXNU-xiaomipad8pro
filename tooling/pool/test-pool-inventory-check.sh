@@ -31,6 +31,23 @@ POOL_SIP_ENABLED_OK=1 bash "$C" "$T/r2" "$T/a-os" "$T/a-sys" > "$T/out" 2>&1; [ 
 mk "$T/r2b"; printf 'System Integrity Protection status: unknown (Custom Configuration).\n\tFilesystem Protections: enabled\n' > "$T/r2b/csr.txt"; run "$T/r2b"; [ $? = 1 ] && grep -q '^FAIL R2' "$T/out"; check $? 'R2: a custom configuration with filesystem protections on'
 mk "$T/r3"; printf '    APFS Container Reference:     disk3\n        Volume UUID:               AAAAAAAA-0000-0000-0000-000000000000\n' > "$T/r3/apfs-list.txt"; run "$T/r3"; [ $? = 1 ] && grep -q '^FAIL R3' "$T/out"; check $? 'R3: the Data volume not in the APFS list'
 mk "$T/r3b"; printf '    APFS Container Reference:     disk3\n        Volume UUID:               %s\n        FileVault:                 Yes (Unlocked)\n' "$POOL_DATA_UUID" > "$T/r3b/apfs-list.txt"; run "$T/r3b"; [ $? = 1 ] && grep -q '^FAIL R3' "$T/out"; check $? 'R3: FileVault on the Data container'
+mk "$T/header"
+printf 'APFS Containers (2 found)\n|\n+-- Container disk3\n|   APFS Container Reference: disk3\n|   +-> Volume disk3s1 %s\n|       FileVault: No\n+-- Container disk5\n    APFS Container Reference: disk5\n    +-> Volume disk5s1 AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE\n        Sealed: Yes\n' \
+    "$POOL_DATA_UUID" > "$T/header/apfs-list.txt"
+run "$T/header"; [ $? = 0 ] && grep -q '^PASS R3 .* disk3 ' "$T/out"; check $? 'R3: 27.3 UUID header and separate container boundaries'
+printf '        Volume UUID: %s\nRC=1\n' "$POOL_DATA_UUID" >> "$T/header/apfs-list.txt"
+run "$T/header"; [ $? = 2 ] && grep -q '^VOID R3 .*failed list' "$T/out"; check $? 'R3: reported text command failure stays VOID'
+python3 - "$T/header/apfs.plist" "$POOL_DATA_UUID" <<'PY'
+import plistlib, sys
+from pathlib import Path
+data = dict(Containers=[dict(ContainerReference='disk3', Fusion=False, PhysicalStores=[{}],
+                             Volumes=[dict(APFSVolumeUUID=sys.argv[2], FileVault=False)])])
+Path(sys.argv[1]).write_bytes(plistlib.dumps(data, fmt=plistlib.FMT_BINARY))
+PY
+run "$T/header"; [ $? = 0 ] && grep -q '^PASS R3' "$T/out"; check $? 'R3: binary plist takes precedence over the text'
+printf 'broken plist\n' > "$T/header/apfs.plist"
+cp "$T/pass/apfs-list.txt" "$T/header/apfs-list.txt"
+run "$T/header"; [ $? = 2 ] && grep -q '^VOID R3' "$T/out"; check $? 'R3: malformed plist stays VOID with valid fallback text present'
 mk "$T/r4"; echo '   Container Free Space:      29.9 GB (29900000000 Bytes)' > "$T/r4/info-data.txt"; run "$T/r4"; [ $? = 1 ] && grep -q '^FAIL R4' "$T/out"; check $? 'R4: 29.9 GB free, below 30 GB'
 mk "$T/v1"; rm "$T/v1/window-sha-systemos.txt"; run "$T/v1"; [ $? = 2 ] && grep -q 'INVENTORY CHECK VOID' "$T/out"; check $? 'VOID: a file missing'
 mk "$T/v2"; printf 'x\nINVENTORY FATAL at step probe: ssh\n' > "$T/v2/RESULT.txt"; run "$T/v2"; [ $? = 2 ]; check $? 'VOID: a stopped inventory (FATAL, no DONE)'

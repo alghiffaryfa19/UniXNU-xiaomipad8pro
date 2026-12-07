@@ -12,4 +12,5 @@ xcrun clang++ -std=c++17 -arch arm64 -mmacosx-version-min=15.0 -O2 -Wall -Wextra
 codesign -f -s - "$O"
 "$O" --self-test "$D/package/PianoVideo/tests/fixtures/v6"
 "$O" --self-test-public-only "$D/package/PianoVideo/tests/fixtures/v6"
+"$O" --self-test-hevc "$D/package/PianoVideo/tests/fixtures/hevc-mixed"
 printf 'Built %s\n' "$O"

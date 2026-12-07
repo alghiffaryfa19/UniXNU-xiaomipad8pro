@@ -16,11 +16,11 @@ static void sink(void *,uint8_t cause,uint64_t detail) {gSinkCause=cause;gSinkDe
 
 static A830PowerState gPower;
 
-static void boot(const A830PowerConfig &config,bool withSink=true)
+static void boot(const A830PowerConfig &config,bool withSink=true,const A830PowerOps &ops=gPowerOps)
 {
     resetAll();
     gSinkCause=gSinkCalls=0;gSinkDetail=0;
-    CHECK(gPower.init(config,gIo,gPowerEnv,gPowerOps)==kIOReturnSuccess);
+    CHECK(gPower.init(config,gIo,gPowerEnv,ops)==kIOReturnSuccess);
     if(withSink)gPower.setFaultSink(sink,nullptr);
     else gPower.setFaultSink(nullptr,nullptr);
     gPower.start(2,2);
@@ -173,6 +173,29 @@ static void testAhbTimeout()
     for(uint32_t control=A8XX_CX_MISC_CX_AHB_AON_CNTL;control<=A8XX_CX_MISC_CX_AHB_HOST_CNTL;++control)
         CHECK(gHw.writeAt(A830PowerWinCxMisc,X(control),A830_CX_AHB_CNTL_VALUE,before)>=0);
     CHECK(X(A8XX_CX_MISC_CX_AHB_AON_CNTL)==0x40 && X(A8XX_CX_MISC_CX_AHB_HOST_CNTL)==0x50);
+}
+
+static void testLlccSlumber()
+{
+    A830PowerOps ops=gPowerOps;
+    ops.releaseLlcc=[](void *) {
+        CHECK(gOps.count("rsccSleep")==1 && !gOps.count("cxPowerOff"));
+        const uint32_t ack=G(A8XX_GBIF_HALT_ACK);
+        CHECK(gHw.readAny(A830PowerWinGpu,ack) && !gHw.at(A830PowerWinGpu,G(A8XX_GBIF_HALT)));
+        return gOps.hit("releaseLlcc");
+    };
+    for(auto mode:{A830SlumberCxKeep,A830SlumberFull}) {
+        A830PowerConfig config=full();config.slumber=mode;
+        boot(config,true,ops);
+        CHECK(gPower.enterSlumber(mode)==kIOReturnSuccess && gOps.count("releaseLlcc")==1);
+        boot(config,true,ops);
+        gHw.gbifAck=false;
+        CHECK(gPower.enterSlumber(mode)==kIOReturnTimeout && !gOps.count("releaseLlcc"));
+    }
+    boot(full(),true,ops);
+    gOps.fail["releaseLlcc"]=kIOReturnIOError;
+    CHECK(gPower.enterSlumber(A830SlumberFull)==kIOReturnIOError && gPower.phase()==A830PowerRecovering &&
+          !gOps.count("cxPowerOff") && gPower.stats().lastStep==A830SlumberStepGbif);
 }
 
 static void testTouchPrewake()
@@ -554,6 +577,7 @@ int main()
     testP0();
     testSlumberSequence();
     testCxStillOnAndKeep();
+    testLlccSlumber();
     testAhbTimeout();
     testTouchPrewake();
     testAborts();

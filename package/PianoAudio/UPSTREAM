@@ -109,8 +109,8 @@ New code, from facts: AudioSession.{h,c} (the levels as one state machine), Audi
   tests/session_host.c, amps_host.c, preset_host.c, synthetic_fsm.h (a made-up container: no vendor data).
 
 UniXNU-piano (this repository), BSD-2-Clause-Patent, copied byte for byte but for their provenance lines (the build script checks it):
-  package/PianoPower/FatVolume.c (sha256 a078920a1da5b073dad36817838cda66c7b1176399db48fb904776a5bd271932) and FatVolume.h (sha256
-    7e4107f10c6a157ac167575a4ac7c02cfdfc678d8077717490e015fffa85bf45): FatVolume.{c,h}.
+  package/PianoPower/FatVolume.c (sha256 8d12366e7fd3988a1c3c6ff08643e1bea8fc9197af4f1ec9cd4842da0e244d8f) and FatVolume.h (sha256
+    a9f3dd267cd020c2473b1b81ad0dad9f3c872d892f75034aad40199067c57dfe): FatVolume.{c,h}.
   package/PianoDwc3/SmmuStream.h (sha256 8f566938f259730d15407aa2d84abb3f6ec3b06c7bf3dabaef78c7e7fbb930a3): SmmuStream.h, the
     namespace changed.
   package/PianoKeyboard/BitI2c.h (sha256 c63c87803997d89a4a09be877d7f04712e5d02e3d00bae30f41bb288beb76767): BitI2c.h, the namespace and
@@ -200,3 +200,9 @@ New code, from facts: AudioSpkProt.{h,c}, the protection paths of AudioLive.c, t
 Specifications only (BSD-3-Clause-Clear, read as a specification, no code copied): the AudioReach graph services and SPF API
   (github.com/AudioReach, args: acdb file format, apm_api.h / apm_module_api.h / apm_container_api.h / apm_memmap_api.h): the
   out-of-band command header, APM_CMD_GET_CFG and its response, the container and control-link properties, the ACDB chunks.
+
+Phase 4 resynchronizes the local FatVolume copies with package/PianoPower.
+BSD-2-Clause-Patent notice and provenance comments are retained. Source
+digests before the local provenance lines are inserted:
+  FatVolume.c 8d12366e7fd3988a1c3c6ff08643e1bea8fc9197af4f1ec9cd4842da0e244d8f
+  FatVolume.h a9f3dd267cd020c2473b1b81ad0dad9f3c872d892f75034aad40199067c57dfe

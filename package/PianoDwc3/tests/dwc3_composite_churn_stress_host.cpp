@@ -7,6 +7,7 @@
 #include "UsbHandoff.h"
 #include "UsbSleep.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdlib>
 #include <string_view>
@@ -51,8 +52,8 @@ struct CompositeHal : FakeHal {
   FrameRing frames{txFrames.data(), uint32_t(txFrames.size())};
   TxGate gate;
 
-  // Controller-side accounting. A retired descriptor may still have its HWO bit
-  // set after ENDTRANSFER, but the resource must no longer reference the slot.
+  // Controller-side accounting. Neither the resource nor its TRBs can be
+  // owned by the controller after a confirmed teardown.
   struct Transfers { unsigned started = 0, completed = 0, ended = 0; };
   std::array<Transfers, kPhys> transfers{};
 
@@ -85,6 +86,10 @@ struct CompositeHal : FakeHal {
       CHECK(eps[phys].active == expected);
       CHECK(t.started == t.completed + t.ended + unsigned(expected));
       if (expected) checkDma(phys);
+      else {
+        const auto *slot = reinterpret_cast<const uint32_t *>(mem.data() + Layout::kTrbs + 32 * phys);
+        CHECK(!(slot[3] & TRB_HWO) && !(slot[7] & TRB_HWO));
+      }
     }
   }
 
@@ -144,9 +149,13 @@ struct CompositeHal : FakeHal {
   }
   void lineState(unsigned port, uint16_t state)
   {
-    if ((state & 1) && !(lines[port] & 1)) {
+    if (!(state & 1) || !(lines[port] & 1)) {
       auto &ring = port == kPortConsole ? console.ring : port == kPortPipe ? pipeIn.ring : hidIn.ring;
-      ring.head = ring.tail;
+      ring.clear();
+    }
+    if (!(state & 1)) {
+      if (port == kPortPipe) pipeOut.ring.clear();
+      if (port == kPortInput) hidOut.ring.clear();
     }
     FakeHal::lineState(port, state);
   }
@@ -289,7 +298,7 @@ struct Session {
     noData(1, 0x0b, 1, kData);
     CHECK(g.netLinkUp() && h.linkUp);
     sequence = 0;
-    if (h.gate.needsReset()) h.gate.resetDone();
+    if (h.gate.needsReset()) h.gate.resetDone(h.gate.resetEpoch());
     if (!readNotifications) return;
     const auto speed = h.complete(kNetNotifyPhys);
     CHECK(speed.size() == 16 && bytes(speed)[1] == kSpeedChange && rd16(bytes(speed) + 4) == kComm);
@@ -366,7 +375,9 @@ struct Session {
     for (unsigned i = 0; i < b.fromHost.size(); ++i) CHECK(h.netRx[i] == b.fromHost[i]);
     h.netRx.clear();
     std::string pipe(b.pipeOut.size(), '\0');
-    CHECK(h.pipeOut.ring.get(bytes(pipe), pipe.size()) == pipe.size() && pipe == b.pipeOut && !h.pipeOut.ring.used());
+    unsigned taken = 0;
+    while (const unsigned n = h.pipeOut.ring.get(bytes(pipe) + taken, std::min<size_t>(127, pipe.size() - taken))) taken += n;
+    CHECK(taken == pipe.size() && pipe == b.pipeOut && !h.pipeOut.ring.used());
     CHECK(h.rx[kPortConsole].empty());
 
     unsigned seen = 0;
@@ -428,9 +439,15 @@ struct Session {
   void reconfigure()
   {
     stage(Batch{++serial});
+    h.complete(kPipeOut, "old shell input");
+    h.complete(kHidOut, "K 0");
+    step();
+    CHECK(h.pipeOut.ring.used() && h.hidOut.ring.used());
     const auto address = g.stats.address;
     noData(0, 9, 0);
     retired(true);
+    for (unsigned port = 0; port < kPorts; ++port) CHECK(!h.lines[port]);
+    CHECK(!h.pipeOut.ring.used() && !h.hidOut.ring.used());
     CHECK(g.stats.address == address);
     configure();
   }
@@ -472,6 +489,8 @@ struct Session {
     // Start a fresh notification alongside all bulk endpoints and leave EP0
     // with either a SETUP or a descriptor data stage outstanding.
     noData(1, 0x0b, 1, kData);
+    CHECK(h.gate.needsReset());
+    h.gate.resetDone(h.gate.resetEpoch());
     stage(Batch{++serial});
     if (cycle % 2) setup(setupBytes(0x80, 6, 0x200, 0, 255));
     h.hidIn.put("ok pending\n");
@@ -570,16 +589,20 @@ struct Session {
   }
 };
 
-void refuseUnconfirmedLoan()
+void refuseUnconfirmedLoan(bool timeout)
 {
   Session s;
   s.start();
   s.h.hostReset();
   s.enumerate(true);
   s.stage(Batch{1});
-  // The fake can leave an endpoint command active, as when the core wedges.
-  s.h.fsm = s.h.stuck = true;
-  CHECK(!s.g.quiesceForHandoff() && s.g.wedged() && s.g.stats.cmdTimeouts == 1);
+  // Both an active command and an explicit rejection leave ownership unproven.
+  if (timeout) s.h.fsm = s.h.stuck = true;
+  else s.h.rejectEndPhys = kNetInPhys;
+  CHECK(!s.g.quiesceForHandoff() && s.g.wedged() && !s.h.linkUp);
+  CHECK(s.g.stats.cmdTimeouts == unsigned(timeout) && s.g.stats.cmdErrors == unsigned(!timeout));
+  CHECK(s.h.eps[kNetInPhys].active && (s.h.trb(kNetInPhys)[3] & TRB_HWO));
+  CHECK(!s.g.sleepConnect());
   CHECK(!handoffCoreFree(true, kHoUnsafe) && handoffDecide(kHoUnsafe, kAskReclaim) == HandoffDo::reclaim);
 }
 
@@ -590,6 +613,8 @@ int main()
   constexpr unsigned kBatchesPerTransition = 24;
   Session s;
   s.start();
+  s.h.endBeforeHalt = s.h.haltNeedsAck = true;
+  s.h.regs[GSNPSID] = 0x33310000;
   s.h.hostReset();
   s.enumerate(true);
   phase = "ring saturation";
@@ -623,7 +648,8 @@ int main()
   CHECK(s.ringWraps >= s.loans);
   CHECK(!s.g.stats.stale);
   phase = "refused controller loan";
-  refuseUnconfirmedLoan();
+  refuseUnconfirmedLoan(true);
+  refuseUnconfirmedLoan(false);
   std::printf("composite churn: %u verified traffic batches, %u HID reports, %u controller loans, %u event ring wraps\n",
               s.completed, s.reports, s.loans, s.ringWraps);
 }

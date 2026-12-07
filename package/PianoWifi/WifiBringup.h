@@ -388,8 +388,8 @@ inline void safeOff(const Hw &hw, PowerState &p, const Options &opt)
 {
   using namespace detail;
   if (!detail::hwUsable(hw)) return;
-  setPin(hw, kPins[kPinWlanEn].gpio, pinConfig(-1, 0, 2, true), 0, "WLAN_EN low (safe state)");
   setPin(hw, kPins[kPinPerst].gpio, pinConfig(-1, 0, 2, true), 0, "PERST# asserted (safe state)");
+  setPin(hw, kPins[kPinWlanEn].gpio, pinConfig(-1, 0, 2, true), 0, "WLAN_EN low (safe state)");
   if (!opt.release || !hw.vrm) return;
   for (unsigned i = 0; i < kVotedRails; ++i) {
     RailVote &r = p.rails[i];
@@ -407,7 +407,8 @@ inline bool wifiOffPins(const Hw &hw)
   const unsigned pins[] = {kPinWlanEn, kPinPerst};
   for (const unsigned pin : pins) {
     const uint32_t offset = kPins[pin].gpio * kTlmmStride;
-    if ((hw.read(hw.ctx, kWinTlmm, offset) & 0x3ffu) != config || (hw.read(hw.ctx, kWinTlmm, offset + 4) & 2u))
+    // Check the GPIO configuration, output latch and sampled pad level.
+    if ((hw.read(hw.ctx, kWinTlmm, offset) & 0x3ffu) != config || (hw.read(hw.ctx, kWinTlmm, offset + 4) & 3u))
       return false;
   }
   return true;

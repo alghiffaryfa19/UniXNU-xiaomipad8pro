@@ -56,7 +56,8 @@ struct ColdPpm {
             payload[12]=0; payload[13]=3; payload[14]=0x10; payload[15]=1;
         } else if (cmd == 0x12) {
             cci = 1u<<31 | statusLength<<8;
-            piano_contract_put32(payload, statusFlags | (pd?3u:1u)<<16);
+            const unsigned powerMode = (statusFlags & (1u << 19)) ? (pd ? 3u : 1u) : 0;
+            piano_contract_put32(payload, statusFlags | powerMode << 16);
             payload[10] = orientationByte;
             if (pd) piano_contract_put32(payload+4, 2u<<28 | 160u<<10 | 160u);
         } else if (cmd == 0x10) {
@@ -185,15 +186,128 @@ static void sharedObservation() {
         CHECK(piano_usbc_observe(&p.c,1,1,p.now).status[0]==s.status[0]);
         CHECK(!piano_usbc_observe(&p.c,0,1,p.now).valid);
         CHECK(!piano_usbc_observe(&p.c,1,0,p.now).valid);
-        p.c.notify_pending=1; CHECK(!piano_usbc_observe(&p.c,1,1,p.now).valid);
-        p.c.notify_pending=0; p.c.quarantined=1; CHECK(!piano_usbc_observe(&p.c,1,1,p.now).valid);
+        p.c.quarantined=1; CHECK(!piano_usbc_observe(&p.c,1,1,p.now).valid);
         p.c.quarantined=0; piano_contract_link(&p.c,0);
         CHECK(!piano_usbc_observe(&p.c,1,1,p.now).valid);
         CHECK(piano_usbc_observe(&p.c,1,1,p.now).generation!=s.generation);
     }
 }
+static void sharedNotifyGrace() {
+    ColdPpm p;
+    p.pd = true;
+    p.run();
+    p.commandDelay = 0;
+    p.now += 5000;
+    CHECK(piano_contract_fresh(&p.c, p.now) && piano_contract_status_fresh(&p.c, p.now));
+    const auto before = piano_usbc_observe(&p.c, 1, 1, p.now);
+    CHECK(piano_usbc_observation_fresh(&before, p.now));
+
+    piano_contract_refresh(&p.c);
+    p.step(); // GET_CONNECTOR_STATUS WRITE and transport reply
+    CHECK(p.pending == 0x10012);
+    p.notify = true;
+    p.completeCommand(); // command completion NOTIFY arrives before the CCI READ
+    const uint64_t notified = p.now;
+    CHECK(p.c.notify_pending && p.c.notify_ms == notified && (p.cci & (1u << 31)));
+    CHECK(p.c.valid && p.c.status_valid);
+    CHECK(!piano_contract_fresh(&p.c, notified) && !piano_contract_status_fresh(&p.c, notified));
+    const auto pending = piano_usbc_observe(&p.c, 1, 1, notified);
+    CHECK(pending.valid && piano_usbc_observation_fresh(&pending, notified));
+    CHECK(pending.updated_ms == before.updated_ms && pending.seq == before.seq && pending.generation == before.generation);
+    CHECK(pending.status_bytes == before.status_bytes && piano_contract_u32(pending.status) == piano_contract_u32(before.status));
+    CHECK(pending.expires_ms == notified + PIANO_USBC_NOTIFY_GRACE_MS && pending.expires_ms < before.expires_ms);
+    CHECK(!piano_usbc_observe(&p.c, 1, 1, notified - 1).valid);
+    CHECK(!piano_usbc_observe(&p.c, 0, 1, notified).valid);
+    CHECK(!piano_usbc_observe(&p.c, 1, 0, notified).valid);
+    auto unavailable = p.c;
+    unavailable.initialized = 0;
+    CHECK(!piano_usbc_observe(&unavailable, 1, 1, notified).valid);
+    unavailable = p.c; unavailable.linked = 0;
+    CHECK(!piano_usbc_observe(&unavailable, 1, 1, notified).valid);
+    unavailable = p.c; unavailable.quarantined = 1;
+    CHECK(!piano_usbc_observe(&unavailable, 1, 1, notified).valid);
+    unavailable = p.c; unavailable.connector_event = 1;
+    CHECK(!piano_usbc_observe(&unavailable, 1, 1, notified).valid);
+
+    ColdPpm stalled = p;
+    stalled.now = pending.expires_ms;
+    stalled.indication(); // a duplicate cannot renew the first notification's deadline
+    CHECK(stalled.c.notify_ms == notified);
+    CHECK(piano_usbc_observe(&stalled.c, 1, 1, stalled.now).valid);
+    CHECK(piano_usbc_observation_fresh(&pending, stalled.now));
+    ++stalled.now;
+    CHECK(!piano_usbc_observe(&stalled.c, 1, 1, stalled.now).valid);
+    CHECK(!piano_usbc_observation_fresh(&pending, stalled.now));
+    CHECK(!piano_contract_fresh(&stalled.c, stalled.now) && !piano_contract_status_fresh(&stalled.c, stalled.now));
+
+    p.now += 40;
+    p.step(); // CCI confirms command completion, without a connector change
+    CHECK(!p.c.notify_pending && !p.c.connector_event);
+    CHECK(piano_contract_fresh(&p.c, p.now) && piano_contract_status_fresh(&p.c, p.now));
+    const auto resolved = piano_usbc_observe(&p.c, 1, 1, p.now);
+    CHECK(resolved.valid && resolved.expires_ms == before.expires_ms && resolved.seq == before.seq);
+    while (p.c.seq == before.seq && p.now < notified + PIANO_USBC_NOTIFY_GRACE_MS) p.step();
+    CHECK(p.c.seq == before.seq + 1 && p.c.stage == PianoContractIdle);
+
+    p.cci = 1u << 1; // connector 1 change indication, without command completion
+    p.indication();
+    CHECK(p.c.notify_pending && piano_usbc_observe(&p.c, 1, 1, p.now).valid);
+    p.step(); // CCI READ invalidates the old snapshot immediately
+    CHECK(p.c.connector_event && !p.c.status_valid && !p.c.valid && !p.c.notify_pending);
+    const auto changed = piano_usbc_observe(&p.c, 1, 1, p.now);
+    CHECK(!changed.valid && !piano_usbc_observation_fresh(&changed, p.now));
+}
+static void sharedObservationDeadlines() {
+    ColdPpm p;
+    p.run();
+    auto &c = p.c;
+    c.updated_ms = 1000;
+    const uint64_t statusDeadline = c.updated_ms + PIANO_CONTRACT_FRESH_MS;
+    c.notify_pending = 1;
+    c.notify_ms = statusDeadline - 50;
+    const auto pending = piano_usbc_observe(&c, 1, 1, c.notify_ms);
+    CHECK(pending.valid && pending.expires_ms == statusDeadline);
+    CHECK(piano_usbc_observation_fresh(&pending, statusDeadline));
+    CHECK(!piano_usbc_observation_fresh(&pending, statusDeadline + 1));
+    CHECK(!piano_usbc_observe(&c, 1, 1, statusDeadline + 1).valid);
+    CHECK(!piano_usbc_observe(&c, 1, 1, c.updated_ms - 1).valid);
+
+    c.updated_ms = UINT64_MAX - 500;
+    c.notify_pending = 0;
+    const auto last = piano_usbc_observe(&c, 1, 1, UINT64_MAX);
+    CHECK(last.valid && last.expires_ms == UINT64_MAX && piano_usbc_observation_fresh(&last, UINT64_MAX));
+    c.notify_pending = 1;
+    c.notify_ms = UINT64_MAX - 100;
+    const auto lastPending = piano_usbc_observe(&c, 1, 1, UINT64_MAX);
+    CHECK(lastPending.valid && lastPending.expires_ms == UINT64_MAX);
+    CHECK(piano_usbc_observation_fresh(&lastPending, UINT64_MAX));
+    c.notify_ms = UINT64_MAX - PIANO_USBC_NOTIFY_GRACE_MS - 100;
+    c.updated_ms = c.notify_ms - 50;
+    const auto clamped = piano_usbc_observe(&c, 1, 1, c.notify_ms);
+    CHECK(clamped.valid && clamped.expires_ms == UINT64_MAX - 100);
+    CHECK(!piano_usbc_observation_fresh(&clamped, UINT64_MAX));
+}
+static void emptyPortObservation() {
+    for (unsigned version : {0x110u, 0x200u}) {
+        ColdPpm ppm;
+        ppm.version = version;
+        ppm.statusLength = version >= 0x200 ? 11 : 9;
+        ppm.statusFlags = 0;
+        ppm.run();
+
+        const auto snapshot = piano_usbc_observe(&ppm.c, 1, 1, ppm.now);
+        CHECK(ppm.resets == 1 && !ppm.ackErrors && !ppm.droppedGets);
+        CHECK(ppm.c.initialized && ppm.c.status_valid && !ppm.c.connected && !ppm.c.valid);
+        CHECK(snapshot.owned && snapshot.ready && piano_usbc_observation_fresh(&snapshot, ppm.now));
+        CHECK(snapshot.connector == 1 && snapshot.status_bytes == ppm.statusLength);
+        CHECK(piano_contract_u32(snapshot.status) == 0);
+    }
+}
 int main() {
+    emptyPortObservation();
     sharedObservation();
+    sharedNotifyGrace();
+    sharedObservationDeadlines();
     capabilityVariants();
     for (unsigned version : {0x100u,0x110u,0x120u,0x200u,0x210u}) {
         ColdPpm p; p.version=version; p.run();

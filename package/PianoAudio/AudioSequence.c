@@ -45,9 +45,12 @@ uint32_t ar_seq_next(ArSeq *s, uint8_t *out, uint32_t capacity)
             const ArStep *st = &s->steps[s->done];
             if (!st->build) {
                 if (st->local) {
-                    s->locals++;
+                    if (!s->local_pending) s->locals++;
+                    const int r = st->local(s);
+                    s->local_pending = r == ArLocalPending;
+                    if (s->local_pending) return 0;
                     /* a local action that failed may have half run (two of four amplifiers up): it is undone too */
-                    if (st->local(s)) {s->timed_out_step = (int)s->done; fail(s, ArSeqErrLocal); continue;}
+                    if (r) {s->timed_out_step = (int)s->done; fail(s, ArSeqErrLocal); continue;}
                 }
                 s->done++;
                 continue;
@@ -62,8 +65,11 @@ uint32_t ar_seq_next(ArSeq *s, uint8_t *out, uint32_t capacity)
             const unsigned i = --s->undo_next;
             const ArStep *st = &s->steps[i];
             if (st->undo_local) {
-                s->locals++;
-                if (st->undo_local(s)) s->undo_errors++;
+                if (!s->local_pending) s->locals++;
+                const int r = st->undo_local(s);
+                s->local_pending = r == ArLocalPending;
+                if (s->local_pending) {s->undo_next++; return 0;}
+                if (r) s->undo_errors++;
                 continue;
             }
             if (!st->undo || s->dsp_down) continue;
@@ -90,6 +96,11 @@ int ar_seq_receive(ArSeq *s, const uint8_t *in, uint32_t length)
     if (kind == ArBasicResult) {
         if (a.result_opcode != s->pending_opcode) {s->ignored++; return ArSeqIgnored;}
         status = a.status;
+        if (!status && s->pending_opcode == AR_OP_MEM_MAP) {
+            /* An ACK does not supply ownership. Wait for the handle reply. */
+            s->ignored++;
+            return ArSeqIgnored;
+        }
         if (!status && s->pending_answer != ArBasicResult) error = ArSeqErrAnswer;   /* "done" without the handle or state asked for */
     } else if (kind != s->pending_answer) {
         s->ignored++;
@@ -109,10 +120,14 @@ int ar_seq_receive(ArSeq *s, const uint8_t *in, uint32_t length)
     s->last_status = kind == ArFrameworkState ? a.status : status;
     s->last_opcode = s->pending_opcode;
     if (s->pending_undo) {
-        if (error) s->undo_errors++;
+        if (error) {
+            s->undo_errors++;
+            if (s->pending_opcode == AR_OP_MEM_UNMAP) s->mapping_uncertain = 1;
+        }
         s->state = ArSeqUnwinding;
         return error ? ArSeqError : ArSeqAdvanced;
     }
+    if (error == ArSeqErrAnswer && s->pending_opcode == AR_OP_MEM_MAP) s->mapping_uncertain = 1;
     if (error) {s->error_status = s->last_status; fail(s, error); return ArSeqError;}
     if (kind == ArMapped) s->handle = a.handle;
     s->done++;
@@ -124,9 +139,22 @@ void ar_seq_timeout(ArSeq *s)
 {
     if (s->state != ArSeqWaiting) return;
     s->timeouts++;
+    if (s->pending_opcode == AR_OP_MEM_MAP || s->pending_opcode == AR_OP_MEM_UNMAP) s->mapping_uncertain = 1;
     if (s->pending_undo) {s->undo_errors++; s->state = ArSeqUnwinding; return;}
     s->timed_out_step = (int)s->done;
     fail(s, ArSeqErrTimeout);
+}
+
+void ar_seq_unsent(ArSeq *s)
+{
+    if (s->state != ArSeqWaiting) return;
+    if (s->pending_undo) {
+        s->undo_errors++;
+        if (s->pending_opcode == AR_OP_MEM_UNMAP) s->mapping_uncertain = 1;
+        s->state = ArSeqUnwinding;
+    } else {
+        fail(s, ArSeqErrUnsent);
+    }
 }
 
 void ar_seq_abort(ArSeq *s, int error, int dsp_down)
@@ -139,7 +167,9 @@ void ar_seq_abort(ArSeq *s, int error, int dsp_down)
         if (s->state == ArSeqWaiting && dsp_down) s->state = ArSeqUnwinding;   /* no answer will come */
         return;
     }
-    if (s->state == ArSeqWaiting) s->timed_out_step = (int)s->done;   /* in flight: it may have run */
+    if (s->state == ArSeqWaiting && s->pending_opcode == AR_OP_MEM_MAP) s->mapping_uncertain = 1;
+    if (s->state == ArSeqWaiting || s->local_pending) s->timed_out_step = (int)s->done;
+    s->local_pending = 0;
     if (s->state == ArSeqUp) {s->failed_step = -1; unwind(s, error); return;}
     fail(s, error);
 }

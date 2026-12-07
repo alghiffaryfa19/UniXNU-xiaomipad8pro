@@ -237,8 +237,7 @@ static bool hostSuspend (void)
   gPower.abortKind = UfsAbort::None;
   gPower.entered = false;
   gPower.txBefore = gPower.txAfter = 0xffffffff;
-  if (const char *veto = gPowerVeto) {
-    gPowerVeto = nullptr;
+  if (const char *veto = __atomic_exchange_n (&gPowerVeto, nullptr, __ATOMIC_ACQ_REL)) {
     ++gPower.vetoes;
     why = veto;
     kind = UfsAbort::Veto;

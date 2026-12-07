@@ -106,6 +106,7 @@ struct Survey {
 inline Survey survey(const Bus &bus, bool stopOnFailure = false)
 {
   Survey s;
+  if (!bus.read) return s;
   uint8_t id[8] = {};
   ++s.reads;
   if (!bus.read(bus.ctx, 0x00, id, 8)) {
@@ -179,6 +180,7 @@ inline bool writable(uint8_t reg, uint8_t mask)
 // The faults as one word list for a log line ("none" when there is none).
 inline void formatFaults(const Faults &f, char *out, unsigned size)
 {
+  if (!out || !size) return;
   if (!f.any()) {
     snprintf(out, size, "none");
     return;
@@ -196,9 +198,11 @@ inline void formatFaults(const Faults &f, char *out, unsigned size)
 }
 
 constexpr unsigned kDefaultLevel = 0;
+constexpr bool bootLevelEnabled(uint64_t level) { return level == 1 || level == 2; }
 constexpr unsigned kDefaultOnMa = kFactoryTorchMaxMa;   // 2 x 200 mA, configured lit setting (OWNER-0801)
 constexpr unsigned kDefaultMaxMa = kFactoryTorchMaxMa;  // 2 x 200 mA, ITARGET and TORCH_CLAMP 39 (OWNER-0801)
 constexpr unsigned kHardMaxMa = kFactoryTorchMaxMa;     // 2 x 200 mA, ITARGET and TORCH_CLAMP 39
+constexpr unsigned kHardMaxSeconds = 1800;
 constexpr unsigned kLadderLevelsMa[] = {100, 200, 300, 400};
 constexpr unsigned kLadderWindowSeconds = 10, kLadderWindowMs = kLadderWindowSeconds * 1000;
 constexpr uint8_t kProbeFlashItarget = 1, kProbeFlashTicks = 8;
@@ -218,6 +222,11 @@ inline unsigned clampMa(unsigned ma, unsigned maxMa)
 constexpr unsigned boundedRequest(uint64_t value, unsigned limit)
 {
   return value > limit ? limit : unsigned(value);
+}
+
+constexpr uint64_t deadlineAfter(uint64_t now, uint64_t interval)
+{
+  return now + (interval > UINT64_MAX - now ? UINT64_MAX - now : interval);
 }
 
 struct StepResult {
@@ -253,7 +262,7 @@ class Controller {
  private:
   bool putMasked(StepResult &r, uint8_t reg, uint8_t mask, uint8_t value, bool emergencyOff)
   {
-    if (!writable(reg, mask) || (value & ~mask) || !bus_.write || !authorized(reg, mask)) {
+    if (!writable(reg, mask) || (value & ~mask) || !bus_.read || !bus_.write || !authorized(reg, mask)) {
       ++r.refused;
       return fail(r, reg, value, 0, "a write outside the allowlist was refused");
     }
@@ -351,6 +360,7 @@ class Controller {
   Live live() const
   {
     Live l;
+    if (!bus_.read) return l;
     uint8_t st[4] = {};   // 0x06..0x09: STATUS1, STATUS2, (0x08), STATUS3
     l.statusOk = bus_.read(bus_.ctx, kRegStatus1, st, 4);
     l.rtOk = bus_.read(bus_.ctx, kRegIntRtSts, &l.rt, 1);
@@ -384,7 +394,7 @@ class Controller {
   bool channelsAvailable(StepResult &r, uint8_t mask)
   {
     uint8_t enabled = 0;
-    if (!bus_.read(bus_.ctx, kRegChanEn, &enabled, 1))
+    if (!bus_.read || !bus_.read(bus_.ctx, kRegChanEn, &enabled, 1))
       return fail(r, kRegChanEn, 0, 0, "the channel enables could not be read before activation");
     const uint8_t unexpected = enabled & 0x0f & ~mask;
     if (unexpected)
@@ -426,7 +436,7 @@ class Controller {
 // ----------------------------------------------------------------------------------------------------------- the guard
 enum class Reason : uint8_t {
   none, user, timeout, test, bootFoundOn, pmicThermal, pmicCurrent, pmicVoltage, shortCircuit, channelOpen, socHot, batteryHot,
-  statusUnreadable, lostState, writeFailed, pmicFault, sleep, shutdown, pmicTimer
+  statusUnreadable, lostState, writeFailed, pmicFault, sleep, shutdown, pmicTimer, invalidRequest
 };
 inline const char *reasonName(Reason r)
 {
@@ -450,13 +460,14 @@ inline const char *reasonName(Reason r)
     case Reason::sleep: return "system sleep";
     case Reason::shutdown: return "shutdown or restart";
     case Reason::pmicTimer: return "the PMIC safety timer expired during the ladder";
+    case Reason::invalidRequest: return "the diagnostic request is outside its configured bounds";
   }
   return "?";
 }
 
 struct GuardConfig {
   uint32_t defaultS = 300;        // piano-torch-timeout: the auto-off of a request without its own time
-  uint32_t maxS = 1800;           // no request lasts longer
+  uint32_t maxS = kHardMaxSeconds;
   int32_t socMaxDeci = 850;       // piano-torch-soc-max (C): the hottest TSENS controller (PianoThermal's warm level)
   int32_t batteryMaxCenti = 4500; // piano-torch-batt-max (C): the gauges' battery temperature
   uint32_t coolDownMs = 60000;    // after a thermal or fault off, no new on for this long
@@ -485,21 +496,27 @@ inline Reason supplyFault(uint8_t status2)
   return Reason::none;
 }
 
-// A known safety trip takes precedence over unreadable fields and pair-specific open faults.
-inline Reason judge(const Controller::Live &l, unsigned &unreadable, const Temperatures &t, const GuardConfig &c,
-                    uint8_t mask = kPianoChannelMask)
+inline Reason pmicFault(const Controller::Live &l, uint8_t mask, bool checkTimer)
 {
-  const Reason hot = refuseOn(t, c);
-  if (hot != Reason::none) return hot;
   if (l.statusOk) {
     const Reason supply = supplyFault(l.status2);
     if (supply != Reason::none) return supply;
     const Faults f = decodeFaults(l.status1, l.status2, l.status3, mask);
     if (f.shortCircuit) return Reason::shortCircuit;
     if (f.open && l.ok) return Reason::channelOpen;
+    if (f.timeout && checkTimer) return Reason::pmicTimer;
   }
-  if (l.rtOk && (l.rt & kRtFault)) return Reason::pmicFault;
-  // STATUS3 timer expiry is diagnostic. Either enable read can establish lost state.
+  return l.rtOk && (l.rt & kRtFault) ? Reason::pmicFault : Reason::none;
+}
+
+// A known safety trip takes precedence over unreadable fields and pair-specific open faults.
+inline Reason judge(const Controller::Live &l, unsigned &unreadable, const Temperatures &t, const GuardConfig &c,
+                    uint8_t mask = kPianoChannelMask, bool checkTimer = false)
+{
+  const Reason hot = refuseOn(t, c);
+  if (hot != Reason::none) return hot;
+  const Reason fault = pmicFault(l, mask, checkTimer);
+  if (fault != Reason::none) return fault;
   if ((l.moduleOk && !(l.moduleEn & kModuleEnBit)) || (l.channelsOk && (l.chanEn & 0x0f) != mask))
     return Reason::lostState;
   if (!l.ok) return ++unreadable >= 2 ? Reason::statusUnreadable : Reason::none;
@@ -511,15 +528,8 @@ inline Reason ladderDarkFault(const Controller::Live &l, const Temperatures &t, 
 {
   const Reason hot = refuseOn(t, c);
   if (hot != Reason::none) return hot;
-  if (l.statusOk) {
-    const Reason supply = supplyFault(l.status2);
-    if (supply != Reason::none) return supply;
-    const Faults f = decodeFaults(l.status1, l.status2, l.status3, kPianoChannelMask);
-    if (f.shortCircuit) return Reason::shortCircuit;
-    if (f.open) return Reason::channelOpen;
-    if (f.timeout) return Reason::pmicTimer;
-  }
-  if (l.rtOk && (l.rt & kRtFault)) return Reason::pmicFault;
+  const Reason fault = pmicFault(l, kPianoChannelMask, true);
+  if (fault != Reason::none) return fault;
   if ((l.moduleOk && (l.moduleEn & kModuleEnBit)) || (l.channelsOk && (l.chanEn & 0x0f))) return Reason::lostState;
   return l.ok ? Reason::none : Reason::statusUnreadable;
 }
@@ -542,6 +552,8 @@ class Torch {
     ctl_.setBus(bus, allowSpare);
     allowSpare_ = allowSpare;
     cfg_ = c;
+    cfg_.maxS = c.maxS ? boundedRequest(c.maxS, kHardMaxSeconds) : kHardMaxSeconds;
+    cfg_.defaultS = c.defaultS ? boundedRequest(c.defaultS, cfg_.maxS) : cfg_.maxS;
     maxMa_ = clampMa(maxMa, kHardMaxMa);
   }
 
@@ -570,10 +582,24 @@ class Torch {
   // On at ma (clamped) for seconds (0: the default; at most maxS), or off when ma is 0.
   Outcome request(uint64_t nowMs, unsigned ma, unsigned seconds, const Temperatures &t, Reason offReason = Reason::user)
   {
+    if (powerBlock_ != Reason::none) { Outcome o; o.reason = powerBlock_; return o; }
     if (!ma) return turnOff(nowMs, offReason);
     if (!seconds) seconds = cfg_.defaultS;
     if (seconds > cfg_.maxS) seconds = cfg_.maxS;
-    return activate(nowMs, ma, seconds * 1000, t, kPianoChannelMask, false, false);
+    return activate(nowMs, ma, seconds * 1000, t, kPianoChannelMask, false, false, false);
+  }
+
+  Outcome requestLadder(uint64_t nowMs, unsigned ma, const Temperatures &t)
+  {
+    Outcome o;
+    if (diagnosticAbort_ != Reason::none) {
+      o.reason = diagnosticAbort_;
+      return o;
+    }
+    for (const unsigned step : kLadderLevelsMa)
+      if (step == ma && step <= maxMa_) return activate(nowMs, ma, kLadderWindowMs, t, kPianoChannelMask, true, false, true);
+    o.reason = Reason::invalidRequest;
+    return o;
   }
 
   Outcome requestProbe(uint64_t nowMs, unsigned ma, unsigned durationMs, const Temperatures &t, uint8_t mask, bool flash)
@@ -584,21 +610,22 @@ class Torch {
       return o;
     }
     if ((mask != kPianoChannelMask && !(allowSpare_ && mask == kOtherChannelMask)) ||
-        (flash && (mask != kPianoChannelMask || maxMa_ < kProbeFlashMa))) {
-      o.reason = Reason::writeFailed;
+        (flash ? (mask != kPianoChannelMask || maxMa_ < kProbeFlashMa) : (!ma || !durationMs))) {
+      o.reason = Reason::invalidRequest;
       return o;
     }
     return activate(nowMs, flash ? kProbeFlashMa : ma, flash ? kProbeFlashMs : boundedRequest(durationMs, kProbeMaxSeconds * 1000),
-                    t, mask, true, flash);
+                    t, mask, true, flash, false);
   }
 
  private:
   Outcome activate(uint64_t nowMs, unsigned ma, unsigned durationMs, const Temperatures &t, uint8_t mask,
-                   bool diagnostic, bool flash)
+                   bool diagnostic, bool flash, bool ladder)
   {
     Outcome o;
     const Reason hot = refuseOn(t, cfg_);
     if (hot != Reason::none && lit_) return turnOff(nowMs, hot);
+    if (lit_ && nowMs >= deadlineMs_) return poll(nowMs, t);
     // A confirmed open on the factory pair can leave the alternate pair worth testing. All module-wide faults stop T4.
     const bool alternate = diagnostic && mask == kOtherChannelMask && lastMask_ == kPianoChannelMask &&
                            coolReason_ == Reason::channelOpen;
@@ -615,11 +642,32 @@ class Torch {
       o.ma = ma_;
       return o;
     }
-    if (diagnostic) {
-      o.live = ctl_.live();
-      o.sampled = true;
-      o.reason = o.live.ok ? supplyFault(o.live.status2) : Reason::statusUnreadable;
-      if (o.reason != Reason::none) return o;
+    o.live = ctl_.live();
+    o.sampled = true;
+    const bool foreign = o.live.channelsOk && (o.live.chanEn & 0x0f & ~mask);
+    const bool enabled = (o.live.moduleOk && (o.live.moduleEn & kModuleEnBit)) ||
+                         (o.live.channelsOk && (o.live.chanEn & 0x0f));
+    o.reason = pmicFault(o.live, mask, ladder);
+    if (alternate && o.reason == Reason::pmicFault && o.live.ok &&
+        decodeFaults(o.live.status1, 0, 0, kPianoChannelMask).open &&
+        !decodeFaults(o.live.status1, 0, 0, kPianoChannelMask | kOtherChannelMask).shortCircuit) {
+      // T4 can check the spare pair after a confirmed factory-pair open.
+      o.reason = Reason::none;
+    }
+    if (o.reason == Reason::none) {
+      if (!o.live.ok) o.reason = Reason::statusUnreadable;
+      else if (lit_ ? !o.live.lit(mask_) : enabled)
+        o.reason = Reason::lostState;
+    }
+    if (o.reason != Reason::none) {
+      if (lit_ || (enabled && o.live.channelsOk && !foreign)) {
+        if (!lit_) mask_ = mask;
+        o.steps = turnOff(nowMs, o.reason).steps;
+      } else if (diagnostic && o.reason == Reason::channelOpen) {
+        lastMask_ = mask;
+        settleOff(nowMs, o.reason);
+      }
+      return o;
     }
     ma = clampMa(ma, maxMa_);
     const uint8_t itarget = flash ? kProbeFlashItarget : itargetForMa(ma);
@@ -630,7 +678,7 @@ class Torch {
     if (o.steps.ok) {
       o.live = ctl_.live();
       o.sampled = true;
-      bad = judge(o.live, unreadable, t, cfg_, mask);
+      bad = judge(o.live, unreadable, t, cfg_, mask, ladder);
       if (bad == Reason::none && !o.live.ok) bad = Reason::statusUnreadable;
     } else {
       o.live = {};
@@ -642,11 +690,13 @@ class Torch {
       o.reason = bad;
       return o;
     }
+    if (!lit_) hardDeadlineMs_ = deadlineAfter(nowMs, uint64_t(cfg_.maxS) * 1000);
     lit_ = true;
     ma_ = flash ? kProbeFlashMa : maForItarget(itarget);
     itarget_ = itarget;
     unreadable_ = 0;
-    deadlineMs_ = nowMs + durationMs;
+    const uint64_t requestedDeadline = deadlineAfter(nowMs, durationMs);
+    deadlineMs_ = requestedDeadline < hardDeadlineMs_ ? requestedDeadline : hardDeadlineMs_;
     testMode_ = diagnostic;
     flash_ = flash;
     o.lit = true;
@@ -667,7 +717,7 @@ class Torch {
       coolUntilMs_ = until;
       return o;
     }
-    if (nowMs >= deadlineMs_) {
+    if (nowMs >= deadlineMs_ && !ladder) {
       // On the timed pulse only, sample the timer/enable result immediately before explicit off.
       if (flash_) {
         o.live = ctl_.live();
@@ -679,10 +729,10 @@ class Torch {
     }
     o.live = ctl_.live();
     o.sampled = true;
-    Reason bad = judge(o.live, unreadable_, t, cfg_, mask_);
-    if (bad == Reason::none && ladder) {
+    Reason bad = judge(o.live, unreadable_, t, cfg_, mask_, ladder);
+    if (ladder && bad == Reason::none) {
       if (!o.live.ok) bad = Reason::statusUnreadable;
-      else if (decodeFaults(o.live.status1, o.live.status2, o.live.status3, mask_).timeout) bad = Reason::pmicTimer;
+      else if (nowMs >= deadlineMs_) bad = testMode_ ? Reason::test : Reason::timeout;
     }
     if (bad != Reason::none) {
       o.steps = turnOff(nowMs, bad).steps;
@@ -713,10 +763,14 @@ class Torch {
   }
 
   // Called under the same lock as both request paths. A wake never resumes an interrupted boot test.
-  Outcome quiesce(uint64_t nowMs, Reason why)
+  void blockPower(Reason why)
   {
     if (powerBlock_ != Reason::shutdown) powerBlock_ = why;
     diagnosticAbort_ = powerBlock_;
+  }
+  Outcome quiesce(uint64_t nowMs, Reason why)
+  {
+    blockPower(why);
     return mask_ ? turnOff(nowMs, powerBlock_) : Outcome();
   }
   void resume() { if (powerBlock_ == Reason::sleep) powerBlock_ = Reason::none; }
@@ -759,7 +813,7 @@ class Torch {
     flash_ = false;
     if (coolsDown(why)) {
       coolReason_ = why;
-      coolUntilMs_ = nowMs + cfg_.coolDownMs;
+      coolUntilMs_ = deadlineAfter(nowMs, cfg_.coolDownMs);
     }
   }
 
@@ -769,7 +823,7 @@ class Torch {
   bool lit_ = false, testMode_ = false, flash_ = false, allowSpare_ = false;
   unsigned ma_ = 0, unreadable_ = 0;
   uint8_t itarget_ = 0, mask_ = 0, lastMask_ = 0;
-  uint64_t deadlineMs_ = 0, coolUntilMs_ = 0;
+  uint64_t deadlineMs_ = 0, hardDeadlineMs_ = 0, coolUntilMs_ = 0;
   Reason lastReason_ = Reason::none, coolReason_ = Reason::none;
   Reason powerBlock_ = Reason::none, diagnosticAbort_ = Reason::none;
 };

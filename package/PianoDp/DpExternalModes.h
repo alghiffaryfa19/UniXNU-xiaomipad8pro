@@ -3,26 +3,15 @@
 #pragma once
 #include "DpFake.h"
 #include "DpLinkTrain.h"
+#include "../include/PianoDpTiming.h"
 
 namespace pianodp {
 
 enum class DpPixelFormat : uint8_t { Rgb8, Rgb10, Ycbcr420 };
 
-struct DpExternalAxis {
-  uint16_t total, active, syncWidth, backPorch, frontPorch;
-  bool positiveSync;
-  constexpr bool operator==(const DpExternalAxis &) const = default;
-};
-
-struct DpExternalTiming {
-  DpExternalAxis horizontal, vertical;
-  uint32_t pixelHz, refresh16_16;
-  constexpr bool operator==(const DpExternalTiming &) const = default;
-};
-
 struct DpExternalModes {
   static constexpr size_t kMaxModes = 16;
-  static constexpr uint32_t kFirstTimingId = 1000;
+  static constexpr uint32_t kFirstTimingId = kFirstExternalTimingId;
   size_t count = 0;
   DpExternalTiming modes[kMaxModes]{};
 
@@ -33,10 +22,11 @@ constexpr uint32_t kDpExternalMaxPixelKhz = 594000;  // CTA UHD at 60 Hz
 
 // Keep detailed timings (including the base preferred timing) before VICs, in EDID
 // order within each group. Identical rasters, clocks and syncs share an ID.
-inline DpExternalModes buildDpExternalModes(const EdidInfo &edid, DpLink link, DpPixelFormat format)
+inline DpExternalModes buildDpExternalModes(const EdidInfo &edid, DpLink link, DpPixelFormat format,
+                                            uint32_t sourceMaxRateKhz = kPianoDpMaxRateKhz)
 {
   DpExternalModes table;
-  if (format != DpPixelFormat::Rgb8 || !validDpLink(link) || link.rateKhz > kPianoDpMaxRateKhz ||
+  if (format != DpPixelFormat::Rgb8 || !validDpLink(link) || link.rateKhz > sourceMaxRateKhz ||
       edid.modeCount > EdidInfo::kMaxModes || edid.tile.multiTile()) return table;
 
   for (unsigned source = 0; source < 2; ++source) {

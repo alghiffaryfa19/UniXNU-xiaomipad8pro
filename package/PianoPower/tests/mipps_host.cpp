@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+// Build: clang++ -Wall -Wextra -Werror -g -fsanitize=address,undefined -fno-sanitize-recover=all -I.. -x c++ mipps_host.cpp -x c ../ChargeMipps.c -o /tmp/mipps_host && /tmp/mipps_host
 // MiPPS engine (ChargeMipps.c) against a model of the charger firmware and a MiPPS adapter. TEST keys only: never the real ones.
 #include "ChargeMipps.h"
 #include <cstdio>

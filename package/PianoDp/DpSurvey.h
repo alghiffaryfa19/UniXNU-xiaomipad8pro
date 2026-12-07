@@ -301,16 +301,23 @@ struct PathView {
   unsigned busyCtls = 0, busyLms = 0, busyMerge3d = 0, busyIntfs = 0;
   int dpCtl = -1;          // the first free CTL from 1, -1 none
   int dpLmPair = -1;       // the first free LM pair from pair 1 (LM2/LM3), -1 none
-  bool merge3d1Free = false, intf0Free = false, intf0Running = false;
+  bool merge3d1Free = false, intf0Free = false, intf0Running = false, readable = false;
   bool fourK = false;      // CTL + LM pair 1 + MERGE_3D_1 + INTF0 all free
 };
 inline PathView viewPath(const SecondPath &p)
 {
   using namespace pianodpu;
   PathView v;
+  if (!p.read || p.intf[0].en == UINT32_MAX || p.merge3d[1][1] == UINT32_MAX) return v;
   for (unsigned i = 0; i < kCtlCount; ++i) {
-    const CtlView c = viewCtl(p.ctls[i]);
-    if (c.intfs || c.lms || c.pipes || c.fetch) v.busyCtls |= 1u << i;
+    const CtlRegs &r = p.ctls[i];
+    const uint32_t active[] = {r.intfActive, r.layerActive, r.pipeActive, r.fetchActive,
+                               r.merge3dActive, r.dscActive, r.wbActive, r.cwbActive, r.cdmActive};
+    for (uint32_t word : active) {
+      if (word == UINT32_MAX) return {};
+      if (word) v.busyCtls |= 1u << i;
+    }
+    const CtlView c = viewCtl(r);
     v.busyLms |= c.lms;
     v.busyMerge3d |= c.merge3d;
     v.busyIntfs |= c.intfs;
@@ -325,11 +332,12 @@ inline PathView viewPath(const SecondPath &p)
     if (!((v.busyCtls >> i) & 1u)) v.dpCtl = int(i);
   for (unsigned pair = 1; pair < kLmCount / 2 && v.dpLmPair < 0; ++pair)
     if (!((v.busyLms >> (2 * pair)) & 3u)) v.dpLmPair = int(pair);
-  v.merge3d1Free = !((v.busyMerge3d >> 1) & 1u);
+  v.merge3d1Free = !((v.busyMerge3d >> 1) & 1u) && !p.merge3d[1][1];
   const IntfTiming t = viewIntf(p.intf[0]);
   v.intf0Running = t.enabled;
   v.intf0Free = !(v.busyIntfs & 1u) && !t.enabled;
   v.fourK = v.dpCtl >= 0 && v.dpLmPair == 1 && v.merge3d1Free && v.intf0Free;
+  v.readable = true;
   return v;
 }
 

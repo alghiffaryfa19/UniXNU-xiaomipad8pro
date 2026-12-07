@@ -349,13 +349,13 @@ IOReturn A830Votes::build(const Sm8750RpmhResources &res,const Adreno830Board &b
     out->options=options|(annibale?uint32_t(A830VotesBwNoAb):0u);
     out->bin=-1;
     if(!arcValid(res.gfx) || !arcValid(res.mx) || !arcValid(res.cx) || !arcValid(res.gmxc) || !arcValid(res.gbx))
-        return refuse(out,A830VotesStepCmdDb,Sm8750RpmhCorrupt,Sm8750RpmhResGfx,kIOReturnBadArgument);
+        return refuse(out,A830VotesStepCmdDb,uint32_t(Sm8750RpmhCorrupt),Sm8750RpmhResGfx,kIOReturnBadArgument);
     if(!arcUsable(res.gfx) || !arcUsable(res.mx) || !arcUsable(res.cx))
-        return refuse(out,A830VotesStepCmdDb,Sm8750RpmhArgument,
+        return refuse(out,A830VotesStepCmdDb,uint32_t(Sm8750RpmhArgument),
                       !arcUsable(res.gfx)?Sm8750RpmhResGfx:!arcUsable(res.mx)?Sm8750RpmhResMx:Sm8750RpmhResCx,
                       kIOReturnBadArgument);
     if(!res.sh0.present || !res.mc0.present || !res.acv.present || !res.cn0.present)
-        return refuse(out,A830VotesStepCmdDb,Sm8750RpmhArgument,
+        return refuse(out,A830VotesStepCmdDb,uint32_t(Sm8750RpmhArgument),
                       !res.sh0.present?Sm8750RpmhResSh0:!res.mc0.present?Sm8750RpmhResMc0:
                       !res.acv.present?Sm8750RpmhResAcv:Sm8750RpmhResCn0,kIOReturnBadArgument);
     if(!levels.count || levels.count>Adreno830LevelMax || levels.initial>=levels.count)

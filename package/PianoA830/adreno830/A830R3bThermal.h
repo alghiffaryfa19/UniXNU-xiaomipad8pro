@@ -94,11 +94,14 @@ struct A830R3bThermal {
     void skinTick(const piano_skin_temps *skin) {
         const bool running=skin && skin->version==PIANO_SKIN_TEMPS_VERSION && skin->state==PIANO_BOARD_TEMPS_RUNNING;
         constexpr uint32_t required=(1u<<PIANO_SKIN_BATTERY)|(1u<<PIANO_SKIN_QUIET)|(1u<<PIANO_SKIN_WIFI)|(1u<<PIANO_SKIN_MSM);
-        const bool usable=running && skin->virtual_valid && skin->virtual_milli_c>=-40000 && skin->virtual_milli_c<=125000;
-        const bool xoValid=running && (skin->valid&(1u<<PIANO_SKIN_XO)) &&
+        constexpr uint32_t allInputs=required|(1u<<PIANO_SKIN_CHARGER);
+        const uint32_t valid=running?skin->valid&~skin->disabled:0;
+        const bool virtualValid=running && skin->virtual_valid && skin->virtual_milli_c>=-40000 && skin->virtual_milli_c<=125000 &&
+            (skin->virtual_used==required || skin->virtual_used==allInputs) && (valid&skin->virtual_used)==skin->virtual_used;
+        const bool xoValid=(valid&(1u<<PIANO_SKIN_XO)) &&
             skin->milli_c[PIANO_SKIN_XO]>=-40000 && skin->milli_c[PIANO_SKIN_XO]<=125000;
-        skinValid=usable && xoValid && (skin->valid&skin->virtual_used&required)==required;
-        if(skinValid) {
+        skinValid=virtualValid && xoValid;
+        if(virtualValid) {
             skinMilli=skin->virtual_milli_c;
             if(skinMilli>=Skin25On)skin25=true;else if(skinMilli<Skin25Off)skin25=false;
             if(skinMilli>=Skin45On)skin45=true;else if(skinMilli<Skin45Off)skin45=false;
@@ -118,6 +121,7 @@ struct A830R3bThermal {
             skinCap=bandLevel();
             if(xoHot && skinCap>Skin45Level)skinCap=Skin45Level;
         } else skinCap=skin45 || xoHot?Skin45Level:skin25?Skin25Level:14;
+        // Each valid input can tighten the cap. Release requires both inputs.
         if(!skinValid) {
             const uint8_t fault=skinTable==2?EnvelopeFaultLevel:Skin45Level;
             if(skinCap>fault)skinCap=fault;

@@ -4,6 +4,7 @@
 #include <stdint.h>
 namespace pianousb {
 constexpr const char *kDomainFunction="piano-usb-domain";
+constexpr const char *kDomainFsrFunction = "piano-usb-domain-fsr"; // read-only sample of the pinned bank's FSR
 enum class DomainState:uint32_t { cold, preparing, ready, failed, held };
 struct DomainOwner {
   DomainState state=DomainState::cold;

@@ -11,9 +11,13 @@ guide still awaits validation on other units.
 
 ## Daily update and rollback
 
-Qualify the update from RAM first. Take verified backups of the affected regions, write only the changed parts and verify them
-by reading them back. Keep the previous ESP and the matching rollback files available until the disk boot verifies the profile
-and resumes the Data store. [November 26 install results](results-2026-11-26.md#install) · [Support status](STATUS.md)
+Qualify the update from RAM first. Under the standing `OWNER-2017` policy (2026-11-27), keep the one-time stock Xiaomi
+partition backups permanently and skip repeated per-install full partition backups of `boot_a`, `vendor_boot_a`, `init_boot_a`,
+ESP or `linux_data` stores; before writing, record the SHA-256 of the new image and of the rollback image, confirm the
+rollback image exists on disk and is flashable, write only the changed parts directly, verify by whole-region read-back, and
+cold-boot verify. (Any partition with device-unique non-regenerable data such as `persist` or modem/EFS calibration still
+requires a backup before any write and is never touched by the normal install flow.) Keep the previous ESP and matching
+rollback files available until the disk boot verifies the profile and resumes the Data store. [November 26 install results](results-2026-11-26.md#install) · [Support status](STATUS.md)
 
 | Update | Rollback order |
 | --- | --- |

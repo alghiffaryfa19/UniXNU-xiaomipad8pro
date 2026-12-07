@@ -38,7 +38,16 @@ for v in os systemos; do
     phys=$(echo "$att" | grep -oE '^/dev/disk[0-9]+' | head -1)
     vols=$(echo "$att" | awk '/Apple_APFS_Volume/ {print $1}')
     uuids=''
-    for d in $vols; do uuids="$uuids $(diskutil info -plist "$d" | plutil -extract VolumeUUID raw -o - - 2>/dev/null)"; done
+    for d in $vols; do
+        plist=$(diskutil info -plist "$d" 2>/dev/null)
+        u=$(printf '%s' "$plist" | plutil -extract VolumeUUID raw -o - - 2>/dev/null)
+        if [ "$v" = systemos ]; then
+            os_int=$(printf '%s' "$plist" | plutil -extract OSInternalMedia raw -o - - 2>/dev/null || true)
+            vname=$(printf '%s' "$plist" | plutil -extract VolumeName raw -o - - 2>/dev/null || true)
+            if [ "$os_int" = true ] && [ "$vname" = Update ]; then continue; fi
+        fi
+        uuids="$uuids $u"
+    done
     [ -n "$phys" ] && { hdiutil detach "$phys" > /dev/null 2>&1 || hdiutil detach -force "$phys" > /dev/null 2>&1; }
     detach_rc=$?
     [ "$attach_rc" = 0 ] && [ "$detach_rc" = 0 ] && [ "$uuids" = " $want_uuid" ]

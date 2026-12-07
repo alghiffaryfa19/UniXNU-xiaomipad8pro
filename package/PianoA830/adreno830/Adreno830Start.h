@@ -116,7 +116,7 @@ enum : uint16_t {
 /* S6/S7: the module's own step numbers (A830CpStep*, A830ZapStep*: 4.8 and 4.11 steps written so the two hex digits read as
  * the design's step, 9a = 0x9A, SQE start 0x40, ME_INIT wait 0x41), plus the orchestrator's: */
 enum : uint16_t {
-    A830S6StepLlcc=0x20,       /* LLCC slices 9/11 (record only: a slice that fails is left out, step 9a then skipped) */
+    A830S6StepLlcc=0x20,       /* LLCC slices 9/11, verified together before GBIF routing */
     A830S6StepAttach=0x21,     /* binding the CP to the ring and the SMMU check */
     A830S7StepZapInit=0x00,    /* binding the SCM and the metadata/region memory */
 };

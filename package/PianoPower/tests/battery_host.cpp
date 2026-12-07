@@ -74,6 +74,23 @@ int main()
     CHECK(v.external && !v.charging && !v.full && v.percent == 99);
     CHECK(v.timeRemaining == kTimeUnknown && v.adapterMa == 3000 && v.adapterWatts == 15);   // the Mac's port: Rp 0x2 is 3.0 A
   }
+  // B5 uses ExternalConnected to select the active source preference. A readable port is
+  // authoritative across a dock/undock, including net discharge on AC and a lagging gauge.
+  {
+    const PortState docked = source(0x2);
+    PortState undocked;
+    undocked.ok = true;
+    const int currents[] = {-400, 0, 400};
+    for (const int ma : currents) {
+      const GaugeReading g = pack(4100, ma, ma, 80, 3680, 4600, 4600, 290, ma < 0 ? kGaugeDsg : 0, 113);
+      const PackReading p = combinePacks(&g, 1);
+      CHECK(p.charging == (ma > 0));
+      const auto ac = mapBattery(&g, 1, p, &docked, 0);
+      const auto battery = mapBattery(&g, 1, p, &undocked, 0);
+      CHECK(ac.known && ac.external && ac.charging == (ma > 0));
+      CHECK(battery.known && !battery.external && !battery.charging);
+    }
+  }
   // Full: both packs report FC on power.
   {
     const GaugeReading g[2] = {pack(4480, 0, 0, 100, 4344, 4344, 5000, 290, kGaugeFc, 113), pack(4479, 0, 0, 100, 4290, 4290, 5000, 300, kGaugeFc, 114)};

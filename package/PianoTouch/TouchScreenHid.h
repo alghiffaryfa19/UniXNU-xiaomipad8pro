@@ -6,7 +6,7 @@
 // Touch Screen usage, and WindowServer turns the digitizer events of a service that conforms to Digitizer / Touch Screen into
 // direct-touch events (touches at the finger; AppKit's touch views get them, the others a click, scroll, magnify or rotation).
 // Written from the HID 1.11 specification and the HID Usage Tables (pages 0x01 and 0x0D); no Apple descriptor or payload.
-// Report (ID 1, 49 bytes): eight slots of 6 bytes. A slot: byte 0 bit 0 Tip Switch, 1 In Range, 2 Touch Valid (confidence), 3 Untouch
+// Report (ID 1, 61 bytes): ten slots of 6 bytes. A slot: byte 0 bit 0 Tip Switch, 1 In Range, 2 Touch Valid (confidence), 3 Untouch
 // (with the tip: the touch is cancelled), bits 4-7 zero; byte 1 the Contact Identifier (0 = an empty slot; TouchNative.h uses
 // slot + 1, a path index BackBoard keeps under 30); bytes 2-3 X, 4-5 Y, LE16 in 0..32767 over the rotated desktop (or the panel,
 // TouchNative.h's axes). Physical extents: the panel's 236.8 x 158.1 mm in 0.1 mm (IOHIDEventDriver's SurfaceDimensions).
@@ -20,8 +20,8 @@ namespace pianotouch {
 // "Apple": AppleMultitouchDriver's "AppleMultitouchHIDService (0x0D,0x04)" personality would take an Apple touch screen for the
 // multitouch parser.
 constexpr uint32_t kScreenVendorId = 0x1af4, kScreenProductId = 0x5453, kScreenLocationId = 0x50545300;
-constexpr unsigned kScreenSlots = 8, kScreenSlotBytes = 6;
-constexpr unsigned kScreenReportBytes = 1 + kScreenSlots * kScreenSlotBytes;   // 49
+constexpr unsigned kScreenSlots = 10, kScreenSlotBytes = 6;
+constexpr unsigned kScreenReportBytes = 1 + kScreenSlots * kScreenSlotBytes;
 constexpr uint8_t kScreenReportId = 1;
 constexpr int32_t kScreenMax = 32767;
 constexpr int32_t kScreenPhysW = 2368, kScreenPhysH = 1581;   // 0.1 mm: 3200 and 2136 pixels of 74 um
@@ -33,7 +33,7 @@ constexpr uint8_t kUsageTouchScreen = 0x04, kUsageFinger = 0x22, kUsageInRange =
 constexpr uint8_t kSlotTip = 0x01, kSlotInRange = 0x02, kSlotValid = 0x04, kSlotUntouch = 0x08;
 
 struct ScreenDescriptor {
-  uint8_t bytes[768];
+  uint8_t bytes[1024];
   unsigned length;
 };
 
@@ -111,7 +111,7 @@ inline bool screenUuidValid(const char *u)
   return u[36] == 0;
 }
 
-// The report of eight slots: 49 bytes, the report ID first. Returns its length.
+// The report of all slots, the report ID first. Returns its length.
 inline unsigned screenReport(const ScreenSlot slots[kScreenSlots], uint8_t out[kScreenReportBytes])
 {
   out[0] = kScreenReportId;

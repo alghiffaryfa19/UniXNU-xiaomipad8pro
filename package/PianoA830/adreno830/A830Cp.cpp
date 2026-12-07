@@ -252,11 +252,23 @@ IOReturn A830Cp::initLocked(const A830HwInitConfig &config)
         A830_TRY(write(A830CpStepBicubic,A8XX_TPL1_BICUBIC_WEIGHTS_TABLE(i),A830HwInitBicubic[i]));
     /* 9. UCHE client prefetch. */
     A830_TRY(write(A830CpStepClientPf,A8XX_UCHE_CLIENT_PF,A830_UCHE_CLIENT_PF_VALUE));
-    /* 9a. (M11) the GPU blocks' LLCC sub-cache id, only when the GPU slice is active (KGSL _llc_configure_gpu_scid);
-     *     rewritten at every GX power-up because these registers do not survive it. */
+    /* 9a. Program the GPU route after both slices are active. Confirm both GBIF words before starting the CP. */
     if(config.llcc_scid) {
-        A830_TRY(write(A830CpStepScache,A8XX_GBIF_SCACHE_CNTL1,A8XX_GBIF_SCACHE_CNTL1_SCID(config.llcc_scid)));
-        A830_TRY(write(A830CpStepScache,A8XX_GBIF_SCACHE_CNTL0,A8XX_GBIF_SCACHE_CNTL0_SCID(config.llcc_scid)));
+        const uint32_t want1=A8XX_GBIF_SCACHE_CNTL1_SCID(config.llcc_scid);
+        const uint32_t want0=A8XX_GBIF_SCACHE_CNTL0_SCID(config.llcc_scid);
+        A830_TRY(write(A830CpStepScache,A8XX_GBIF_SCACHE_CNTL1,want1));
+        A830_TRY(write(A830CpStepScache,A8XX_GBIF_SCACHE_CNTL0,want0));
+        A830_TRY(barrier(A830CpStepScache));
+        const IOReturn read1=read(A830CpStepScache,A8XX_GBIF_SCACHE_CNTL1,&record_.scache_cntl1);
+        const A830CpFailure first=failure_;
+        const IOReturn read0=read(A830CpStepScache,A8XX_GBIF_SCACHE_CNTL0,&record_.scache_cntl0);
+        record_.scache_valid=(read1?0u:2u)|(read0?0u:1u);
+        if(read1) {failure_=first;return read1;}
+        if(read0)return read0;
+        if(record_.scache_cntl1!=want1)
+            return fail(A830CpStepScache,A830ReasonReadback,A8XX_GBIF_SCACHE_CNTL1,record_.scache_cntl1,want1,kIOReturnIOError);
+        if(record_.scache_cntl0!=want0)
+            return fail(A830CpStepScache,A830ReasonReadback,A8XX_GBIF_SCACHE_CNTL0,record_.scache_cntl0,want0,kIOReturnIOError);
     }
     /* 10. The non-context table pipe by pipe: PIPE_NONE entries with the aperture at 0, then BR, BV, AQE0/1, DDE_BR/BV. */
     for(uint32_t pipe=A8XX_PIPE_NONE;pipe<=A8XX_PIPE_DDE_BV;++pipe) {
@@ -321,6 +333,7 @@ IOReturn A830Cp::hwInit(const A830HwInitConfig &config)
         return fail(A830CpStepClearHalt,A830ReasonArgument,0,config.highest_bank_bit,A830_HIGHEST_BANK_BIT,kIOReturnBadArgument);
     io_error_=false;
     lock();
+    record_.scache_cntl1=record_.scache_cntl0=record_.scache_valid=0;
     IOReturn status=initLocked(config);
     if(status) {
         const A830CpFailure first=failure_;

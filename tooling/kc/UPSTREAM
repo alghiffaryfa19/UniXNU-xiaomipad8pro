@@ -1,0 +1,54 @@
+UniXNU-piano owns the Python and shell implementations in this directory.
+Their SPDX identifier is BSD-2-Clause-Patent. See LICENSE for the copyright,
+redistribution terms, patent grant and disclaimer. The release recipe
+archives this notice and the license with the tools.
+
+Compatibility reference
+
+Droid-VM/macOS-DroidVM, maintained by lateautumn233:
+https://github.com/Droid-VM/macOS-DroidVM/tree/abcbc18f4791b9cd4a3b2a52c92ef8382435376d
+
+The table records the behavior references used to develop and compare the
+local implementations. The pinned files did not declare license terms.
+The original source files serve as local comparison inputs.
+
+Local file                    Reference file(s) at the upstream commit
+---------------------------   -------------------------------------------------
+kc_layout.py                  k27/kc27-layout.py
+kc-build.py                   scripts/kc-build.py, scripts/kc_reloc.py
+kc_emit.py                    scripts/kc-build.py
+kc_native.py                  scripts/kc_native.py
+fileset_kc.py                  scripts/fileset_kc.py
+kc_vtable.py                  scripts/kc-vtable.py
+gen-iomfb-abi.py               scripts/gen-iomfb-abi.py
+ptrauth_disc.py                scripts/ptrauth_disc.py
+kc-disasm.py                   scripts/kc-disasm.py
+kc-keep.txt                   configs/kc-keep.txt (bundle identifiers)
+
+UniXNU-piano's transition delta is based on the above commit and recorded
+as Git tree 544f9468b660aabbc73ee24638adabd14c274671. Its attribution and
+patch history are in patches/k27-tree/README.md.
+
+- patches/k27-tree/0001 supplies the 27.0.1 AMFI rebind behavior
+  (k27/kc-build27-piano.py) and the added DriverKit serial keep root.
+  The DiskImages keep roots come from tooling/kc/build-kc-k27.sh.
+- patches/k273-kc/0001 supplies the AMFI target lookup
+  (k27/kc-build273-piano.py), layout changes for the wider mac17j header and
+  descriptor roots, and the check for unused top-level SPTM segments.
+- patches/k27-kc/0001 supplies the largest-first best-fit placement policy.
+  patches/k27-kc/0002 supplies the relocation-free __const placement policy.
+- kc_prelink.py retains UniXNU-piano's codeless interface normalization,
+  originally in tooling/k27/normalize-bluetooth-codeless.py.
+
+Format and ABI references
+
+Apple's Mach-O load commands and dyld's format-8 chained pointer definitions:
+https://github.com/apple-oss-distributions/xnu/blob/main/EXTERNAL_HEADERS/mach-o/loader.h
+https://github.com/apple-oss-distributions/dyld/blob/main/include/mach-o/fixup-chains.h
+
+Clang's pointer-authentication ABI and stable string discriminator:
+https://github.com/llvm/llvm-project/blob/main/clang/docs/PointerAuthentication.md
+https://github.com/llvm/llvm-project/blob/main/llvm/lib/Support/SipHash.cpp
+
+The fixture comparisons use Apple binaries supplied by path. See
+tooling/repro/pins.json for their SHA-256 pins and docs/ci.md for test commands.

@@ -30,3 +30,22 @@ logs addresses, or prints advertisement data. A TCC refusal is reported as a
 client-authorization failure rather than an RF result. `--status` queries the
 ObjC host-controller power state only; the existence of the default controller
 object alone does not establish that the controller is available.
+
+The test-peer modes act only on the one address given on the command line
+(docs/drivers/bluetooth.md 8.9): `--pair ADDR SECONDS` (IOBluetoothDevicePair;
+Just Works / numeric comparison confirmed and legacy PIN 0000 replied only for
+that device; every delegate callback is a line with its status and time),
+`--unpair ADDR`, `--paired [ADDR]` (devices by their last two octets only),
+`--hid-connect ADDR SECONDS [page|wait|l2cap]` (page the device and wait for the
+IOHIDDevice macOS's HID host creates, or only wait for the peer's own
+connection, or open the HID PSMs 0x11/0x13 itself and decode the input reports),
+`--hid-watch ADDR|entry=0xID SECONDS [product=NAME]` (IOKit: opens, without
+seizing, that device's IOHIDDevices, matched by bluetoothd's SerialNumber or
+LocationID in either byte order, else the one Bluetooth IOHIDDevice named as
+the device; counts key downs, decoded text and mouse motion; it also polls
+IOHIDSystem's HIDIdleTime) and `--le-pair ADDR SECONDS` (`--le-pair`
+with the peripheral's address checked when CoreBluetooth reports one). Each
+stage is one `piano-bt-path1 MODE: key=value ...` line. The probe's signature
+changes with them, so its CDHash must be in the booted ESP trust cache before
+the new binary replaces the installed one. `tests/test-probe-util.py` checks the
+pure helpers (`probe-util.h`) and the argument handling on the host.

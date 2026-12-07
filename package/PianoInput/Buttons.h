@@ -36,30 +36,49 @@ inline uint8_t decodeKeys(uint8_t pon, uint8_t gpio)
                  ((gpio & kGpioLevel) ? 0 : kKeyVolumeUp));
 }
 
-// A key changes state after its new state has been read for kDebounceMs. A sample that could not be read counts as all keys up,
-// so a bus fault longer than the debounce releases everything instead of leaving a key stuck down. A key down in the first
-// stable state (held at start, or a level that reads as held when it is not) is reported only after it has been up once.
+// A key changes state after its new state has been read for kDebounceMs. An unreadable key is released after a sustained fault
+// so HID cannot get stuck. A fault-induced release cannot rearm a key. A key held at start or resume is ignored
+// until it has been observed up.
 class Debounce {
  public:
   // Returns the keys to report as down after the sample taken at `ms` (milliseconds, any origin).
   uint8_t update(bool valid, uint8_t keys, uint64_t ms)
   {
+    return updateKeys(valid ? kKeysAll : 0, keys, ms);
+  }
+  uint8_t updateKeys(uint8_t validKeys, uint8_t keys, uint64_t ms)
+  {
     uint8_t down = 0;
     for (unsigned i = 0; i < sizeof kBits; ++i) {
       Key &k = state_[i];
+      const bool valid = validKeys & kBits[i];
+      const bool power = kBits[i] == kKeyPower;
       const bool pressed = valid && (keys & kBits[i]);
+      if (power && valid && resume_) {
+        // The kernel has already waited for the wake press's release. A first good
+        // up sample can arm the next press immediately; held at resume stays ignored.
+        k.armed = !pressed;
+        resume_ = false;
+      }
       if (!k.primed || pressed != k.candidate || ms < k.since) {
         k.candidate = pressed;
         k.since = ms;
         k.primed = true;
       } else if (ms - k.since >= kDebounceMs) {
+        // After a synthetic release, wait for real up before allowing another press. A volume key already
+        // known up before an outage can still report its next press. Power is always disarmed on sustained loss.
+        if (!pressed && (valid || k.stable || power)) k.armed = valid;
         k.stable = pressed;
         k.settled = true;
-        if (!pressed) k.armed = true;
       }
       if (k.stable && k.armed) down |= kBits[i];
     }
     return down;
+  }
+  void resetAfterSleep()
+  {
+    *this = Debounce();
+    resume_ = true;
   }
   // A key reads down, is held down, or a change is being debounced: poll fast.
   bool busy() const
@@ -76,6 +95,7 @@ class Debounce {
     uint64_t since = 0;
   };
   Key state_[sizeof kBits];
+  bool resume_ = false;
 };
 
 // The poll loop's period: kPollMs while the keys are busy and kActiveHoldMs after, then idleMs (piano-input-idle; 0, or anything

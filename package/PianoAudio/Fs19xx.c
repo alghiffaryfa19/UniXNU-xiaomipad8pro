@@ -231,16 +231,27 @@ static int soft_reset(Fs19xx *a)
     return Fs19xxErrTimeout;
 }
 
-int fs19xx_shutdown(Fs19xx *a)
+int fs19xx_shutdown_begin(Fs19xx *a)
 {
     int r = 0;
     r |= fs19xx_write(a, FS19XX_REG_DACCTRL, FS19XX_DACCTRL_MUTE);
     r |= fs19xx_write(a, FS19XX_REG_PWRCTRL, FS19XX_PWRCTRL_PWDN);
-    sleep_us(a, 35000);
+    return r;
+}
+
+int fs19xx_shutdown_finish(Fs19xx *a, int r)
+{
     r |= fs19xx_write(a, FS19XX_REG_SYSCTRL, 0);
     a->muted = 1;
     if (a->state == Fs19xxPlaying || a->state == Fs19xxReady) a->state = r ? Fs19xxFailed : Fs19xxReady;
     return r ? Fs19xxErrBus : Fs19xxOk;
+}
+
+int fs19xx_shutdown(Fs19xx *a)
+{
+    const int r = fs19xx_shutdown_begin(a);
+    sleep_us(a, FS19XX_STOP_WAIT_US);
+    return fs19xx_shutdown_finish(a, r);
 }
 
 int fs19xx_configure(Fs19xx *a, const Fs19xxPreset *p)
@@ -259,11 +270,9 @@ int fs19xx_configure(Fs19xx *a, const Fs19xxPreset *p)
     return Fs19xxOk;
 }
 
-int fs19xx_start(Fs19xx *a, uint32_t rate, uint32_t bit_clock, unsigned gain, int muted)
+int fs19xx_start_prepare(Fs19xx *a)
 {
     if (a->state != Fs19xxReady) return Fs19xxErrState;
-    if (rate != 48000 || bit_clock != 6144000) return Fs19xxErrArg;
-    const unsigned g = fs19xx_gain_clamp(gain);
     uint16_t i2s;
     int r = fs19xx_read(a, FS19XX_REG_I2SCTRL, &i2s);
     if (!r) r = fs19xx_write(a, FS19XX_REG_I2SCTRL, (uint16_t)((i2s & ~(FS19XX_I2SCTRL_SR_MASK | FS19XX_I2SCTRL_DOE)) |
@@ -273,24 +282,47 @@ int fs19xx_start(Fs19xx *a, uint32_t rate, uint32_t bit_clock, unsigned gain, in
     if (!r) r = fs19xx_write(a, FS19XX_REG_PLLCTRL2, FS19XX_PLL2_6M144);
     if (!r) r = fs19xx_write(a, FS19XX_REG_PLLCTRL3, FS19XX_PLL3_6M144);
     if (!r) r = fs19xx_write(a, FS19XX_REG_OTPACC, 0);
-    if (!r) r = fs19xx_write(a, FS19XX_REG_SYSCTRL, FS19XX_SYSCTRL_ON);
+    return r;
+}
+
+int fs19xx_start_power(Fs19xx *a, unsigned gain, int muted)
+{
+    if (a->state != Fs19xxReady) return Fs19xxErrState;
+    const unsigned g = fs19xx_gain_clamp(gain);
+    int r = fs19xx_write(a, FS19XX_REG_SYSCTRL, FS19XX_SYSCTRL_ON);
     if (!r) r = fs19xx_write(a, FS19XX_REG_PWRCTRL, 0);
     if (!r) r = fs19xx_write(a, FS19XX_REG_VOLCTRL, (uint16_t)(g << 8 | 0x00c0u));
     if (!r && !muted) r = fs19xx_write(a, FS19XX_REG_DACCTRL, FS19XX_DACCTRL_UNMUTE);
-    sleep_us(a, 10000);
-    if (!r) {
-        uint16_t ts;
-        r = fs19xx_read(a, FS19XX_REG_TSCTRL, &ts);
-        if (!r) r = fs19xx_write(a, FS19XX_REG_TSCTRL, (uint16_t)(ts | FS19XX_TSCTRL_TSEN));
-    }
+    return r;
+}
+
+int fs19xx_start_finish(Fs19xx *a, unsigned gain, int muted)
+{
+    if (a->state != Fs19xxReady) return Fs19xxErrState;
+    uint16_t ts;
+    int r = fs19xx_read(a, FS19XX_REG_TSCTRL, &ts);
+    if (!r) r = fs19xx_write(a, FS19XX_REG_TSCTRL, (uint16_t)(ts | FS19XX_TSCTRL_TSEN));
+    if (r) return r;
     a->state = Fs19xxPlaying;
+    a->gain = (uint8_t)fs19xx_gain_clamp(gain);
+    a->muted = muted ? 1 : 0;
+    return Fs19xxOk;
+}
+
+int fs19xx_start(Fs19xx *a, uint32_t rate, uint32_t bit_clock, unsigned gain, int muted)
+{
+    if (a->state != Fs19xxReady) return Fs19xxErrState;
+    if (rate != 48000 || bit_clock != 6144000) return Fs19xxErrArg;
+    int r = fs19xx_start_prepare(a);
+    if (!r) r = fs19xx_start_power(a, gain, muted);
+    sleep_us(a, FS19XX_START_WAIT_US);
+    if (!r) r = fs19xx_start_finish(a, gain, muted);
     if (r) {
+        a->state = Fs19xxPlaying;
         fs19xx_shutdown(a);
         a->state = Fs19xxFailed;
         return a->last_error = r;
     }
-    a->gain = (uint8_t)g;
-    a->muted = muted ? 1 : 0;
     return Fs19xxOk;
 }
 

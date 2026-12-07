@@ -4,7 +4,7 @@
 #   environment: PIANO_K27_TREE (the k27 tree, read only), K27_OBJ (default k27-native-obj)
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
-. "$D/tooling/k27/k27-tree.sh"; K=$PIANO_K27_TREE
+. "$D/tooling/k27/kext-inputs.sh" headers
 python3 "$D/tooling/k27/build-native-kext.py" NativeRamBlock "$D/package/NativeRamBlock/NativeRamBlock.cpp" "$D/tooling/k27/NativeKextGlue.cpp" \
-  -I "$D/package/NativeRamBlock" -I "$K/out/x12377/storage-abi/include" -I "$K/out/x12377/xnu-m/osfmk" \
+  -I "$D/package/NativeRamBlock" -I "$K27_HEADER_ROOT/storage-abi/include" -I "$K27_PRIVATE_HEADERS" \
   -D U:TARGET_OS_OSX -D TARGET_OS_OSX=1 --obj "${K27_OBJ:-k27-native-obj}"

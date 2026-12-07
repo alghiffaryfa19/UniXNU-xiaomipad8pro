@@ -51,7 +51,7 @@ int piano_audio_input_channels(void);
 /* PianoAudioDevice.cpp: links its classes under IOAudio2Family's (IOAudio2Device, IOAudio2DeviceUserClient) and publishes the
  * "Speaker" and "Mic" devices on the transport. The devices published (bit 0 Speaker, bit 1 Mic), or -1 (the family's classes not
  * found, or neither device published). Once. */
-int piano_audio_devices_attach(const PianoPcmTransport *transport);
+int piano_audio_devices_attach(const PianoPcmTransport *transport, uint32_t initial_volume);
 /* How far it got: 0 not tried, 1 transport set, 2 family loaded, 3 classes linked, 4 published; negative: failed there. */
 int piano_audio_devices_stage(void);
 /* PianoAudioDevice.cpp, vol-floor1: re-issues the Speaker device's current {volume, mute} on the transport's control (the live

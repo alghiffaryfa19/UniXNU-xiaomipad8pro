@@ -40,7 +40,7 @@
 #                (the private files below)
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
-. "$D/tooling/k27/k27-tree.sh"; K=$PIANO_K27_TREE
+. "$D/tooling/k27/kext-inputs.sh"; K=$K27_KEXT_TREE
 P=$D/package/PianoAudio; O=$D/out/native-kexts/PianoAudio
 bash "$P/tests/run-audio-host.sh" --out "$O/host-tests"
 # The copies stay byte for byte their originals (but for their provenance lines), which their owners never have to change.
@@ -140,4 +140,4 @@ KERNEL=${K27_KERNEL:-$K/out/k27/kernel-k27-0059-native.macho}
 KC_BASE=${KC_BASE:-$K/out/kc/kc27.bin}
 LOG=()
 [ ! -f "$D/out/k27/kc-k27-native.log" ] || LOG=(--kc-log "$D/out/k27/kc-k27-native.log")
-[ ! -f "$KC_BASE" ] || python3 "$D/tooling/k27/check-audio2-family.py" "$KC_BASE" --tree "$K" ${LOG[@]+"${LOG[@]}"} >&2
+[ ! -f "$KC_BASE" ] || python3 "$D/tooling/k27/check-audio2-family.py" "$KC_BASE" ${LOG[@]+"${LOG[@]}"} >&2

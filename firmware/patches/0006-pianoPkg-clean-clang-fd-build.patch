@@ -1,0 +1,21 @@
+diff --git a/uefi/patches/mu-basecore.patch b/uefi/patches/mu-basecore.patch
+--- a/uefi/patches/mu-basecore.patch
++++ b/uefi/patches/mu-basecore.patch
+@@ -263,2 +263,17 @@
+  # MU_CHANGE [BEGIN] - TCBZ2506
+  [FeaturePcd]
++diff --git a/ArmPkg/Library/ArmPsciResetSystemLib/ArmPsciResetSystemLib.inf b/ArmPkg/Library/ArmPsciResetSystemLib/ArmPsciResetSystemLib.inf
++--- a/ArmPkg/Library/ArmPsciResetSystemLib/ArmPsciResetSystemLib.inf
+++++ b/ArmPkg/Library/ArmPsciResetSystemLib/ArmPsciResetSystemLib.inf
++@@ -18,2 +18,3 @@
++   LIBRARY_CLASS                  = ResetSystemLib
+++  LIBRARY_CLASS                  = HwResetSystemLib
++   CONSTRUCTOR                    = ArmPsciResetSystemLibConstructor
++diff --git a/BaseTools/BinWrappers/PosixLike/GenericShellWrapper b/BaseTools/BinWrappers/PosixLike/GenericShellWrapper
++--- a/BaseTools/BinWrappers/PosixLike/GenericShellWrapper
+++++ b/BaseTools/BinWrappers/PosixLike/GenericShellWrapper
++@@ -2,3 +2,3 @@
++
++-full_cmd=${BASH_SOURCE[-1]:-$0} # see http://mywiki.wooledge.org/BashFAQ/028 for a discussion of why $0 is not a good choice here
+++full_cmd=${BASH_SOURCE[1]:-$0} # see http://mywiki.wooledge.org/BashFAQ/028 for a discussion of why $0 is not a good choice here
++ dir=$(dirname "$full_cmd")

@@ -17,7 +17,7 @@ using addr64_t=uint64_t;
 inline void *IOMallocZero(size_t bytes) {return std::calloc(1,bytes);}
 constexpr IOReturn kIOReturnSuccess=0,kIOReturnBadArgument=1,kIOReturnBusy=2,
  kIOReturnNoResources=3,kIOReturnNoMemory=4,kIOReturnUnsupported=5,
- kIOReturnNotReady=6,kIOReturnIOError=7,kIOReturnTimeout=8;
+ kIOReturnNotReady=6,kIOReturnIOError=7,kIOReturnTimeout=8,kIOReturnAborted=static_cast<IOReturn>(0xe00002ebu);
 using IODirection=unsigned;
 constexpr unsigned kIODirectionOut=2,kIODirectionInOut=3,kIOMemoryMapperNone=0x800,kIOMemoryPhysicallyContiguous=0x10,kIOMemoryPersistent=0x10000;
 constexpr unsigned kIOMemoryPageable=0x100000,kIOMapWriteCombineCache=0x200000;
@@ -42,6 +42,7 @@ struct MemoryFixture {
     /* UniXNU-piano (GPU-PAGED P1b): prepare() of a pageable object spends this long per 4 KiB page (the tablet's wiring is 0.5-3 us per
      * page); prepare call number prepare_fail_at (1-based, all objects) fails. prepare() may run on several threads at once. */
     unsigned prepare_ns_per_page=0,prepare_fail_at=0,prepare_calls=0;
+    IOReturn (*prepare_hook)(size_t bytes)=nullptr;
     unsigned multi_created=0,multi_live=0;
     IOReturn cpu_status=kIOReturnSuccess;
     SegmentMode mode=Contiguous;
@@ -107,6 +108,7 @@ public:
             const auto until=std::chrono::steady_clock::now()+std::chrono::nanoseconds(uint64_t(fixture.prepare_ns_per_page)*(bytes/4096));
             while(std::chrono::steady_clock::now()<until) {}
         }
+        if(!fail && fixture.prepare_hook)return fixture.prepare_hook(bytes);
         return fail?kIOReturnIOError:kIOReturnSuccess;
     }
     IOReturn complete() {std::lock_guard<std::recursive_mutex> guard(lock());++fixture.completed;return fixture.complete_fail?kIOReturnIOError:kIOReturnSuccess;}

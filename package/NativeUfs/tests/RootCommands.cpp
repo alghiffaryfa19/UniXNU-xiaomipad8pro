@@ -5,6 +5,75 @@
 // RootQueue.h's hostLinkCommand taking DME_HIBERNATE_ENTER too, which must change nothing here (native-ufs-suspend=0 is today's).
 #include "UfsModel.h"
 
+static void checkWriteCacheMaintenance (bool direct, bool fua, Fault fault)
+{
+  reset (fault);
+  uint8_t *stage = memory + ufsSlotDataOffset (2);
+  if (direct) gTestDmaStage = stage;
+  const uint32_t bytes = direct ? 4096 : kDataMax;
+  const uint64_t payload = gHost.phys + ufsSlotDataOffset (direct ? 2 : 0);
+  unsigned cleans = 0, invalidates = 0, responses = 0;
+  m.onCache = [&] (bool clean, uint64_t address, uint64_t length) {
+    if (address == payload) {
+      assert (length == bytes);
+      if (clean) {
+        assert (m.doorbells == cleans);
+        ++cleans;
+      } else {
+        ++invalidates;
+      }
+    }
+    if (!clean && address == gHost.phys + ufsSlotUcdOffset (0)) {
+      assert (length == kPrdtOffset && m.doorbells > responses);
+      ++responses;
+    }
+  };
+  const bool retry = fault == Fault::Busy || fault == Fault::TaskSetFull;
+  if (retry) m.busyLeft = 1;
+  assert (hostStoreOpen (100, 64));
+  for (uint32_t i = 0; i < bytes; ++i) stage[i] = uint8_t (i / 64 + i);
+  const std::vector<uint8_t> expected (stage, stage + bytes);
+  bool live = true;
+  const IOReturn status = hostWrite4k (0, 100, bytes / 4096, stage, fua, &live);
+  const bool outstanding = fault == Fault::Timeout || fault == Fault::Fatal || fault == Fault::StuckWithReply;
+  assert ((status == kIOReturnSuccess) == (fault == Fault::None || retry));
+  assert (live == (direct && outstanding));
+  assert (cleans == (retry ? 2U : 1U) && m.doorbells == cleans);
+  assert (invalidates == 0 && responses == (outstanding ? 0 : cleans));
+  assert (m.device[ufsSlotUcdOffset (0) + 17] == (fua ? 8 : 0));
+  assert (std::equal (expected.begin (), expected.end (), stage));
+  if (!outstanding) assert (m.written == expected);
+}
+
+static void checkReadCacheMaintenance (bool direct, Fault fault)
+{
+  reset (fault);
+  auto *stage = memory + ufsSlotDataOffset (2);
+  if (direct) gTestDmaStage = stage;
+  memset (stage, 0xa5, 4096);
+  const uint64_t payload = gHost.phys + ufsSlotDataOffset (direct ? 2 : 0);
+  unsigned cleans = 0, invalidates = 0, responses = 0;
+  m.onCache = [&] (bool clean, uint64_t address, uint64_t length) {
+    if (!clean && address == gHost.phys + ufsSlotUcdOffset (0)) ++responses;
+    if (address != payload) return;
+    assert (length == 4096);
+    if (clean) assert (m.doorbells == cleans++);
+    else assert (m.doorbells == ++invalidates && responses == invalidates);
+  };
+  const bool retry = fault == Fault::Busy || fault == Fault::TaskSetFull;
+  if (retry) m.busyLeft = 1;
+  bool live = true;
+  const auto status = hostRead4k (0, 1, 1, stage, &live);
+  const bool complete = fault != Fault::Timeout && fault != Fault::Fatal && fault != Fault::StuckWithReply;
+  const bool success = fault == Fault::None || retry;
+  assert ((status == kIOReturnSuccess) == success);
+  assert (live == (direct && !complete));
+  assert (cleans == (retry ? 2U : 1U) && m.doorbells == cleans);
+  assert (invalidates == (complete ? cleans : 0) && responses == invalidates);
+  const uint8_t byte = success || (direct && complete) ? 0x7b : 0xa5;
+  assert (std::all_of (stage, stage + 4096, [byte] (uint8_t x) { return x == byte; }));
+}
+
 int main ()
 {
   reset ();
@@ -148,6 +217,26 @@ int main ()
   assert (hostStoreOpen (100, 64));
   { std::vector<uint8_t> data (8192, 0x55); assert (hostWrite4k (0, 110, 2, data.data ()) == 0 && m.written == data); }
   assert (hostSyncCache () == 0 && gSlotFree == (1U << (kRegionSlots - 1)) - 1 && m.syncs == 1);
+  reset ();
+  assert (!hostStoreOpen (UINT32_MAX, 2) && !hostStoreOpen (UINT64_MAX, 1));
+  assert (hostStoreOpen (UINT32_MAX, 1));
+  assert (hostWrite4k (0, UINT32_MAX, 1, out.data (), true) == kIOReturnSuccess);
+  assert (hostWrite4k (0, UINT32_MAX, 2, out.data (), true) == kIOReturnBadArgument && m.doorbells == 1);
+  reset ();
+  assert (hostSharedOpen ({300, 2}));
+  assert (!hostStoreOpen (299, 2) && !hostLogOpen (301, 2));
+  assert (hostStoreOpen (100, 64));
+  assert (hostWrite4k (0, 300, 1, out.data (), true) == kIOReturnBadArgument);
+  assert (hostWrite4k (0, 100, 1, out.data (), true, nullptr, true) == kIOReturnBadArgument);
+  assert (hostWrite4k (0, 299, 2, out.data (), true, nullptr, true) == kIOReturnBadArgument);
+  assert (hostWrite4k (0, 301, 2, out.data (), true, nullptr, true) == kIOReturnBadArgument && !m.doorbells);
+  assert (hostWrite4k (0, 301, 1, out.data (), true, nullptr, true) == kIOReturnSuccess);
+  assert (m.device[ufsSlotUcdOffset (0) + 17] == 8 && hostSyncCache () == 0 && m.syncs == 1);
+  reset (Fault::Timeout);
+  assert (hostSharedOpen ({300, 2}));
+  assert (hostWrite4k (0, 300, 1, out.data (), true, nullptr, true) != 0);
+  assertQuarantined ();
+  assert (hostWrite4k (0, 301, 1, out.data (), true, nullptr, true) == kIOReturnBadArgument && m.doorbells == 1);
   reset (Fault::Busy); m.busyLeft = 3; assert (hostRead4k (0, 1, 1, out.data ()) == 0 && !gHost.poisoned);
   reset (Fault::TaskSetFull); m.busyLeft = 5; assert (hostStoreOpen (100, 64));
   { std::vector<uint8_t> data (4096, 0x66); assert (hostWrite4k (0, 100, 1, data.data ()) == 0 && m.written == data); }
@@ -177,7 +266,13 @@ int main ()
   ++gSlotsBusy;
   hostSlotGive (single, pooled);
   assert (gSlotFree == 1 && !gSlotsBusy && !gSlotPreferred);
+  const auto beforePanic = m.doorbells;
   gHostPanic = true; assert (hostRead4k (0, 1, 1, out.data ()) == 0 && m.lastSlot == 0);
+  assert (hostRead4k (0, 2, 1, out.data ()) == 0 && m.doorbells == beforePanic + 2);
+  reset (); ufs_test_slots (1);
+  assert (ufs_test_slot_take () == 0);
+  gHostPanic = true;
+  assert (hostRead4k (0, 1, 1, out.data ()) == kIOReturnNotReady && !m.doorbells && !gHost.poisoned);
   // Tracked Data buffers: the actual transport distinguishes a live caller PRDT
   // from a completed error, a refusal before ringing and a timeout in the bounce area.
   uint8_t *stage = memory + ufsSlotDataOffset (2);
@@ -217,6 +312,16 @@ int main ()
     memcpy (&high, entry + 4, sizeof (high));
     assert ((uint64_t (high) << 32 | low) == gHost.phys + ufsSlotDataOffset (0));
   }
+  for (bool direct : {false, true})
+    for (bool fua : {false, true})
+      for (Fault fault : {Fault::None, Fault::Busy, Fault::TaskSetFull, Fault::Ocs, Fault::CheckCondition,
+                          Fault::Residual, Fault::Underflow, Fault::Timeout, Fault::Fatal, Fault::StuckWithReply})
+        checkWriteCacheMaintenance (direct, fua, fault);
+  for (bool direct : {false, true})
+    for (Fault fault : {Fault::None, Fault::Busy, Fault::TaskSetFull, Fault::Ocs, Fault::CheckCondition, Fault::Empty,
+                        Fault::Tag, Fault::Residual, Fault::Underflow, Fault::Timeout, Fault::Fatal, Fault::StuckWithReply})
+      checkReadCacheMaintenance (direct, fault);
+  puts ("PASS: cache maintenance, 40 WRITE and 24 READ cases across bounce, direct, retry and faults");
   // native-ufs-suspend=0 and native-ufs-ahit absent (today's): nothing here ever held the queue, entered Hibern8 or set AHIT.
   assert (!gHostHeld && gHoldWaits == 0 && m.enterCommands == 0 && reg (0x18) == 0 && gPower.suspends == 0);
   puts ("PASS: command slots: per-slot entry, descriptor, tag and data; pool; busy and task-set-full retries; panic slot; one-slot fallback");

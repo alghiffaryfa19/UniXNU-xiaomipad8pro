@@ -31,6 +31,9 @@ import sys
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / 'tooling/kc'))
+from fileset_kc import Kernelcache
+
 DEFAULT_ABI = REPO / 'data/usb-xhci/abi-26C5035r-mac17j.json'
 SUBCLASS = 'PianoXhciHost'
 # The mangled vtable symbol of the subclass, and the two words (offset-to-top, type info) before its address point.
@@ -179,9 +182,7 @@ def write_header(abi, out):
 # ------------------------------------------------------------------------------------------- gate 1: is this the pinned collection
 def kc_vtable(kc, abi):
     """(targets, diversities, symbol names) of the class's vtable in the collection, from its chained fixups."""
-    sys.path.insert(0, str(k27_tree() / 'scripts'))
-    import fileset_kc                                     # noqa: E402  (the k27 tree is read only)
-    collection = fileset_kc.Kernelcache(Path(kc).read_bytes())
+    collection = Kernelcache(Path(kc).read_bytes())
     sites = {}
     for site, _raw, target, auth, diversity, addr_div, key in collection.chained_sites():
         sites[site] = (target, auth, diversity, addr_div, key)
@@ -202,9 +203,7 @@ def kc_vtable(kc, abi):
 
 
 def kc_instance_size(kc, cls='AppleUSBXHCI', fileset='com.apple.driver.usb.AppleUSBXHCI'):
-    sys.path.insert(0, str(k27_tree() / 'scripts'))
-    import fileset_kc                                     # noqa: E402
-    collection = fileset_kc.Kernelcache(Path(kc).read_bytes())
+    collection = Kernelcache(Path(kc).read_bytes())
     want = f'__ZN{len(cls)}{cls}9MetaClassC2Ev'
     found = [v for n, _k, _s, _d, v in collection.symbols(collection.macho(fileset)) if n == want]
     if not found:
@@ -426,9 +425,7 @@ def check_imports(abi, kc, objects, libraries):
     AppleUSBXHCI and IOUSBHostFamily, so a descriptor that names both as libraries cannot resolve it. Naming only AppleUSBXHCI is
     right anyway (that is the class we derive from, and its own bundle depends on the family).
     """
-    sys.path.insert(0, str(k27_tree() / 'scripts'))
-    import fileset_kc                                     # noqa: E402
-    collection = fileset_kc.Kernelcache(Path(kc).read_bytes())
+    collection = Kernelcache(Path(kc).read_bytes())
     exported, private = {}, {}
     for name in collection.entries:
         for sym, kind, _sect, _desc, value in collection.symbols(collection.macho(name)):
@@ -606,12 +603,6 @@ def self_test(abi):
         raise Refused('xHCI ABI gate self-test FAILED: ' + '; '.join(problems))
     return (f'xHCI ABI gate self-test: a correct {slots}-slot subclass accepted, {len(cases)} drifted vtables and a changed '
             f'collection refused')
-
-
-def k27_tree():
-    sys.path.insert(0, str(REPO / 'tooling/k27'))
-    from k27_tree import k27_tree as tree                  # noqa: E402  (PIANO_K27_TREE, read only)
-    return tree()
 
 
 def main():

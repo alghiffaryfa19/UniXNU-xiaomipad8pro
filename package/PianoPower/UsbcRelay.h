@@ -61,6 +61,18 @@ int piano_usbc_relay_receive(const uint8_t *data, uint32_t length);
 int piano_usbc_relay_pending(void);
 int piano_usbc_relay_attached(void);
 void piano_usbc_relay_observe(const PianoUsbcObservation *snapshot);
+typedef struct {
+    uint32_t generation, ticket;
+    uint64_t expires_ms;
+} PianoUsbcSourceRequest;
+PianoUsbcSourceRequest piano_usbc_relay_source(void);
+int usbc_source_request(PianoUsbcSourceRequest *request, PianoUsbcObservation *observed,
+                        uint32_t generation, uint32_t ticket, uint64_t expires_ms, uint64_t now);
+void usbc_source_observe(const PianoUsbcSourceRequest *request, PianoUsbcObservation *observed);
+
+int piano_usbc_dp_init(void);
+void piano_usbc_dp_publish(const PianoUsbcObservation *snapshot, uint64_t request, uint64_t committed);
+void piano_usbc_dp_revoke(void);
 
 /* The connector arbiter (package/include/PianoUsbcArbiter.h), PianoPower's side. start: register machdep.piano_usbc.* once (level 2).
  * pan: every message the worker takes from its ring (nonzero: a port notification the plan took; it still goes to PianoMca and the port

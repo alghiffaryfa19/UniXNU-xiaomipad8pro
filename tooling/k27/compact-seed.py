@@ -28,10 +28,9 @@ import tempfile
 from pathlib import Path
 
 D = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from k27_tree import k27_tree  # noqa: E402
-sys.path.insert(0, str(k27_tree() / 'sources/UniXNU/drivers/DarwinBoot/Test'))
-import packed_ramdisk  # noqa: E402  (read from the k27 tree, not changed)
+sys.path.insert(0, str(D / 'tooling/bootimg/darwinboot'))
+import packed_ramdisk  # noqa: E402
+
 
 
 def run(*cmd, **kw):

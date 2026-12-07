@@ -8,9 +8,8 @@ images leave the collection (§6), and says what each driver must do (§7). Tota
 
 ## 1. How the builder places a native kext
 
-The k27 tree's KC builder (`k27/kc-build27-piano.py` over `scripts/kc-build.py` and `kc_native.py`, read by
-`tooling/kc/build-kc-k27.sh`, never copied here) keeps every kept Apple kext at its 26A434 address and the kernel at
-`k27/segaddrs.sh`'s, then gives each native kext's four segments a place in one region per kind (offsets from the collection base):
+The [KC builder](../tooling/kc/kc-build.py) keeps each retained Apple kext at its collection-relative address and the native
+kernel at its linked address. It places the native kexts in four regions. The offsets below are for the 26A434 base.
 
 | Kind | Region | From | To |
 | --- | --- | --- | --- |
@@ -108,18 +107,13 @@ places it) exactly as the builds then did.
 
 ## 5. The builder: `patches/k27-kc/`
 
-Two patches to the k27 tree's builder, applied by hand (`patches/k27-kc/README.md`: `git -C "$PIANO_K27_TREE" apply ...`), each
-inert unless its switch is set (with neither, the patched builder writes main's collection byte for byte: `6ac75781...`).
+The owned linker incorporates both policies from the historical [KC builder patches](../patches/k27-kc/README.md).
 
-- **0001** (`scripts/kc-build.py`), `KC_NATIVE_PLACEMENT=best-fit`: a dry link (`kc_native.link` with an allocator that only
-  records the four sizes and stops) sizes every native kext first; then, per kind, the segments are placed largest first, each into
-  the smallest hole that holds it. The large segments get the large holes before small ones split them. The log ends the native
-  link with one `native placement (...)` line per kind (largest gap, free, gaps), and a refusal now names the kext.
-  `tooling/kc/build-kc-k27.sh` sets `KC_NATIVE_PLACEMENT=best-fit` (and notes when the tree lacks the patch), and
-  `PIANO_USBHOST_STACK=1 tooling/k27/build-native-image.sh` no longer leaves PianoTouch out when the patch is there.
-- **0002** (`scripts/kc_native.py`), `KC_NATIVE_CONST_TO_TEXT=1` (off unless set): an object's `__DATA,__const` /
-  `__DATA_CONST,__const` section without relocations (an `.incbin` image, a table of numbers) goes to the kext's `__TEXT,__const`.
-  It needs no chained fixup and stays read only; only the blobs move (main's natives' `__DATA_CONST` 833.7 -> 111.6 KiB).
+- `KC_NATIVE_PLACEMENT=best-fit` measures each native object link's four segments, then places each kind largest first in the
+  smallest suitable gap. The wrapper selects this mode by default. `first-fit` places kexts in link order. The link log
+  reports headroom for each region. The default USB-host profile includes PianoTouch with best-fit enabled.
+- `KC_NATIVE_CONST_TO_TEXT=1` moves `__DATA,__const` and `__DATA_CONST,__const` input sections without relocations into the
+  native kext's `__TEXT,__const`. The flag is off by default.
 
 Gains on main's collection (the same 21 kexts):
 

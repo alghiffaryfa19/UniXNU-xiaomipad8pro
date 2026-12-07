@@ -3,8 +3,8 @@
 // (TouchTrack.h; palms never) goes to PianoTouchScreen (TouchScreenHid.h) as a touch of its own, and macOS makes of it what a
 // touch-screen Mac makes of a finger (direct touches; for views that take none, AppKit's click, scroll, magnify, rotation and long-press
 // right click). Nothing of TouchGesture.h's pointer gestures runs meanwhile.
-// - A finger keeps one of the eight slots from its first frame to its lift; the slot's Contact Identifier is slot + 1 (IOHIDEventDriver's
-//   transducer index, BackBoard's path index, which it keeps in a 30-bit mask). A ninth finger is not sent (counted).
+// - A finger keeps one of the ten slots from its first frame to its lift; the slot's Contact Identifier is slot + 1 (IOHIDEventDriver's
+//   transducer index, BackBoard's path index, which it keeps in a 30-bit mask). Contacts above capacity are counted.
 // - Every frame with a finger down is one report (all slots); a lift is one report with the slot's tip and range cleared (its last
 //   position), after which the slot is empty (contact 0, no bits) and free from the next frame on. Nothing is sent at rest.
 // - A palm never takes a slot; a followed finger that turns palm (TouchTrack.h makes palms sticky) cancels every touch: one report with
@@ -18,6 +18,8 @@
 #define PIANO_TOUCH_NATIVE_H
 #include <stdint.h>
 #include "TouchScreenHid.h"
+#include "TouchTrack.h"
+#include "../PianoAuto/TouchRotation.h"
 
 namespace pianotouch {
 
@@ -189,6 +191,56 @@ inline void nativeUpdate(NativeRouter &r, const NativeContact *c, unsigned n, in
   if (touching > r.maxFingers) r.maxFingers = touching;
   if (send) detail::emit(r, o, out);
 }
+
+inline void nativeTrackFrame(NativeRouter &r, const Tracker &tr, uint32_t rotation, NativeOut &o)
+{
+  NativeContact c[kMaxTracks];
+  unsigned n = 0;
+  for (const Track &t : tr.t) {
+    if (t.state != TrackState::active) continue;
+    const PatPoint p = pat_rotate(rotation, t.x, t.y, kPanelW, kPanelH);
+    c[n++] = NativeContact{t.id, t.palm, p.x, p.y, t.x, t.y};
+  }
+  const PatPoint desktop = pat_rotate(rotation, 0, 0, kPanelW, kPanelH);
+  nativeUpdate(r, c, n, desktop.width, desktop.height, kPanelW, kPanelH, o);
+}
+
+// If a submission fails, the receiver may still have its previous contacts. Send an explicit lift for the union of those slots
+// and the attempted slots before submitting another frame. This also covers failure of the final lift during sleep or at idle.
+struct NativeDelivery {
+  ScreenSlot slots[kScreenSlots] = {};
+  bool retry = false;
+
+  template <typename Send> bool flush(const Send &send)
+  {
+    if (!retry) return true;
+    uint8_t bytes[kScreenReportBytes];
+    screenReport(slots, bytes);
+    if (!send(bytes)) return false;
+    retry = false;
+    for (ScreenSlot &slot : slots) slot = {};
+    return true;
+  }
+
+  template <typename Send> void submit(const NativeOut &out, const Send &send)
+  {
+    if (!flush(send)) return;
+    for (unsigned i = 0; i < out.count; ++i) {
+      const uint8_t *bytes = out.report[i];
+      const bool accepted = send(bytes);
+      for (unsigned s = 0; s < kScreenSlots; ++s) {
+        const uint8_t *p = bytes + 1 + s * kScreenSlotBytes;
+        if (accepted && !(p[0] & kSlotTip)) slots[s] = {};
+        else if (p[1]) slots[s] = ScreenSlot{kSlotValid, p[1], le16(p + 2), le16(p + 4)};
+      }
+      if (!accepted) {
+        retry = true;
+        flush(send);
+        return;
+      }
+    }
+  }
+};
 
 }  // namespace pianotouch
 #endif

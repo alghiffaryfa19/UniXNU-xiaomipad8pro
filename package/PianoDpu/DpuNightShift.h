@@ -8,6 +8,33 @@ namespace pianodpu::pcc {
 
 constexpr unsigned kPanelDspps = 0x3;
 
+// A wake or modeset can lose the PCC programming even when its requested
+// coefficients have not changed. Bound retries while the live route settles.
+struct Replay {
+  static constexpr unsigned kRetries = 3;
+  static constexpr uint64_t kRetryMs = 100;
+  bool pending = false;
+  unsigned retries = 0;
+  uint64_t due = 0;
+
+  void require()
+  {
+    pending = true;
+    retries = 0;
+    due = 0;
+  }
+
+  void defer(uint64_t now)
+  {
+    if (!pending) require();
+    due = retries < kRetries ? now + kRetryMs : 0;
+    if (due) ++retries;
+  }
+
+  bool ready(uint64_t now) const { return due && now >= due; }
+  void verified() { *this = {}; }
+};
+
 class NightShift {
  public:
   enum class Input { invalid, blank, accepted };
@@ -144,14 +171,15 @@ struct NightShiftApply {
 };
 
 template <class Io>
-NightShiftApply updateNightShift(Io &io, const LivePath &path, const PanelPcc &wanted, PanelPcc &last, bool replay)
+NightShiftApply updateNightShift(Io &io, const LivePath &path, const PanelPcc &wanted, PanelPcc &last, bool replay,
+                                 uint32_t timeoutUs = 60000)
 {
   NightShiftApply update;
   if (!path.ok || path.dspps != kPanelDspps || (!replay && same(wanted, last))) return update;
   update.attempted = true;
-  update.result = applyPrograms(io, path, wanted.dspp);
+  update.result = applyPrograms(io, path, wanted.dspp, timeoutUs);
   if (update.result.ok) last = wanted;
-  else update.restored = applyPrograms(io, path, last.dspp).ok;
+  else update.restored = applyPrograms(io, path, last.dspp, timeoutUs).ok;
   return update;
 }
 

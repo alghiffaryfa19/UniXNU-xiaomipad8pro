@@ -1,10 +1,24 @@
 # PianoSensors S6 persist reader
 
 B13's S6 host deliverables are [PersistExt4Ro.h](PersistExt4Ro.h) and
-[PersistExt4Verify.h](PersistExt4Verify.h). PianoSensors gets its daily file
-tree from the RAM addon's pack or the ESP's `EFI/UniXNU/piano-sensors.pack`.
-The file service serves the validated pack from memory. S6 runs in the host
-tests. Any future runtime integration needs a separate opt-in design.
+[PersistExt4Verify.h](PersistExt4Verify.h). The runtime preload uses
+[PersistExt4Pack.h](PersistExt4Pack.h) with `piano-sensors-persist=1`.
+The default `0` uses the RAM addon's pack or the ESP's
+`EFI/UniXNU/piano-sensors.pack`. [Hardware qualification gate](../../docs/drivers/sensors.md#fix-image-gate)
+
+## Runtime preload
+
+The exact opt-in reads the GPT partition named `persist` through NativeUfs's
+read API and bounds every translated byte range to that partition. It starts
+with a valid addon or ESP pack and replaces the registry subtree in memory.
+The measurement pass bounds the output to the existing pack limits. The
+second pass copies the registry files into one exactly sized output buffer,
+adds pack metadata and checks the resulting table with the SSC pack parser.
+Temporary memory is bounded by the original and replacement pack buffers,
+one UFS sector cache, one reader cache and a fixed traversal stack. Only the
+finished pack remains after preload. The service requires an inner registry
+file and an outer `sns_reg_version` file. Preload failure blocks DSP attach
+when S6 is requested. All SSC callbacks continue to use the in-memory pack.
 
 ## Reader contract
 
@@ -29,7 +43,7 @@ on work. Symlinks and special files are refused by inode mode.
 ## On-disk subset and bounds
 
 - The primary superblock starts at byte 1024. The reader checks the magic,
-  revision, clean state, block and inode geometry, group counts, and
+  Linux dynamic revision, an ext4 format feature, clean state, block and inode geometry, group counts, and
   descriptor layout. It accepts 1, 2 and 4 KiB blocks and power-of-two
   inode sizes from 128 bytes through one block. The contiguous primary
   group descriptor table uses 32-byte descriptors or 64-byte descriptors
@@ -38,9 +52,14 @@ on work. Symlinks and special files are refused by inode mode.
 - Images marked as needing recovery, with a pending orphan cleanup, or
   with unsupported incompatibility or read-only compatibility flags are
   refused. This includes alternate descriptor layouts (`meta_bg`),
-  bigalloc, inline data, encryption, and casefolding. Clean images may
-  carry a journal. Extended attributes and allocation bitmaps are
-  outside the read path.
+  bigalloc, encryption, and casefolding. Clean images may carry a journal.
+  Inline files use the inode's 60-byte data field and an inode-local
+  `system.data` value, which may be empty. Inline directories check the
+  parent inode and parse the two regions independently. Xattr entries,
+  terminator and local value ranges must fit in the inode. The reader
+  follows no external xattr values. Allocation bitmaps are outside the
+  read path. [Inline-data layout](https://www.kernel.org/doc/html/latest/filesystems/ext4/inlinedata.html) ·
+  [Xattr layout](https://www.kernel.org/doc/html/latest/filesystems/ext4/attributes.html)
 - Extent trees use the inode root and up to four external levels. Each
   visited node is checked for magic, depth, capacity, ordering, logical
   ranges inherited from its parent, and physical bounds before binary
@@ -49,9 +68,11 @@ on work. Symlinks and special files are refused by inode mode.
   pointers and the single-, double-, and triple-indirect maps are
   supported. A zero pointer means a hole. Repeated blocks on the selected
   indirection path are refused.
-- Directories are scanned linearly using ext4 directory records. Indexed
-  directories are traversed through their ordinary leaf records, skipping
-  index records and checksum tails as the on-disk format permits. Record
+- Directories are scanned using ext4 directory records. For indexed
+  directories, enumeration first checks the root and up to one interior
+  level. It refuses out-of-range, duplicate, cyclic and missing block
+  references. It then scans ordinary leaf records in logical order.
+  Lookup compares directory names byte for byte. Record
   lengths are aligned and contained within their blocks. Invalid live
   names, out-of-range inode numbers, directory holes, ambiguous matches,
   and ancestor cycles encountered during lookup are errors. Lookup limits
@@ -98,13 +119,20 @@ contains only a status code.
 The [host suite](tests/persist_ext4_ro_host.cpp) builds synthetic images in
 memory and encodes expected pack entries independently of reader output. It
 exercises block sizes, descriptor widths, high block addresses, extent depths,
-legacy block maps, sparse content, indexed directories, byte equivalence,
-checksum corruption, and malformed or truncated inputs under ASan and UBSan.
-The PianoSensors host runner includes it and the CI runner also discovers
-its inline build command.
+legacy block maps, sparse content, indexed and inline directories, inline file
+ranges, byte equivalence, checksum corruption, and malformed or truncated
+inputs under ASan and UBSan.
+The [PianoSensors host runner](tests/run-host-tests.py) also feeds the
+synthetic registry tar and ROM configuration to
+[make-sensor-pack.py](tools/make-sensor-pack.py) and compares the resulting
+pack with the ext4 fixture. It checks the runtime preload against every
+parsed entry and payload in that pack, using a configuration-only base pack.
+When `mke2fs` is available the same check runs on a synthetic image made
+with `inline_data`. The CI runner discovers both the Python runner and the
+C++ inline build command.
 
 ```sh
 python3 scripts/ci/self-tests.py --only persist_ext4_ro_host
 python3 package/PianoSensors/tests/run-host-tests.py --only persist
-python3 scripts/ci/self-tests.py --only PianoSensors
+python3 scripts/ci/self-tests.py --only package/PianoSensors/
 ```

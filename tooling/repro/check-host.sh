@@ -77,20 +77,22 @@ else bad "no ipsw: brew install blacktop/tap/ipsw (the AEA key fetch of tooling/
 if have fastboot; then ok "fastboot ($(command -v fastboot))"
 else warn "no fastboot: brew install --cask android-platform-tools (needed for the tablet steps, not the build)"; fi
 
-# 5 disk: inputs ~32 GB at the peak, the root image 21 GB + SystemOS 6 GB, the k27 tree ~3 GB, builds and images ~20 GB
+# 5 disk: inputs ~32 GB at the peak, the root image 21 GB + SystemOS 6 GB, isolated kernel builds ~3 GB, builds and images ~20 GB
 FREE=$(df -k "$D" | awk 'NR == 2 {print int($4 / 1048576)}')
 if [ "${FREE:-0}" -ge 90 ]; then ok "${FREE} GiB free on the checkout's volume"
 else warn "${FREE:-?} GiB free: plan for about 90 GiB (IPSW inputs, root image, builds)"; fi
 
-# 6 the local-only inputs (Known gaps)
-# shellcheck disable=SC1091 # Probe the checkout helper in a subshell so its exit does not stop the checks.
-K27=$(. "$D/tooling/k27/k27-tree.sh" 2> /dev/null && echo "$PIANO_K27_TREE")
-if [ -n "$K27" ] && [ -x "$K27/build-k27-piano.sh" ]; then ok "k27 tree at PIANO_K27_TREE"
-  if [ -x "$K27/out/x12377/ldc/ld" ]; then ok "ld-classic in the k27 tree (out/x12377/ldc/ld)"
-  else gap "no out/x12377/ldc/ld in the k27 tree: the kernel links with ld-classic (ld64-957 of an older Command Line Tools)"; fi
-else gap "PIANO_K27_TREE: the k27 kernel tree (xnu-12377 + the baseline series) is local-only"; fi
-if [ -f "$D/out/inputs/kernel.macho.trustcache" ]; then ok "base trust bundle out/inputs/kernel.macho.trustcache"
-else gap "out/inputs/kernel.macho.trustcache: the 27.0.1 line's trust bundle whose own modules make-trust.py keeps (from the k27 tree)"; fi
+# 6 explicit local build inputs
+for spec in K27_KDK_HEADERS K27_KEXT_HEADERS LD_CLASSIC; do
+  digest=${spec}_SHA256
+  if [ -e "${!spec:-}" ] && [[ ${!digest:-} =~ ^[0-9a-f]{64}$ ]]; then
+    ok "$spec and $digest supplied"
+  else
+    gap "set $spec and $digest (docs/ci.md)"
+  fi
+done
+if [ -f "${K273_BASE_TRUST:-$D/out/inputs/kernel.macho.trustcache}" ]; then ok "base trust bundle"
+else gap "set K273_BASE_TRUST to the 27.0.1 trust bundle"; fi
 if [ -f "$D/out/inputs/scratch-data.img" ] || [ -n "${K273_SEED:-}" ]; then ok "a Data seed (out/inputs/scratch-data.img or K273_SEED)"
 else gap "no Data seed (out/inputs/scratch-data.img or K273_SEED): the macOS Data volume the RAM images start from"; fi
 R=${UNIXNU_RESEARCH:-$HOME/Downloads/XiaomiPad8Pro-Ubuntu/unixnu-research}

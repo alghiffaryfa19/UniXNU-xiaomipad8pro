@@ -2,9 +2,9 @@
 
 ## Status as of 2026-11-27
 
-**USB host / OTG is RAM-only on an empty port.** Path A2 (`PianoXhciHost`) started in host mode on the `usb-a2d` RAM boot
-on 2026-11-18. A1 remains the control. The SC8541 VBUS sourcing and live role hand-off still need qualification, and USB storage
-and HID enumeration with real peripherals remain open. [Support status](../STATUS.md) · [Hardware backlog, B7](../BACKLOG-hardware.md#2-backlog-b1b15)
+**USB host / OTG has passed an empty-port RAM loan.** The `v131y12v-usb-phaseu-u3b` A2 loan serviced xHCI events and returned to
+PianoDwc3 on the same boot. Real HID, storage and hub traffic, sourced VBUS and both plug orientations still require attended
+qualification. The native live loan currently uses USB 2. [Fix-image gate](#fix-image-gate) · [Hardware backlog, B7](../BACKLOG-hardware.md#2-backlog-b1b15)
 
 **USB device-mode debug works on installed v13.1y12q.** The USB-C console, root shell and SSH work. TX flow control is on by
 default and was active on the November 27 disk check. The same day's `v131y12t-qual1` RAM check passed 66/66 exact transfers
@@ -50,8 +50,8 @@ profiles no longer exclude `piano-usb=2`, a host loan, UOR or `piano-sleep=1`: o
 
 ## B7 offline role, VBUS and xHCI model
 
-**Fix-image gate HOLD.** SC8541 sourcing and discharge, live controller hand-off, and real-device enumeration still require an
-attended owner OTG session with a USB-C OTG adapter and USB peripherals. The header is included by the standalone sanitizer suite.
+**Fix-image gate HOLD.** Phase U covers the empty-port controls. SC8541 sourcing and discharge, live
+peripheral handoff, and enumeration still require an attended owner session. The header is included by the standalone sanitizer suite.
 [Owner qualification protocol](usb-otg-qual.md) · [Model](../../package/PianoUsbHost/UsbRoleVbusModel.h) · [Host test](../../package/PianoUsbHost/tests/role_vbus_host.cpp)
 
 The model borrows the pinned SM8750 USB stream ID `0x40`, the DWC3 halt and role fields, and the xHCI Run/Stop, Halted and PORTSC
@@ -328,16 +328,16 @@ halted/reset controller stay in `PianoUsbHost` (§6.5a). `AppleUSBXHCIARM` and t
 
 **The collection.** `PIANO_USBHOST_A2=1 tooling/k273/build-k273-image.sh` implies `PIANO_USBHOST_STACK=1` and links
 `PianoXhciHost` + `PianoUsbHostStackA2` (the same codeless bundle and gate as A1 **without** A1's `AppleUSBXHCI` personality), so
-only one automatic client can ever match the nub; `tooling/k27/check-usbhost-stack.py` now refuses zero or two personalities on
+only one automatic client can ever match the nub; `tooling/k27/check-usbhost-stack.py` refuses zero or two personalities on
 `PianoUsbHostNub`. One difference from A1, printed by that check rather than refused: our subclass names `AppleUSBXHCI` and
 `IOUSBHostFamily` as libraries, so those two kexts load **at boot** instead of on demand. They still match nothing — the generic
 `AppleUSBXHCI` has no personality of its own, the family's boot personalities stay behind the gate resource
-`PianoUsbHostStack`, and our personality waits for `PianoUsbHostNub`, which only `piano-usbhost=6` creates.
+`PianoUsbHostStack`, and our personality waits for `PianoUsbHostNub`, created by level 6 or a live handoff 6. Current daily and
+host profiles compile the shared USB metaclasses and cable keys into ARMPlatformStandIn for Bluetooth's USB dependencies.
 
-**Running it.** `piano-usbhost=6 piano-usbhost-a2=1`: level 6 as in §6.5a, but the class loaded, allocated and attached is
-`PianoXhciHost`. `piano-usbhost-attach=3` (new) tries the personality first and, if no client matches within 10 s, allocates the
-class by name and calls init/attach/start itself — one boot answers both "did IOKit matching find our personality" and "does
-`start()` accept this nub". The A1 path is unchanged (`piano-usbhost-a2=0` on an A1 collection).
+**Running it.** `piano-usbhost=6 piano-usbhost-a2=1` selects `PianoXhciHost`. Use `piano-usbhost-attach=1` to verify the
+personality match. Current `piano-usbhost-attach=3` also waits for IOKit matching and suppresses direct fallback while matching
+may still own the nub. `piano-usbhost-a2=0` selects Apple's class on an A1 collection.
 
 ### 6. Design
 
@@ -438,12 +438,11 @@ UCSI/PAN — the survey's three witnesses must agree on the tablet first. The DI
 #### 6.4 VBUS (H3)
 
 Host for a bus-powered device needs the DSP up (PianoPower level 2) with its board configuration (`piano-power=2`, writes on: the
-default; PianoMca's `board()` sends 0x201c, 0x201a, 0x201b on every charger generation, §2.4). The DSP's firmware then sources VBUS by
-itself when it sees a sink's Rd (an OTG adapter, a bus-powered stick); its Type-C state machine also needs its port notifications
-acknowledged (PianoPower does that) and is a dual-role port once it runs (the sink-only `0x02` SUN read was the port before the DSP).
-**No native code switches a boost, and none is planned**: no VBUS write exists anywhere (the relay refuses anything but UCSI reads and
-writes; UCSI's SET_PDR, the only power-role command, exists in the codec only and nothing sends it). A powered dock needs none of
-this (it sources).
+default). PianoMca's `board()` sends 0x201c, 0x201a and 0x201b on every charger generation (§2.4), and PianoPower acknowledges
+port notifications. The DSP owns Type-C power negotiation. Whether this setup alone sources VBUS on Rd needs a load test.
+The Linux reference handles SC8541 reverse-gate notification 10. Native PianoMca handles charger notifications as refresh
+requests, and no current native path sends UCSI SET_PDR or programs the reverse gate. A powered dock supplies its own VBUS.
+[SC8541 and charging policy](usb-otg-qual.md#vbus-sc8541-and-charging-policy)
 
 What "we source VBUS" looks like, the witnesses to read on the tablet (all read only, none of them new writes):
 
@@ -568,9 +567,11 @@ gate read on; PianoDwc3's QSCRATCH writes (the override, the UTMI select) go thr
 glue only while awake with its clocks read on just then, else recorded and written after the wake), and its reclaim waits out a sleep
 and refuses the takeover when the clocks read off. PianoDwc3 releases only while awake (never in a sleep's kept state); while it is
 parked `gRunning` is false, so a system sleep is answered by its `setPowerState` without touching the core. A release PianoDwc3 did not
-take within 2 s is withdrawn (`state` withdraws a pending ask), so it can never be parked with nobody to reclaim it. What is **not** there
-yet is H9's side for our host session: PianoUsbHost is not in the power tree, so a sleep entered during a host session does not stop
-our probe or Apple's xHCI first (the switch is default off; do not combine it with sleep tests).
+take within 2 s is withdrawn while still pending. If the worker already claimed it, the host waits for quiescence and attempts
+device reclaim only. An unresolved release is held for the boot guard. A real Apple loan keeps interrupt delivery running for
+endpoint and slot completions until the Apple stack retires. A safe return parks the controller for sleep and lets PianoDwc3
+reclaim it on wake. Published USB media defers voluntary retirement and cancels sleep until ejected. With system sleep enabled,
+real Apple loans require `piano-sleep-cancel=1`.
 
 ### 7. Boot args and component
 
@@ -765,7 +766,8 @@ PianoUsbHost: nub: interrupt 0 registered by AppleUSBXHCI: SPI 133 (INTID 165, l
 PianoUsbHost: attach: a client on the nub
 PianoUsbHost: attach: client AppleUSBXHCI, power state N
 PianoUsbHost: stage 33: watch of Apple's xHCI (registers from our side, interrupt counts, IOUSBHostDevice services)
-PianoUsbHost: Apple xHCI +0 s: USBCMD 0000000… USBSTS 0000000… PORTSC … … DCBAAP 0x… ERSTBA 0x… ERDP 0x… (below 4 GiB | 64-bit addresses: the write order matters); power state N; USB devices 0 (last 0000:0000); interrupt SPI 133: N entries 0 strays 0 polls, N enables N disables
+PianoUsbHost: Apple xHCI +0 s: USBCMD 0000000… USBSTS 0000000… PORTSC … … DCBAAP 0x… ERSTBA 0x… ERDP 0x…; power state N; USB devices 0 (last 0000:0000)
+PianoUsbHost: xHCI IRQ +0 s: below 4 GiB; interrupt SPI 133: N entries 0 strays 0 polls, N enables N disables
 PianoUsbHost: host summary: switch ok | probe PASS | nub up | AppleUSBXHCI attached | USB devices 0 (last 0000:0000) | interrupt SPI 133 | host kept
 ```
 
@@ -918,9 +920,9 @@ and do not read that as a touch regression. The 900 s reset timer returns the pr
 | 6 | Does IOKit matching find our personality on the nub? | `PianoUsbHost: attach: a client on the nub` then `attach: client PianoXhciHost, power state N`. If not: `no client within 10 s …: allocating the class by name now (piano-usbhost-attach=3)` followed by `attach: PianoXhciHost allocated (3976 bytes), init 1, start true|FALSE` — the same boot then also answers whether `start()` accepts this nub |
 | 7 | Does Apple's `start()` accept our nub (A1's first open risk)? | `start true` (attach=3's line), or a client appearing at all; `start FALSE` names the base class's refusal as the next thing to read |
 | 8 | **Does the 64-bit write override get used, and in the right order?** (the A2 reason) | `PianoXhciHost: write64 #1 base 0x… +0x30 = 0x… (high 0x… first, then low 0x…)` … up to #8, and `read64 #…` lines. The offsets should be the ring registers (DCBAAP `+0x30`, CRCR `+0x38`, ERSTBA `+0x30` of the interrupter, ERDP `+0x38`); **no `write64` line at all** means Apple's driver never used the 64-bit accessor (then the DCBAAP/ERSTBA values of question 9 say whether it wrote the halves itself). The `base` value is the second thing to read here: that the accessor's base argument is the mapped register window is **inferred** from QcomDwc3; an implausible value, or a fault at the first 64-bit access, means it is something else |
-| 9 | Are Apple's structures where we can see them, and does the controller run? | `PianoUsbHost: Apple xHCI +0 s: USBCMD 0000000… USBSTS … PORTSC … DCBAAP 0x… ERSTBA 0x… ERDP 0x… (below 4 GiB \| 64-bit addresses: the write order matters); power state N; USB devices 0 …; interrupt SPI 133: N entries 0 strays 0 polls …` — read USBCMD bit 0 (RS) and USBSTS bit 0 (HCH): running and not halted is the pass. Rings above 4 GiB with correct high halves are the strongest evidence the override works |
+| 9 | Are Apple's structures where we can see them, and does the controller run? | `PianoUsbHost: Apple xHCI +0 s: USBCMD 0000000… USBSTS … PORTSC … DCBAAP 0x… ERSTBA 0x… ERDP 0x…; power state N; USB devices 0 …`. Read USBCMD bit 0 (RS) and USBSTS bit 0 (HCH). Require running with HCH clear. Rings above 4 GiB with correct high halves are the strongest evidence the override works |
 | 10 | Does the power override hold (A1's third risk)? | `power state 3` in every `Apple xHCI +…` line for the whole watch, and `USBCMD` keeping RS 1 (A1 was expected to idle to off) |
-| 11 | Does the interrupt line work or does it have to be polled? | the `interrupt SPI 133: N entries …` counters growing in later lines; `0 entries` with events arriving means the poll fallback is doing the work (`piano-usbhost-irq=0` isolates it) |
+| 11 | Does the interrupt line work or does it have to be polled? | The `xHCI IRQ +…` lines show `interrupt SPI 133: N entries …` growing. `0 entries` with events arriving means the poll fallback is doing the work (`piano-usbhost-irq=0` isolates it) |
 | 12 | Did anything of Apple's stack load that should not have? | `PianoUsbHost: stack: AppleUSBHostResources up (IOUSBHostFamily loaded through the gate)` is expected; no `IOUSBMassStorageDriver`/hub/HID matching lines before a device is attached |
 | 13 | The summary, for the result table | `PianoUsbHost: host summary: switch ok \| probe PASS \| nub up \| PianoXhciHost attached \| USB devices 0 (last 0000:0000) \| interrupt SPI 133 \| host kept` |
 | 14 | Did the RAM boot reach userspace and return to fastboot? | `piano-boot-guard: piano-reset-after=900 owns the watchdog and the restart reason: the guard stays off` (if the profile enables the guard), `NativeRamBlock: Data store state` 1/3 (volatile, **never** 2), the Wi-Fi and charging lines, and the return to fastboot at 900 s |
@@ -973,7 +975,7 @@ controller for its own device mode). Later, the role manager (H8) returns the co
     only" or "none"?), and does its orientation agree with gpio61 in both plug orientations? → U0/A1 `port: notification` lines.
 16. Does PianoDwc3's takeover run cleanly a second time after a host session (event buffer, FIFOs, the UTMI selection kept), and
     does the Mac's CDC-ACM driver enumerate it again? → A2.
-17. Does the opt-in PianoPower guard exclude sourced VBUS while preserving charge holds (§6.4)? → Phase U4 and U5.
+17. Does the opt-in PianoPower guard exclude sourced VBUS while preserving charge holds (§6.4)? → Phase A, the attended U4 and U5 cases in the host2 checklist.
 
 ### 11. Licence note
 
@@ -994,3 +996,163 @@ The UCSI client (`Ucsi.h`, `UcsiClient.h`) is written from the UCSI specificatio
 ucsi_glink.c and pmic_glink_altmode.c (GPL-2.0) were read as described behaviour (the init order, the reset's polling, the
 acknowledgements, the supported-notifications rule, the GLINK framing and the port notification's layout), nothing pasted; QcomDwc3's
 `QcomUcsi.h` (BSD-2-Clause-Patent) gave the framing facts. PianoPower's relay and PianoDwc3's hand-off are this repository's own.
+
+## Fix-image gate
+
+**HOLD (`needs-owner-attended`).** The Phase-U Arm 1 fix run proved stable read-only UCSI observation with the debug Mac attached
+as DFP. U3b proved one 30 s diagnostic loan with an empty host port, about 1 kHz interrupt polling, `ERDP` advancement, zero
+command-ring timeouts and same-boot SSH recovery. The attended gates below remain pending.
+[Arm 1 fix evidence](../results-2026-11-27.md#b7-usb-c-host-phase-u-arm-1-fix-verification-v131y12u-usb-phaseu2) · [U3b evidence](../results-2026-11-27.md#b7-usb-c-host-phase-u-u3-and-phase-a-unblock-verification-v131y12v-usb-phaseu-u3b)
+
+The November 28 host audit exercises gadget release with outstanding endpoint DMA and events, failed retirement, sleep
+while parked and re-enumeration after handback. The peripheral Fix-image gate stays on OWNER-1037 hold for a live loan
+with active debug traffic. [Peripheral audit and gate](usb-device-debug.md#fix-image-gate)
+
+**Path** — PianoPower owns GLINK UCSI and reports connector 1 status plus current-generation board ACKs and own-bus guard
+configuration. The bounded level-4 handoff borrows the released DWC3 controller and its pinned SID `0x40` S1 domain. On A2,
+`PianoUsbHostNub` gives `PianoXhciHost` the register window and polled interrupt. Apple drives reset, addressing, hub routing
+and endpoint scheduling. After child and controller teardown, PianoDwc3 restores CDC/NCM on the same domain.
+
+**Root cause / readiness** — An empty port leaves device contexts and active-endpoint shutdown unexercised. Real loans now
+require shared owner, own-bus and board ACK evidence, and keep event delivery running through Apple termination. A late
+gadget release can only be reclaimed in device mode. The first USB 2 trial still depends on firmware sourcing VBUS with a
+real load. SuperSpeed depends on USB3 QMP and shared PHY ownership work.
+
+**ONE change** — Use the matched 27.3 `usbhost-a2` profile for a bounded, attended, volatile-Data RAM trial. Use the
+[Phase U common power arguments and Arm 1 overlay](#phase-u-unattended-qualification) with `piano-usbhost-a2=1`,
+`piano-usbhost-utmi=1`, `piano-usbhost-strict-gate=1`, `piano-usbhost-sinkhost=0`, `piano-usbhost-test-loan=0`,
+`piano-usbhost-uor=0` and `piano-power-reverse-vbus=1`.
+Keep charge-pump and MiPPS opt-ins off and retain the independent reset backstop. The real loan enables termination-before-drain
+automatically. The diagnostic sysctl remains available only in the separate test-loan profile.
+
+**Checks** — Run `tooling/k27/build-native-piano-usbhost.sh` and `tooling/k27/build-native-piano-xhcihost.sh` with the
+pinned collection. Require arm64e output, all ASan/UBSan host tests with `-Wall -Wextra -Werror`, the 427-slot ABI check,
+privacy scan and doc-links check. When cutting the trial image, run
+`PIANO_KC_ONLY=1 PIANO_KEXT_PROFILE=usbhost-a2 tooling/k273/build-k273-image.sh`. Require the full profile including PianoTouch,
+zero unresolved imports, exactly one A2 nub client, gated host resources, SCSI Type00 and the three nub-scoped HID fallbacks.
+Record free space and largest remaining gap per segment with `tooling/k27/kc-space.py --brief`. The previous reference A2
+collection linked all 29 descriptors with PianoTouch. [KC placement and headroom](../kc-space.md#4-with-apples-usb-host-stack-piano_usbhost_stack1)
+
+### Real-device enumeration gates
+
+| Gate | Host-side contract | Attended acceptance or remaining implementation |
+|---|---|---|
+| Type-C attach and orientation | PianoPower is the sole command owner. The real loan requires a fresh UCSI UFP or powered-cable-plus-UFP witness and a known power direction, sampled again after gadget release. The strict gate also requires the USB-data flag, a fresh, exact 32-byte port-0 PAN in the same generation, a USB-capable mux, and orientation agreement with GPIO61 or another independent witness. The loan tracks generation and power direction and, with the strict gate enabled, mux and orientation. | Use USB-only PAN for the B7 trial. In each physical plug orientation record normal/reverse and matching GPIO61. The active firmware reports UCSI 1.10, so the UCSI orientation field is absent. Confirm a fresh detach before rearming. A DFP debug cable must continue to select device mode. |
+| 5 V VBUS and charging | A real source loan requires an opt-in v3 source permit from PianoPower. The worker checks the board ACKs, PMIC role and voltage, MCA boost and pen status, outstanding sink writes, and SC8541 readback. Revocation forces the gate off. Automatic gate control returns after physical detach, PMIC vSafe0V and firmware boost-off readback. | Measure about 5 V under a known low load in both orientations, check boost/gate/plug-in telemetry and `OwnBusInput=1 OwnBus=1`, and confirm AC and 80/75 hold behavior. Require valid `CPControl` with CHG_EN clear and no safety alarm or sink escalation. Verify voltage and discharge independently. Keep PD sink-host dock coverage separate. |
+| USB 2 PHY and reset | UTMI-as-PIPE covers the USB 2 path. `piano-usbhost-repeater=1` separately opts into the EE-0-checked eUSB2 19.2 MHz clock force with readback and restoration. The optional H5 reset refuses non-USB2 or out-of-range ports, stale PRC completion, overcurrent and disconnect. Apple owns `PORTSC` after attach. | For both orientations, record correct Supported Protocol port, `CCS`, reset completion (`PR` clear), `PED`, cleared change bits and a speed matching the fixture. Exercise Full-Speed (default ID 1), Low-Speed (2) and High-Speed (3) with appropriate devices. Grade a Low-Speed/Full-Speed child behind a high-speed hub at the hub's downstream port. Verify repeater ownership and L2 behavior before relying on that opt-in. |
+| USB 3 PHY and link | Current real-loan configuration requires UTMI-as-PIPE. QMP reads are clock-gated surveys. PAN supplies orientation and mux policy. | Implement USB3 SerDes/PCS initialization and shared QMP/DIO4485 ownership with B8 and suspend. Program and verify USB3-only `DP_COM.PHY_MODE_CTRL`, `TYPEC_CTRL` software select plus reverse bit, PCS ready and the real PIPE clock. Then require the USB3 root port to reach U0 with an enabled SuperSpeed link and a speed ID from its Supported Protocol capability (default ID 4 for 5 Gbit/s). Require appropriate warm-reset recovery and verified USB3 transfers in each orientation. An SS stick that falls back to HS counts only toward USB 2. |
+| A2, S1 and endpoint DMA | PianoDwc3 alone configures the write-back, inner-shareable identity aperture `[2 GiB, 64 GiB)`. Before and after gadget release it verifies SID, context bank, ASID, translation and fault state. A2 uses ordered split register accesses. Readable DCBAA and ERST spans plus one `ERDP` entry are checked against the aperture. CRCR's address reads as zero. With the strict gate, the host also samples overcurrent and the pinned bank's FSR during the loan. | Require `ERDP` progress and zero xHCI command/transfer timeouts or SMMU faults through addressing, EP0 descriptors and configuration, interrupt IN and bulk IN/OUT traffic. Inspect completion and fault evidence under sustained traffic, including ring wrap. Apple allocates device contexts, endpoint rings and transfer buffers. The readable-register gate cannot validate their addresses, scatter/gather segments or cache behavior. |
+| Class binding and hub stability | The A2 collection supplies IOUSBHostFamily, scoped HID fallbacks and the BOT/SCSI direct-access path. | In **each orientation**, prove keyboard keystrokes and mouse movement/buttons through HID interrupt reports, mount a sacrificial USB stick and verify a known file read and a disposable write/read-back, and enumerate a bus-powered USB-C hub with the keyboard/mouse and storage children active at the same time. Record each child's negotiated speed, class bind, workload and disconnect. USB3, UAS and PD pass-through each need their own evidence. |
+| Surprise unplug, stop and reclaim | Fresh Type-C detach, loss of role/power eligibility, deadline or controller fault starts teardown. Apple terminates the subtree with polling live, then the nub drains callbacks. Require RUN clear, Halted, HCRST completion, CNR clear and cleared readable DMA pointers. Restore DWC3 role and saved glue/repeater state before reclaim; the shared domain stays pinned. | Exercise clean ejection and surprise removal of a hub child, then upstream removal during HID and storage traffic, in each orientation. Require child removal, completed controller stop/reset, safe VBUS discharge and successful CDC/NCM/SSH on the debug cable with the same boot UUID. Reinsert a peripheral and repeat after confirmed detach. A held controller, persistent child or DMA/SMMU fault fails that arm. Avoid simultaneous DP or suspend until PHY and PM ownership are coordinated. |
+
+Use the [attended OTG protocol](usb-otg-qual.md#one-bounded-attended-ram-protocol) for the fixture, recovery and evidence record.
+Use aggregate outcomes and omit peripheral serial numbers, volume labels, raw payloads and private device logs from the record.
+
+### Phase U unattended qualification
+
+Merge these effective arguments once per key into the reviewed daily RAM arguments, including the ADT tail. Set
+`PIANO_DATA_PERSIST=0 PIANO_RESET_AFTER=600` in the builder and use the matching seed/trust cache and pstore dump companion.
+Record the KC hash, merged arguments and same-boot evidence. Keep the port physically empty and the system awake during both
+windows. Collect ioreg over existing Wi-Fi and keep the pstore console for post-reset review. Require `machdep.piano_data_io`
+to report `mode=volatile`, `persist=0` and no store writes.
+
+```text
+data-persist=0 piano-reset-after=600 piano-reset-to=bootloader
+piano-power=2 piano-power-write=1 piano-power-policy=1 piano-power-ucsi=1 piano-power-board=1
+piano-power-own-bus=1 piano-power-health=1 piano-power-health-stop=80 piano-power-health-resume=75
+piano-power-otg=0 piano-power-cp=0 piano-power-mipps=0
+```
+
+1. **Empty-port role and VBUS guard.** Add these arguments and leave the loan sysctl unused.
+
+   ```text
+   piano-usb=2 piano-usb-net=1 piano-usb-handoff=1 piano-usb-smmu=2
+   piano-usbhost=4 piano-usbhost-delay=0 piano-usbhost-handoff=6 piano-usbhost-a2=1
+   piano-usbhost-smmu=2 piano-usbhost-attach=1 piano-usbhost-probe=1 piano-usbhost-irq=0
+   piano-usbhost-debounce=1000 piano-usbhost-back=30 piano-usbhost-period=1000
+   piano-usbhost-sinkhost=0 piano-usbhost-test-loan=0 piano-usbhost-uor=0
+   ```
+
+   Require PianoPower's `PianoUcsiMessageInV4` init to reach `initialized=1`, with the PPM reset and notification/capability
+   setup on a cold generation, plus `board configuration taken` and `USB-C port notifications enabled`. Require
+   `PianoUsbUcsiSharedA2c` with `fresh 1 owned 1 ready 1`, connector 1 and `connected 0`. In `ioreg -rc PianoUsbHost -l`, expect
+   `piano-usbhost-port` = `nothing attached`, `piano-usbhost-role` = `device`, and `piano-usbhost-vbus` = `-`. Hold for at least
+   60 seconds after the first fresh snapshot with zero `loan BEGIN` lines and zero host nubs.
+2. **Bounded empty-port A2.** Use the common arguments and this overlay in a fresh RAM boot.
+
+   ```text
+   piano-usb=0 piano-usb-handoff=0
+   piano-usbhost=6 piano-usbhost-a2=1 piano-usbhost-delay=30 piano-usbhost-attach=1
+   piano-usbhost-probe=1 piano-usbhost-smmu=2 piano-usbhost-utmi=1 piano-usbhost-irq=0 piano-usbhost-reset=0
+   piano-usbhost-handoff=0 piano-usbhost-test-loan=0 piano-usbhost-uor=0
+   piano-usbhost-watch=60 piano-usbhost-period=1000 piano-usbhost-back=60
+   ```
+
+   Require a coherent SID `0x40` route, No-Op `code 1` for the submitted TRB and `PASS`, then a confirmed probe halt/reset.
+   In `ioreg -rc PianoUsbHostNub -l`, expect one `PianoXhciHost` client. In the xHCI watch require `USB devices 0`,
+   `PORTSC.CCS=0`, `USBCMD.RS=1`, `USBSTS.HCH=0` and power state 3.
+   At the `piano-usbhost-back` deadline require nub termination, xHCI stop, `back: GCTL` with `PRTCAPDIR 2`, and the
+   `piano-usbhost-host` summary ending in `back to device`. This arm verifies controller restoration. The separate
+   [cable-in diagnostic](usb-host2-qualification.md#phase-u-unattended-tablet-checklist) verifies PianoDwc3 reclaim and CDC/NCM
+   recovery on the same boot. The live loan requires a nonzero `back` and shared S1. Unproven stop or reclaim keeps the controller
+   held. The 600-second bootloader reset is the independent backstop. Any held controller, unexpected loan, DMA fault or panic fails the arm.
+3. **Power evidence in both boots.** Require `diag port` boost, gate and plug-in all zero with valid readings. In
+   `ioreg -rc PianoPower -l`, require two fresh `PianoCharge` samples at least five seconds apart with `OwnBusGuard=1 OwnBusInput=0 OwnBus=0`,
+   `HealthEnabled=1 HealthStop=80 HealthResume=75`, `SafetyValid & 1` set, `CPControl & 0x10` clear, `SafetyAlarmMask=0`
+   and `HandoverFault=0`. An active hold must keep `HealthHold=1` and `EnableReadback=0` until SOC reaches 75%.
+   Grade threshold transitions only if sampled SOC crosses them. A missing reading or a protection regression fails the arm.
+4. **Phase A is `needs-owner-attended`.** Real sourced VBUS under load and discharge, live attach/reclaim, both plug orientations,
+   USB stick enumeration and mount, hub children, keyboard/mouse HID and a 4G dongle each require owner-attended qualification.
+   Use the [attended OTG protocol](usb-otg-qual.md#one-bounded-attended-ram-protocol) for the first low-load USB2 trials.
+
+### Phase U Arm 1 RAM qualification (`v131y12u-usb-phaseu1` → `phaseu2`, 2026-11-27)
+
+Ran on the Mac mini USB-C port with `PAD_KEXT_PROFILE=usbhost-a2` (`8a7c2564…`, KC `b9872b5a…`, commit `60ff91d2`,
+volatile Data `data-persist=0`, 80/75% hold, Charge Pump OFF): **`rc=0`, 226 s, 123 PASS / 4 FAIL / 2 INFO / 0 VOID**.
+
+- **Verified live:** `PianoXhciHost` 427-slot A2 subclass linked (`3976 B`), sole shared SMMU S1 domain READY
+  (`PianoDwc3`, `fault_bits 00000000`), `PianoDwc3` handoff armed with CDC + NCM TX flow control and `pianousb-shell`
+  unbroken start-to-end, cold UCSI PPM reset reached `initialized=1`, `s2` confirmed `PianoPower read-only: fresh
+  [PianoUsbUcsiSharedA2c]` (`DFP (USB), we sink, Type-C 3.0 A`, `vbus=sink`, `role=device`), `OwnBusGuard=1`,
+  `CPControl=2`, **0** host transitions, **0** `PianoUsbHostNub`/`PianoXhciHost` instances, **0** VBUS/role UCSI writes,
+  and full `PianoTouch` + `PianoBluetooth` (`piano-bt=5`, `H4 controller ready error=0`) coexistence.
+- **Two pre-Arm-2 code findings caught before real UFP hardware:**
+  1. **IOLog 255-byte truncation:** `PianoUsbHost: usb-host2: real loan armed: …` clipped at byte 255 before `no VBUS
+     write [PianoUsbHost2V1]`.
+  2. **Transient `notify_pending` dip in shared UCSI observation (`s1` `waiting/stale`):** `PianoPower`'s 5 s periodic
+     `GET_CONNECTOR_STATUS` receives a command-completion `NOTIFY` (`0x13`), setting `c->notify_pending = 1` for
+     ~20–50 ms until the CCI `READ` completes. The Arm 1 build briefly published `valid=0` (`fresh 0`) during that
+     window. The 1 s `PianoUsbHost` poll caught it twice (`t=93.65 s` before `s1` and `t=108.7 s`). One such tick
+     would end an active UFP loan with `LoanEnd::relay`.
+- The fourth `FAIL` (`DATA END`) was a spec regex field-order mismatch (`data-io-post.txt` confirmed zero UFS store
+  writes and `errors=0`). [November 27 results](../results-2026-11-27.md#b7-usb-c-host-phase-u-arm-1-ram-qualification-v131y12u-usb-phaseu1)
+
+**Pre-Arm-2 fixes RAM-verified (`v131y12u-usb-phaseu2`, 2026-11-27, 127 PASS / 0 FAIL / 0 VOID).** `UsbcObservation.h` allows a read-only snapshot to
+retain its last committed status for `PIANO_USBC_NOTIFY_GRACE_MS` (1,000 ms) from the first unresolved `NOTIFY`.
+The owner must be ready, linked, initialized and out of quarantine, with valid connector status and no connector
+event. The reader enforces the earlier of the 15 s status expiry and the 1 s notification expiry even if the
+publisher stalls. A CCI connector change invalidates the snapshot immediately. Charging authorization still suspends
+immediately on `notify_pending` through `piano_contract_fresh()` and `piano_contract_status_fresh()`.
+
+```text
+PianoUsbHost: usb-host2: real loan armed: UFP host; piano-usbhost-back=30 s; piano-usbhost-sinkhost=0; return on unplug, role change, stale status or deadline; no VBUS write [PianoUsbHost2V1]
+```
+
+The armed line fits within 220 bytes including the prefix and newline. Longer status messages use `PianoUsbHost: > `
+continuation lines to stay within the 255-byte `IOLog` limit. On `v131y12u-usb-phaseu2` (`a75c26cc…`, KC `9cc16678…`,
+`rc=0`, 225 s), both fixes passed live: the unbroken armed line matched (`1` hit), both `s1` and `s2` reported
+`fresh [PianoUsbUcsiSharedA2c]` (`DFP (USB), we sink, Type-C 3.0 A`), and the post-fresh console audit recorded **0**
+`fresh 0` dips across **33** consecutive fresh snapshots (vs 2 dips on `phaseu1`), alongside full `PianoTouch` and
+`PianoBluetooth` coexistence and zero UFS store writes. Phase U Arm 2 (standalone empty-port A2 probe) remains pending
+and Phase A remains `needs-owner-attended`.
+[November 27 Phase-U fix results](../results-2026-11-27.md#b7-usb-c-host-phase-u-arm-1-fix-verification-v131y12u-usb-phaseu2)
+
+### Phase U U3 and Phase-A unblock (`v131y12v-usb-phaseu-u3b`, 2026-11-27, 175 PASS / 0 code FAIL / 0 VOID)
+
+The 30 s diagnostic loan returned cleanly with SSH back on the same boot. Two fixes were verified on first try:
+`usb-console.py` `TCSANOW` (the capture head is no longer truncated) and `NubIrqGate` `unregisterDrain()`, which no
+longer latches `quiescing` across `AppleUSBXHCI::start()`'s register/unregister/register sequence. The xHCI IRQ now
+polls at about 1 kHz (88 → 1043 polls in 1 s), `ERDP` advances (`0x8dad98000 → 0x8dad98020 → 0x8dad98030`), `PORTSC`
+change bits clear, and the `0x00005c01` command-ring timeouts fell from 14 to 0, with no `0xe00002d8` or `0x00000040`.
+Two `test/regex` FAILs were spec patterns, not code. Phase A is unblocked for real external USB device enumeration
+(attended, after the Round 2 install). [Results](../results-2026-11-27.md#b7-usb-c-host-phase-u-u3-and-phase-a-unblock-verification-v131y12v-usb-phaseu-u3b)

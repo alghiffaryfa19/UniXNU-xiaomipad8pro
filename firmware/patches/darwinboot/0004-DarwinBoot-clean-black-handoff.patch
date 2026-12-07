@@ -1,0 +1,54 @@
+diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot.c
+index edb5cb20..87ae0c7f 100644
+--- a/DarwinBootPkg/Driver/DarwinBoot.c
++++ b/DarwinBootPkg/Driver/DarwinBoot.c
+@@ -958,12 +958,12 @@ Boot (
+   Root->Close (Root); Root = NULL;
+   Status = GetMap (&Map, &Capacity, &MapSize, &Key, &Stride);
+   if (EFI_ERROR (Status)) { goto Fail; }
+-  Print (L"DARWINBOOT: ARM64 va=0x%lx pa=0x%lx args=0x%lx entry=0x%lx owned=0x%lx\n",
+-         Kernel.Base, Address, ArgsAddress, Address + Kernel.Entry - Kernel.Base, (UINT64)WindowSize);
+-  Print (L"DARWINBOOT: video base=0x%lx display=%lu row=%lu width=%lu height=%lu depth=%lu\n",
+-         Video[0], Video[1], Video[2], Video[3], Video[4], Video[5]);
+-  Print (L"DARWINBOOT: command line: %a\n", CommandLine);
+-  Print (L"DARWINBOOT: inputs validated; exiting boot services\n");
++  DEBUG ((DEBUG_INFO, "DARWINBOOT: ARM64 va=0x%lx pa=0x%lx args=0x%lx entry=0x%lx owned=0x%lx\n",
++          Kernel.Base, Address, ArgsAddress, Address + Kernel.Entry - Kernel.Base, (UINT64)WindowSize));
++  DEBUG ((DEBUG_INFO, "DARWINBOOT: video base=0x%lx display=%lu row=%lu width=%lu height=%lu depth=%lu\n",
++          Video[0], Video[1], Video[2], Video[3], Video[4], Video[5]));
++  DEBUG ((DEBUG_INFO, "DARWINBOOT: command line: %a\n", CommandLine));
++  DEBUG ((DEBUG_INFO, "DARWINBOOT: inputs validated; exiting boot services\n"));
+
+   //
+   // The same facts in large type over the whole screen. The firmware's log
+@@ -1045,7 +1045,7 @@ DarwinBootEntry (EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
+   Status = gBS->InstallMultipleProtocolInterfaces (&ImageHandle, &gUniXNULoaderProtocolGuid, &mLoader, NULL);
+   if (!EFI_ERROR (Status)) {
+     Loaded->Unload = Unload;
+-    Print (L"DARWINBOOT: loader v2 installed EL%u\n", (UINT32)(DarwinCurrentEl () >> 2));
++    DEBUG ((DEBUG_INFO, "DARWINBOOT: loader v2 installed EL%u\n", (UINT32)(DarwinCurrentEl () >> 2)));
+   }
+   return Status;
+ }
+diff --git a/DarwinBootPkg/Driver/Entry.S b/DarwinBootPkg/Driver/Entry.S
+index a7a55c2b..6d9ec4a3 100644
+--- a/DarwinBootPkg/Driver/Entry.S
++++ b/DarwinBootPkg/Driver/Entry.S
+@@ -9,13 +9,12 @@ ASM_FUNC(DarwinCurrentEl)
+ // PA (0 for none), x5=its size in bytes. EL1 only.
+ ASM_FUNC(DarwinEnter)
+   msr daifset, #15
+-  // Paint the top 1/16 of the framebuffer green (BGRA 0xFF00FF00)
++  // Clear the framebuffer to solid black (BGRA 0xFF000000)
+   // before cache maintenance, MMU shutdown and the branch to the kernel.
+   cbz x4, 2f
+-  lsr x9, x5, #4
+-  bic x9, x9, #7
+-  mov w10, #0xFF00
+-  movk w10, #0xFF00, lsl #16
++  bic x9, x5, #7
++  cbz x9, 2f
++  movz w10, #0xFF00, lsl #16
+   mov x11, x4
+ 3:
+   stp w10, w10, [x11], #8

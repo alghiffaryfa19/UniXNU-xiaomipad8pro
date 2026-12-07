@@ -17,8 +17,9 @@ extern "C" {
 typedef struct ArSeq ArSeq;
 /* A DSP command: writes the packet (token given) and returns its size, 0 when it cannot be built. */
 typedef uint32_t (*ArBuild)(const ArSeq *s, uint8_t *out, uint32_t capacity, uint32_t token);
-/* A local action: 0 done, else an error. */
+/* A local action: 0 done, ArLocalPending to retry on the next tick, else an error. */
 typedef int (*ArLocal)(const ArSeq *s);
+enum {ArLocalPending = 0x100};
 
 typedef struct {
     const char *name;
@@ -35,7 +36,7 @@ typedef struct {
 
 enum {ArSeqIdle, ArSeqWaiting, ArSeqUp, ArSeqUnwinding, ArSeqDown, ArSeqFailed};
 enum {ArSeqOk = 0, ArSeqErrStatus = 1, ArSeqErrTimeout = 2, ArSeqErrBuild = 3, ArSeqErrLocal = 4, ArSeqErrAbort = 5,
-      ArSeqErrDspDown = 6, ArSeqErrAnswer = 7};
+      ArSeqErrDspDown = 6, ArSeqErrAnswer = 7, ArSeqErrUnsent = 8};
 enum {ArSeqIgnored = 0, ArSeqAdvanced = 1, ArSeqError = 2};
 
 struct ArSeq {
@@ -45,10 +46,12 @@ struct ArSeq {
     uint32_t prm_port;       /* and for PRM requests (a step with prm set) */
     uint32_t token_base;     /* step i's token: base + i; its undo's: base + AR_SEQ_TOKEN_SPAN / 2 + i */
     void *context;           /* the owner's (the builders and local actions read it) */
+    int mapping_uncertain;   /* a submitted MAP or UNMAP did not establish ownership */
     uint32_t handle;         /* the MEM_MAP handle, from the ArMapped answer (0: none) */
     int state, error, failed_step;
     unsigned done;           /* steps completed, forward */
     unsigned undo_next;      /* while unwinding: steps [0, undo_next) are still to undo */
+    int local_pending;
     int dsp_down;            /* unwinding without the DSP: only local undos run */
     int timed_out_step;      /* the forward step that may have half run (no answer, a failed local action): undone too, or -1 */
     uint32_t pending_token, pending_opcode, pending_port;
@@ -60,13 +63,15 @@ struct ArSeq {
 
 void ar_seq_init(ArSeq *s, const ArStep *steps, unsigned count, uint32_t port, uint32_t prm_port, uint32_t token_base, void *context);
 #define AR_SEQ_TOKEN_SPAN 0x200u
-/* Runs local steps inline and returns the next packet to send (the sequence then waits for its answer), or 0: waiting, up, down or
- * failed. Call again after every receive/timeout/abort/stop. */
+/* Runs local steps inline and returns the next packet to send (the sequence then waits for its answer), or 0: waiting, local
+ * action pending, up, down or failed. Call again after every receive/timeout/abort/stop and while a local action is pending. */
 uint32_t ar_seq_next(ArSeq *s, uint8_t *out, uint32_t capacity);
 /* A packet from the channel: ArSeqIgnored (not the awaited answer), ArSeqAdvanced, or ArSeqError (the sequence now unwinds). */
 int ar_seq_receive(ArSeq *s, const uint8_t *in, uint32_t length);
 /* The owner's answer timer ran out for the packet in flight. */
 void ar_seq_timeout(ArSeq *s);
+/* The queued packet was never accepted by the transport. */
+void ar_seq_unsent(ArSeq *s);
 /* Stop now with an error (ArSeqErrAbort, ArSeqErrDspDown...): unwind what was done; dsp_down: skip the DSP commands (the amplifiers'
  * local undo still runs). From up, waiting or unwinding; a no-op when down or failed. */
 void ar_seq_abort(ArSeq *s, int error, int dsp_down);

@@ -146,6 +146,8 @@ struct A830CpRecord {
     uint32_t gbif_ack[3];                   /* recovery halt acknowledges: RBBM GX, client, arbiter */
     uint32_t hw_inits,cp_starts,secure_exits;
     uint32_t sgfsr_before,sgfsr_after;      /* annibale with the A830CpHealth hook: sGFSR around the SQE start */
+    uint32_t scache_cntl1,scache_cntl0;     /* step 9a GBIF readback */
+    uint32_t scache_valid;                /* bit 0: CNTL0 read succeeded; bit 1: CNTL1 read succeeded */
 };
 
 class A830Cp final {

@@ -325,6 +325,21 @@ int main()
     CHECK(t.selfTest(devOk) == 1 && t.runs[0].device == 1);
   }
 
+  // Reject an unsupported stage before the CPU self-test can map it.
+  {
+    const auto v = adt({{kAllowed[2].base, kSlab, Region0, UseAny}});
+    auto c = cfg(UseVideo, UseVideo, 2);
+    c.stageLimit = 1;
+    Pool p;
+    FakeRam ram;
+    CHECK(p.load(v.data(), v.size(), c) == 0 && p.runs[0].refusal == RefStage);
+    CHECK(p.selfTest(ram) == 0 && !ram.maps && !ram.devices && !p.freeSlabs());
+    CHECK(text(p).find("stage<=1") != std::string::npos);
+    c.stage = 0;
+    const auto stageOne = adt({{kAllowed[0].base, kSlab, Region0, UseVideo}});
+    CHECK(p.load(stageOne.data(), stageOne.size(), c) == 0 && p.runs[0].refusal == RefStage);
+  }
+
   // The report truncates safely.
   {
     const auto v = adt({{0x89e00000, 0x11200000, Region0, UseVideo}});

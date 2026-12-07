@@ -1,0 +1,61 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UniXNU-piano <noreply@unixnu-piano.invalid>
+Date: Sun, 29 Nov 2026 09:00:00 +0800
+Subject: [PATCH] k27: mark the owner Data mount as the root volume group's Data
+ volume (k27-data-systemdata, default on)
+
+native_owner_data_prepare mounts the owner Data volume at
+/System/Volumes/Data itself. The volume has no APFS role and no volume
+group, so APFS never calls vfs_setmntsystemdata() and statfs reports
+f_flags_ext 0 where a Mac reports MNT_EXT_ROOT_DATA_VOL. LaunchServices
+then records every Data volume bundle by /System/Volumes/Data/... and
+launches it by that path; apps that compare realpath() of their
+executable path with the dyld image paths fail (WeChat: pc 0).
+
+After the mount passes stage 4, mark it with vfs_setmntsystemdata().
+The flag only changes f_flags_ext and the statfs mount name for
+processes with P_VFS_IOPOLICY_STATFS_NO_DATA_VOLUME, as on a Mac.
+Nothing on disk changes. k27-data-systemdata=0 restores the previous
+behaviour; native_owner_data_systemdata records the result and one
+console line names it.
+---
+ bsd/kern/kern_exec.c | 16 ++++++++++++++++
+ 1 file changed, 16 insertions(+)
+
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 0431056..8e29466 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8446,6 +8446,16 @@ native_owner_firmlinks_prepare(void)
+ 	}
+ }
+ 
++/* k27 (k27-data-systemdata, default on): the Data mount is marked as the Data volume of the root volume group, as APFS marks a Mac's
++ * Data volume through vfs_setmntsystemdata() when it mounts the boot volume group. The owner Data volume has no APFS role and no
++ * volume group (the root is the SystemOS union), so APFS never sets it here. statfs and getattrlist then report MNT_EXT_ROOT_DATA_VOL
++ * as on a Mac, and LaunchServices records the Data volume's bundles by their firmlinked paths (/Applications/...) instead of
++ * /System/Volumes/Data/... (an app that matches realpath(_NSGetExecutablePath()) against its dyld image paths fails on the latter).
++ * The flag only changes f_flags_ext and the P_VFS_IOPOLICY_STATFS_NO_DATA_VOLUME statfs name; nothing on disk. Set after stage 4.
++ * native_owner_data_systemdata: -1 not reached, 0 off, 1 set. k27-data-systemdata=0 is the course before. */
++static TUNABLE(bool, k27_data_systemdata, "k27-data-systemdata", true);
++volatile int native_owner_data_systemdata = -1;
++
+ static int
+ native_owner_data_prepare(proc_t p, user_addr_t scratch)
+ {
+@@ -8504,6 +8514,12 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
+ 	if (actual != device || (vfs_flags(data_mount) & MNT_RDONLY) ||
+ 	    strcmp(vfs_statfs(data_mount)->f_fstypename, "apfs")) error = EINVAL;
+ 	if (!error) native_owner_data_stage = 4;
++	if (!error) {
++		if (k27_data_systemdata) vfs_setmntsystemdata(data_mount);
++		native_owner_data_systemdata = k27_data_systemdata ? 1 : 0;
++		printf("k27: data systemdata %d, f_flags_ext 0x%x\n", native_owner_data_systemdata,
++		    vfs_getextflags(data_mount));
++	}
+ 	if (!error) native_staged_apps_prepare(p, scratch);   /* /private/var is still the OS volume's */
+ 	if (!error) native_owner_firmlinks_prepare();
+ 	if (!error) native_gpu_addon_prepare(p, scratch);
+-- 
+2.50.1
+

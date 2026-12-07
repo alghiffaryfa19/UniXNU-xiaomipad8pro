@@ -12,9 +12,10 @@ static int compare_double(const void *a, const void *b)
     return (x > y) - (x < y);
 }
 
-static double nearest_rank(const double *ordered, size_t count, double fraction)
+static double nearest_rank(const double *ordered, size_t count, size_t percentile)
 {
-    return ordered[(size_t)ceil(fraction * count) - 1];
+    const size_t rank = count / 100 * percentile + (count % 100 * percentile + 99) / 100;
+    return ordered[rank - 1];
 }
 
 bool ft_analyze(const double *timestamps, size_t count, double start, double end,
@@ -81,6 +82,8 @@ bool ft_analyze(const double *timestamps, size_t count, double start, double end
             ++stats->non_single_period;
         if (fabs(periods - fmax(1, slots)) > 0.20)
             ++stats->off_grid;
+        if (ms > 50)
+            ++stats->stalls_gt_50_ms;
 
         size_t bin = 0;
         while (bin < FT_HISTOGRAM_BINS - 1 && ms > ft_histogram_upper_ms[bin])
@@ -89,9 +92,9 @@ bool ft_analyze(const double *timestamps, size_t count, double start, double end
         ordered[i] = ms;
     }
     qsort(ordered, stats->intervals, sizeof(*ordered), compare_double);
-    stats->p50_ms = nearest_rank(ordered, stats->intervals, 0.50);
-    stats->p95_ms = nearest_rank(ordered, stats->intervals, 0.95);
-    stats->p99_ms = nearest_rank(ordered, stats->intervals, 0.99);
+    stats->p50_ms = nearest_rank(ordered, stats->intervals, 50);
+    stats->p95_ms = nearest_rank(ordered, stats->intervals, 95);
+    stats->p99_ms = nearest_rank(ordered, stats->intervals, 99);
     stats->max_ms = ordered[stats->intervals - 1];
     free(ordered);
     return true;

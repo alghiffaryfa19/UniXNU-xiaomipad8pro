@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026, UniXNU contributors. All rights reserved.
-// Build: clang -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -working-directory "${fusion_objects:=$(mktemp -d "${TMPDIR:-/tmp}/sensor-fusion.XXXXXXXX")}" -I"$PWD/.." -I"$PWD/../../include" -I"$PWD/../../PianoAuto" -c "$PWD"/../Sensors{Pb,Ssc,Fixed,Orient,Policy,Stream}.c "$PWD"/../../PianoAuto/Auto{Stream,Light,Rotate}.c && trap 'rm -r "$fusion_objects"' EXIT && clang++ -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -I.. -I../../include -I../../PianoAuto sensor_fusion_host.cpp "$fusion_objects"/*.o -o /tmp/sensor-fusion-host && /tmp/sensor-fusion-host
+// Build: clang -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -working-directory "${fusion_objects:=$(mktemp -d "${TMPDIR:-/tmp}/sensor-fusion.XXXXXXXX")}" -I"$PWD/.." -I"$PWD/../../include" -I"$PWD/../../PianoAuto" -c "$PWD"/../Sensors{Pb,Ssc,Fixed,Orient,Policy,Stream,Extra}.c "$PWD"/../../PianoAuto/Auto{Stream,Light,Rotate}.c && trap 'rm -r "$fusion_objects"' EXIT && clang++ -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -I.. -I../../include -I../../PianoAuto sensor_fusion_host.cpp "$fusion_objects"/*.o -o /tmp/sensor-fusion-host && /tmp/sensor-fusion-host
 
 #include <initializer_list>
 #include <limits>

@@ -185,6 +185,7 @@ struct Model {
   std::set<uint16_t> faultOn, dropOn, wedgeOn;   // by sid << 8 | channel
   bool hsStuck = false, eocClearBroken = false, faultClearBroken = false, denyWrites = false, readsTimeOut = false;
   int dropWriteReg = -1;
+  int chargerPinOnCompletion = -1;
   // audit
   std::vector<Write> writes;
   unsigned coreOrCnfgWrites = 0, badChannelWrites = 0, triggersWhileBusy = 0, badConfigs = 0, reads = 0;
@@ -238,6 +239,10 @@ struct Model {
     if (perph & kChanConvReq) {
       const uint8_t sid = s[kRegSid] & 0x1f, bus = (s[kRegSid] >> 5) & 3, ch = s[kRegChSel];
       const uint16_t k = uint16_t(sid << 8 | ch);
+      if (chargerPinOnCompletion >= 0 && k == key(kChannels[channelIndex("charger")])) {
+        pages[0x793][kGpioRegEn] = uint8_t(chargerPinOnCompletion);
+        chargerPinOnCompletion = -1;
+      }
       const ChannelDesc *d = nullptr;
       for (const ChannelDesc &x : kChannels)
         if (key(x) == k) d = &x;
@@ -833,6 +838,25 @@ static void testPinGate()
         std::abs(t.milli_c[PIANO_BOARD_TEMP_CHARGER] - 32300) <= 20);
   b.round();
   CHECK(c.valid && !c.pinChanged && c.ok == 2);
+  // A DSP takeover in flight invalidates the ADC value. Only the final readback can prove pin ownership.
+  piano_skin_temps skin{};
+  skin.version = PIANO_SKIN_TEMPS_VERSION;
+  m.chargerPinOnCompletion = kGpioMasterEn;
+  b.round();
+  s = snapshotOf(b, 30000);
+  CHECK(!c.valid && c.pinChanged && (s.pinHeldMask & (1u << chg)));
+  CHECK(fillSkinTemps(s, m.now, &skin) && skin.virtual_valid && !(skin.virtual_used & (1u << PIANO_SKIN_CHARGER)));
+  m.chargerPinOnCompletion = 0;
+  b.round();
+  s = snapshotOf(b, 30000);
+  CHECK(!c.valid && c.pinChanged && !(s.pinHeldMask & (1u << chg)));
+  CHECK(fillSkinTemps(s, m.now, &skin) && !skin.virtual_valid);
+  b.round();
+  CHECK(c.valid && !c.pinChanged);
+  m.pages[0x793][kGpioRegType] = 0xff;
+  b.round();
+  s = snapshotOf(b, 30000);
+  CHECK(!c.valid && !(s.pinHeldMask & (1u << chg)));
   // the pin unreadable (no APID): not valid, still enabled, and a change to report
   m.map[152] = 0;
   b.round();

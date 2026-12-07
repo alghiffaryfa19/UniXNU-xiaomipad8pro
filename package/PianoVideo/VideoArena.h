@@ -4,10 +4,25 @@
 #include "VideoOps.h"
 #include "VideoBuffers.h"
 #include "VideoSmmu.h"
+#include "../include/PianoDspMemory.h"
 namespace pianovideo
 {
 namespace session
 {
+inline bool fastRpcOverlapsExtraArena(uint32_t sensorsLevel, uint64_t rpcPa)
+{
+  return sensorsLevel >= 2 && rpcPa && rpcPa < kExtraArenaEnd &&
+         rpcPa + PIANO_DSP_MEMORY_SENSORS_BYTES > kExtraArenaBase;
+}
+
+// The extra-RAM mapping can have Device attributes. Arena bases and lengths
+// are page-aligned, so use volatile aligned stores throughout the clear.
+inline void zeroDeviceArena(volatile uint8_t *arena, uint32_t bytes)
+{
+  auto *words = reinterpret_cast<volatile uint64_t *>(arena);
+  for (uint32_t i = 0; i < bytes / sizeof(*words); ++i) words[i] = 0;
+}
+
 inline bool buildArena(vsmmu::Tables &t, const Layout &layout, const uint64_t *pages, uint32_t backingBytes = 0)
 {
   const uint32_t arenaBytes = layout.arenaBytes();

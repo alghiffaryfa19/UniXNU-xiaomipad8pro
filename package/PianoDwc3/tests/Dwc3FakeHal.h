@@ -26,17 +26,31 @@ struct FakeHal {
   std::string tx[kPorts], rx[kPorts];
   unsigned rxRoom = 1u << 20;
   uint16_t lines[kPorts] = {};
+  bool haltNeedsAck = false, endBeforeHalt = false;
+  bool stuckEventCount = false, stuckSoftReset = false;
+  unsigned rejectEndPhys = 32, rejectNextStartPhys = 32;
+  unsigned rejectStartCount = 1, timeoutNextStartPhys = 32;
   bool quiet = true;
 
   FakeHal() { regs[GCTL] = 0x00102004; }   // the core's reset value on piano (C7, after USB30_PRIM_BCR): the device role
-  uint32_t rd(uint32_t off) { return regs[off]; }
+  uint32_t rd(uint32_t off)
+  {
+    if (off == DCTL && !stuckSoftReset && (regs[off] & DCTL_CSFTRST)) wr(off, regs[off]);
+    return regs[off];
+  }
   void wr(uint32_t off, uint32_t v)
   {
     if (off >= 0xc800 && off < 0xca00 && (off & 0xf) == 0xc) { command((off - 0xc800) / 16, v); return; }
-    if (off == GEVNTCOUNT) { assert(v <= regs[off]); regs[off] -= v; return; }
+    if (off == GEVNTCOUNT) {
+      assert(v <= regs[off] && !(v & ~GEVNTCOUNT_BYTES));
+      if (!stuckEventCount) regs[off] -= v;
+      if (haltNeedsAck && !regs[off] && !(regs[DCTL] & DCTL_RUN_STOP)) regs[DSTS] |= DSTS_DEVCTRLHLT;
+      return;
+    }
     if (off == DCTL) {
       if (v & DCTL_CSFTRST) {   // the core soft reset: every transfer, command and held SETUP gone
-        ++softResets;
+        if (!(regs[off] & DCTL_CSFTRST)) ++softResets;
+        if (stuckSoftReset) { regs[off] = v; return; }
         stuck = owes = false;
         held.clear();
         for (EpModel &e : eps) e = EpModel{};
@@ -44,7 +58,8 @@ struct FakeHal {
         evWrite = 0;
       }
       v &= ~DCTL_CSFTRST;
-      if (v & DCTL_RUN_STOP) regs[DSTS] &= ~DSTS_DEVCTRLHLT; else regs[DSTS] |= DSTS_DEVCTRLHLT;
+      if (v & DCTL_RUN_STOP) regs[DSTS] &= ~DSTS_DEVCTRLHLT;
+      else if (!haltNeedsAck || !regs[GEVNTCOUNT]) regs[DSTS] |= DSTS_DEVCTRLHLT;
     }
     regs[off] = v;
   }
@@ -62,12 +77,28 @@ struct FakeHal {
     uint32_t result = v & ~DEPCMD_CMDACT;
     switch (c.command) {
     case CMD_STARTTRANSFER:
+      if (phys == timeoutNextStartPhys) {
+        timeoutNextStartPhys = 32;
+        regs[b + 12] = v;
+        return;
+      }
+      if (phys == rejectNextStartPhys) {
+        if (!--rejectStartCount) {
+          rejectNextStartPhys = 32;
+          rejectStartCount = 1;
+        }
+        result |= 1 << 12;
+        break;
+      }
       assert(!eps[phys].active);
       eps[phys].active = true;
       eps[phys].trb = uint64_t(c.p0) << 32 | c.p1;
       result = (result & 0xff80ffffu) | (phys + 1) << 16;
       break;
-    case CMD_ENDTRANSFER: eps[phys].active = false; break;
+    case CMD_ENDTRANSFER:
+      if (phys == rejectEndPhys || (endBeforeHalt && !(regs[DCTL] & DCTL_RUN_STOP))) result |= 1 << 12;
+      else eps[phys].active = false;
+      break;
     case CMD_SETSTALL:
       eps[phys].stalled = true;
       if (phys == 0) owes = false;   // EP0 stalled: the core's control state machine is back in its SETUP phase

@@ -6,7 +6,7 @@
 // kicks ending a wait early, the periods only bound the bookkeeping (EP0 watchdog, log pump, DSTS report): 10/20/200/1000 ms.
 // Portable (tests/usb_idle_host.cpp).
 #pragma once
-#include <stdint.h>
+#include "Dwc3Regs.h"
 
 namespace pianousb {
 
@@ -35,14 +35,12 @@ constexpr UsbPeriods kPolledPeriods{1, 20, 50, 250};
 constexpr UsbPeriods kIrqPeriods{10, 20, 200, 1000};
 constexpr uint32_t kBusyHoldMs = 200, kQuietMs = 3000;
 
-// High/full-speed link states (DSTS.USBLNKST): 3 suspend (L2), 4 disconnected, 5 early suspend. No host traffic until a resume or a
-// reset, and those arrive as events.
-constexpr bool linkAsleep(uint32_t state) { return state == 3 || state == 4 || state == 5; }
-
 constexpr UsbTier usbTier(const UsbActivity &a)
 {
+  // Pending EP0/IN work cannot make progress until the host resumes.
+  if (dwc3::linkSuspended(a.linkState)) return UsbTier::idle;
   if (a.ep0Active || a.txPending || a.sinceActivityMs < kBusyHoldMs) return UsbTier::busy;
-  if (linkAsleep(a.linkState) || (!a.configured && a.sinceEventMs >= kQuietMs)) return UsbTier::idle;
+  if (a.linkState == dwc3::kLinkDisconnected || (!a.configured && a.sinceEventMs >= kQuietMs)) return UsbTier::idle;
   if (a.configured && (a.portOpen || a.netUp)) return UsbTier::open;
   return UsbTier::attached;
 }
@@ -52,6 +50,42 @@ constexpr uint32_t periodMs(UsbTier t, const UsbPeriods &p)
   return t == UsbTier::busy ? p.busy : t == UsbTier::open ? p.open : t == UsbTier::attached ? p.attached : p.idle;
 }
 
+// Once the reset budget is spent, a new session rearms it after an observed
+// disconnect and reconnect, or when the worker parks for system sleep.
+class UsbRecovery {
+ public:
+  static constexpr unsigned kTries = 3;
+  static constexpr uint32_t kRetryMs = 1000;
+
+  void clear() { *this = {}; }
+  unsigned attempts() const { return attempts_; }
+  bool exhausted() const { return attempts_ >= kTries; }
+
+  void attempted(uint64_t nowMs, bool ok)
+  {
+    ++attempts_;
+    retryAtMs_ = ok ? 0 : nowMs + kRetryMs;
+  }
+
+  void observeLink(uint32_t state)
+  {
+    if (!exhausted()) return;
+    if (state == dwc3::kLinkDisconnected) detached_ = true;
+    if (detached_ && state == 0) clear();
+  }
+
+  uint32_t waitMs(uint64_t nowMs, bool clocked) const
+  {
+    if (!clocked || exhausted()) return kRetryMs;
+    return nowMs < retryAtMs_ ? uint32_t(retryAtMs_ - nowMs) : 0;
+  }
+
+ private:
+  uint64_t retryAtMs_ = 0;
+  unsigned attempts_ = 0;
+  bool detached_ = false;
+};
+
 // The core interrupt's primary handler (piano-usb-irq=1): events pending (GEVNTCOUNT) with the interrupt unmasked -> mask it
 // (GEVNTSIZ bit 31: the level line drops) and wake the thread, which unmasks after it has taken the events; anything else is an
 // entry with nothing to deassert, for the storm guard.
@@ -60,5 +94,24 @@ constexpr IrqAction dwc3IrqAction(uint32_t gevntcount, uint32_t gevntsiz)
 {
   return (gevntcount & 0xffffu) && !(gevntsiz & (1u << 31)) ? IrqAction::mask : IrqAction::stray;
 }
+
+// The SPI registration survives a role loan. Claim MMIO access before
+// reading the core, and close admission before the USB worker lends it.
+class CoreIrqGate {
+public:
+  void enable() { __atomic_store_n(&state, enabled, __ATOMIC_RELEASE); }
+  bool enter()
+  {
+    uint32_t expected = enabled;
+    return __atomic_compare_exchange_n(&state, &expected, enabled | active, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+  }
+  void leave() { __atomic_fetch_and(&state, ~active, __ATOMIC_RELEASE); }
+  void disable() { __atomic_fetch_and(&state, ~enabled, __ATOMIC_ACQ_REL); }
+  bool inFlight() const { return __atomic_load_n(&state, __ATOMIC_ACQUIRE) & active; }
+
+private:
+  static constexpr uint32_t enabled = 1, active = 2;
+  uint32_t state = 0;
+};
 
 }  // namespace pianousb

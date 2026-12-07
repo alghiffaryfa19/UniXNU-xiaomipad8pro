@@ -58,13 +58,13 @@ static void capacity_boundary(void)
     audio_live_shared_init(&shared,output,input,AUDIO_Q15_ONE);
     audio_live_mic_dual_select(&shared, 0);   /* the mono mix (the rollback contract this suite pins) */
     live.sh=&shared;live.ops.dma=dma;
+    shared.want_in = shared.capturing = 1;
     ArAnswer a={0};a.data_bytes=480*4;
     /* Above the old mean-relative cutoff, but the actual return fits. */
     shared.in.head=AUDIO_LIVE_MIC_RING-481u;
     capture_period(&live,&a,200);
     CHECK(!live.mic_full && !shared.in.overruns && audio_ring_fill(&shared.in)==AUDIO_LIVE_MIC_RING-1u);
     /* Real capacity exhaustion still discards/counts the whole return. */
-    shared.want_in=1;
     capture_period(&live,&a,210);
     CHECK(live.mic_full==1 && live.mic_full_frames==480 && !shared.in.overruns);
 }

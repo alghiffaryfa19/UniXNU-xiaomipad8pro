@@ -78,10 +78,11 @@ static int hostDeviceStateLine (const UfsDeviceState &s, char *line, size_t size
                     s.value[0], s.value[1], s.value[2], s.value[3], s.value[4], s.value[5], s.value[6], s.value[7], s.value[8],
                     s.value[9], s.failed);
   if (n < 0 || size_t (n) >= size) return n;
+  const size_t remaining = size - static_cast<size_t> (n);
   if (!s.wbRequested)
-    return n + snprintf (line + n, size - n, "; native-ufs-wb absent: WriteBooster flags left as the boot firmware set them%s",
+    return n + snprintf (line + n, remaining, "; native-ufs-wb absent: WriteBooster flags left as the boot firmware set them%s",
                          s.stoppedPoisoned ? "; STOPPED: transport quarantined" : "");
-  return n + snprintf (line + n, size - n, "; native-ufs-wb=1: wb %x->%x wb-flush-h8 %x->%x wb-flush %x->%x, %u set%s, %u failed%s",
+  return n + snprintf (line + n, remaining, "; native-ufs-wb=1: wb %x->%x wb-flush-h8 %x->%x wb-flush %x->%x, %u set%s, %u failed%s",
                        s.wbBefore[0], s.wbAfter[0], s.wbBefore[1], s.wbAfter[1], s.wbBefore[2], s.wbAfter[2], s.wbSets,
                        s.wbSets == 1 ? "" : "s", s.wbSetFailures, s.stoppedPoisoned ? "; STOPPED: transport quarantined" : "");
 }

@@ -36,7 +36,7 @@ Approach (owner, 2026-11-12): migrate everything at once (every native kext of c
 
 | Piece | 27.0.1 line | Early 27.3 line | Where |
 |---|---|---|---|
-| Kernel | k27 tree: xnu-12377 + 0001-0052 + patches/k27 0053-0065, `K27_VARIANT=native` | the same source + `patches/k273` (0001: UniXNU's Darwin 26 system calls), relinked at the 27.3 collection's segment addresses | `tooling/k273/prepare-k27-tree.sh`, `patches/k273/`, `patches/k273-kc/` |
+| Kernel | k27 tree: xnu-12377 + 0001-0052 + patches/k27 0053-0065, `K27_VARIANT=native` | the same source + `patches/k273` (0001: UniXNU's Darwin 26 system calls), relinked at the 27.3 collection's segment addresses | `tooling/k273/prepare-k27-tree.sh`, `patches/k273/`, `tooling/kc/` |
 | Apple kexts | vma2 kernelcache 26A434 (`$PIANO_K27_TREE/out/kc/kc27.bin`) | `kernelcache.release.mac17j` 26C5035r (sha256 d1003b51..., the profile's pin) | `tooling/k273/decompress-kernelcache.py` |
 | Kept kexts | `configs/kc-keep.txt` + the natives' libraries: 48 kexts | the same 48 (all present in mac17j; 0 kernel symbols they reference are missing from our kernel) | `tooling/k27/check-native-kexts.py` unchanged |
 | Native kexts | `configs/k27-native-kexts.txt` | the same list and objects; NativeGopDisplay with `NATIVE_GOP_IOMFB_ABI=2` (below) | `tooling/k27/build-native-gop-display.sh` |
@@ -52,7 +52,7 @@ Approach (owner, 2026-11-12): migrate everything at once (every native kext of c
   KC builder leaves them out after checking that nothing kept or linked lies in them (`patches/k273-kc/0001`). Its header takes
   two pages (0x8000); our collection's one-page header leaves the second to the kernel's `__TEXT` at 0x4000, as with kc27.
 - The relinked kernel fits: `__TEXT` 0x4000, `__DATA_CONST` 0xdc0000, `__TEXT_EXEC` 0x49d0000 (ends before Apple's `__KLD`
-  0x549c000), `__KLDDATA`/`__DATA`/`__BOOTDATA` 0x58a8000-0x5b04000, `__LINKINFO` 0x5d3c000 (`k27/kc27-layout.py`).
+  0x549c000), `__KLDDATA`/`__DATA`/`__BOOTDATA` 0x58a8000-0x5b04000, `__LINKINFO` 0x5d3c000 (`tooling/kc/kc_layout.py`).
 - AMFI's PAGE_SHIFT_CONST slot (the k27 rebind to `_k27_amfi_page_shift`) is 0xfffffe00081d4630 in mac17j, now found by its
   target instead of a fixed address.
 - Family ABIs our kexts derive from (`tooling/k273/check-family-abi.py` 27.0.1 vma2 vs 27.3 mac17j): IOHIDDevice,

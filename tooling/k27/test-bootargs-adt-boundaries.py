@@ -4,6 +4,7 @@
 
 import hashlib
 import importlib.util
+import io
 import json
 import os
 import re
@@ -13,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -159,6 +161,40 @@ class BootArgs(unittest.TestCase):
             }), encoding='utf-8')
             ba.check_userland(entries, tree, kc, seed=seed)
 
+    def test_late_brightness_args_have_registry_fallback(self):
+        flags = ('piano-backlight-auto=1', 'piano-backlight-native=1')
+        line = ' '.join((*PREFIX, SELECTOR))
+        tree = ba.with_set(ba.tiny_adt(), 'ram', ['padding=' + 'x' * 160, *flags])
+        full, status = ba.merged(line, tree)
+        self.assertEqual(status, 'appended')
+        for flag in flags:
+            self.assertIn(flag, full.split())
+            self.assertNotIn(flag.encode(), ba.legacy_clip(full.encode()).split())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            kc = root / 'kernel'
+            kc.write_bytes(ba.KC_MARKER)
+            entries = {'macos': line}
+            warning = io.StringIO()
+            with redirect_stderr(warning):
+                ba.check_userland(entries, tree, kc)
+            self.assertEqual(warning.getvalue(),
+                             'macos: piano-brightness-sync cannot read piano-backlight-auto, piano-backlight-native '
+                             'through kern.bootargs. The driver properties still supply brightness readiness.\n')
+
+            kc.write_bytes(ba.KC_MARKER + b'\0' + ba.MERGED_SYSCTL_MARKER)
+            seed = root / 'seed'
+            seed.write_bytes(b'seed fixture')
+            (root / 'userland.json').write_text(json.dumps({
+                'outputs': {'seed': {'file_sha256': hashlib.sha256(seed.read_bytes()).hexdigest()}},
+                'files': [{'dest': '/usr/local/libexec/piano-brightness-sync', 'merged_bootargs': True}],
+            }), encoding='utf-8')
+            quiet = io.StringIO()
+            with redirect_stderr(quiet):
+                ba.check_userland(entries, tree, kc, seed=seed)
+            self.assertEqual(quiet.getvalue(), '')
+
 
 class AdtPacking(unittest.TestCase):
     def test_boot_tail_next_to_extra_ram_and_memory_map(self):
@@ -232,37 +268,55 @@ class PatchGuards(unittest.TestCase):
     def test_0077_build_requires_literal_opt_in(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            for relative in ('tooling/k273/prepare-k27-tree.sh', 'tooling/k27/k27-tree.sh'):
+            subprocess.run(['git', 'init', '-q', root], check=True)
+            for relative in ('tooling/k273/prepare-k27-tree.sh', 'tooling/k27/k27-tree.sh', 'tooling/repro/k27-inputs.py'):
                 dest = root / relative
                 dest.parent.mkdir(parents=True)
                 shutil.copyfile(ROOT / relative, dest)
-            patch_dir = root / 'patches/k27'
-            patch_dir.mkdir(parents=True)
-            for number in ('0076', '0077'):
-                path, = PATCHES.glob(f'{number}-*.patch')
-                (patch_dir / path.name).touch()
+            wc_header = 'osfmk/arm/pmap/pmap_piano_gpu_wc.h'
+            for series, name, target in (
+                ('k273', '0001-xnu', 'patch-k273'),
+                ('k27', '0076-bootargs', 'patch-0076'),
+                ('k27', '0077-wc', wc_header),
+            ):
+                patch_dir = root / 'patches' / series
+                patch_dir.mkdir(parents=True, exist_ok=True)
+                (patch_dir / f'{name}.patch').write_text(
+                    f'diff --git a/{target} b/{target}\nnew file mode 100644\n--- /dev/null\n'
+                    f'+++ b/{target}\n@@ -0,0 +1 @@\n+{name}\n', encoding='utf-8')
             source = root / 'source'
             source.mkdir()
             stub_kc = root / 'out/inputs/k273/kc/kc273-mac17j.bin'
             stub_kc.parent.mkdir(parents=True)
             stub_kc.touch()
+            (root / 'tooling/repro/pins.json').write_text(json.dumps({
+                'kernelcache': {'size': 0, 'sha256': hashlib.sha256(b'').hexdigest()},
+            }))
+            layout = root / 'tooling/kc/kc_layout.py'
+            layout.parent.mkdir()
+            layout.write_text(
+                'import sys\nfrom pathlib import Path\n'
+                'if "--write" in sys.argv:\n'
+                '    path = Path(sys.argv[-1])\n    path.touch()\n    path.with_suffix(".json").touch()\n'
+                'print("layout checked")\n', encoding='utf-8')
             trees = root / 'out/k273'
             for name in ('k27-tree', 'k27-tree-gpu-tier-wc'):
-                clone = trees / name / 'k27'
-                clone.mkdir(parents=True)
-                (clone / 'kc27-layout.py').write_text(
-                    'from pathlib import Path\nprint(Path.cwd().name)\nraise SystemExit(42)\n', encoding='utf-8')
+                clone = trees / name
+                (clone / 'k27').mkdir(parents=True)
+                (clone / 'out/k27/xnu').mkdir(parents=True)
+                build = clone / 'build-k27-piano.sh'
+                build.write_text(
+                    '#!/bin/bash\nset -eu\n'
+                    '[ "$K27_VARIANT" = native ] && [ -z "${K27_EXTRA_LD+x}" ]\n'
+                    'test -f k27/segaddrs.sh && test -f k27/segaddrs.json && test -f out/k27/xnu/patch-k273 && test -f out/k27/xnu/patch-0076\n'
+                    'obj=out/x12377/build/xnu/k27-native-obj/DEVELOPMENT_ARM64_BCM2837\n'
+                    'mkdir -p "$obj"\ntouch "$obj/mach.development.bcm2837.unstripped.noctf"\n', encoding='utf-8')
+                build.chmod(0o755)
             tools = root / 'bin'
             tools.mkdir()
             (tools / 'python3').symlink_to(sys.executable)
-            git = tools / 'git'
-            git.write_text('#!/bin/sh\ncase "$3:$4" in\n'
-                           '  apply:--reverse) exit 1 ;;\n'
-                           '  apply:*) printf "selected %s\\n" "${4##*/}" ;;\n'
-                           'esac\n', encoding='utf-8')
-            git.chmod(0o755)
             env = {'PATH': os.pathsep.join((str(tools), os.defpath)), 'HOME': tmp,
-                   'PIANO_K27_TREE': str(source), 'K27_TREE_TOP': '0075'}
+                   'PIANO_K27_TREE': str(source), 'K27_TREE_TOP': '0075', 'PIANO_K27_ARMDT_OPTIONS': '0'}
             command = ['bash', str(root / 'tooling/k273/prepare-k27-tree.sh')]
             for flag in (None, '', '0', 'true', '01', '2', '1'):
                 with self.subTest(flag=flag):
@@ -270,12 +324,21 @@ class PatchGuards(unittest.TestCase):
                     if flag is not None:
                         run_env['PIANO_K27_GPU_TIER_WC'] = flag
                     result = subprocess.run(command, env=run_env, capture_output=True, text=True, timeout=10)
-                    self.assertEqual(result.returncode, 42, result.stdout + result.stderr)
-                    self.assertIn('selected 0076-', result.stdout)
-                    self.assertEqual('selected 0077-' in result.stdout, flag == '1', result.stdout)
-                    self.assertEqual(result.stdout.splitlines()[-1], 'k27-tree-gpu-tier-wc' if flag == '1' else 'k27-tree')
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    tree, tag = ('k27-tree-gpu-tier-wc', '0077') if flag == '1' else ('k27-tree', '0076')
+                    kernel = trees / tree / f'out/k27/kernel-k273-{tag}-s0001-native.macho'
+                    self.assertEqual(result.stdout.splitlines()[-1], str(kernel))
+                    self.assertTrue(kernel.is_file())
+                    self.assertEqual((trees / tree / 'out/k27/xnu' / wc_header).is_file(), flag == '1')
 
-            header = trees / 'k27-tree/out/k27/xnu/osfmk/arm/pmap/pmap_piano_gpu_wc.h'
+            custom = trees / 'missing-wc'
+            shutil.copytree(trees / 'k27-tree', custom)
+            run_env = dict(env, K27_TREE_TOP='0077', PIANO_K27_GPU_TIER_WC='1', K273_TREE=str(custom))
+            result = subprocess.run(command, env=run_env, capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertIn('0077 is missing from the WC tree', result.stderr)
+
+            header = trees / 'k27-tree/out/k27/xnu' / wc_header
             header.parent.mkdir(parents=True)
             header.touch()
             result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=10)

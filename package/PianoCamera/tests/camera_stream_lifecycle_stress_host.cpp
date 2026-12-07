@@ -3,6 +3,7 @@
 // Virtual time and explicit worker completions drive the modeled CMIO clients and ABI 2 lifecycle.
 // DMA reservation, RAW layout, SMMU programming, ISP unpacking and output helpers are production code.
 #include "../CameraIsp.h"
+#include "../CameraRing.h"
 #include "../CameraStream.h"
 #include "../PianoCameraABI.h"
 #include "../../../tooling/camera/extension/CameraOutput.h"
@@ -23,6 +24,61 @@ constexpr auto kFront = Sensor::front, kRear = Sensor::rear;
 constexpr uint64_t kIntervalNs = (1000000000ull + kPianoNativeFps / 2) / kPianoNativeFps;
 constexpr uint64_t kSourceAgeNs = PIANO_OUTPUT_MAX_SOURCE_AGE_NS;
 constexpr unsigned kCycles = 128;
+
+void testLiveRing()
+{
+  LiveRing ring{};
+  assert(!ring.busy() && !ring.leaseOldest());
+  assert(ring.reserve(1) == kPianoCameraSlots);
+  ring.active = true;
+  assert(ring.reserve(0) == kPianoCameraSlots);
+  assert(ring.reserve(kPianoCameraSlotBytes + 1) == kPianoCameraSlots);
+  const unsigned first = ring.reserve(kPianoCameraSlotBytes);
+  const unsigned second = ring.reserve(1);
+  const unsigned cancelled = ring.reserve(1);
+  assert(first == 0 && second == 1 && cancelled == 2);
+  assert(!ring.leaseOldest() && ring.reserve(1) == kPianoCameraSlots);
+  ring.discardWrite(cancelled);
+  assert(ring.reserve(1) == cancelled);
+
+  PianoCameraLiveFrame frame{};
+  frame.slot = first;
+  frame.sensor = kPianoCameraFront;
+  frame.sequence = 2;
+  ring.publish(frame);
+  frame.slot = second;
+  frame.sequence = 1;
+  ring.publish(frame);
+  assert(!ring.release(first, 2)); // Ready and writing slots cannot be released by a reader.
+  assert(!ring.release(cancelled, 1) && !ring.release(kPianoCameraSlots, 1));
+  assert(ring.leaseOldest()->slot == second);
+  assert(ring.leaseOldest()->slot == first);
+  assert(!ring.leaseOldest() && !ring.release(first, 1));
+  assert(ring.reserve(1) == kPianoCameraSlots); // Held payloads remain immutable at full ring pressure.
+  assert(ring.release(first, 2) && !ring.release(first, 2));
+
+  // Model two Stop calls asleep on the service lock when the worker finishes.
+  // A competing Start can acquire the lock before either waiter sees the result.
+  ring.stopWaiters = 2;
+  ring.discardWrite(cancelled);
+  ring.active = false;
+  assert(ring.busy());
+  --ring.stopWaiters;
+  assert(ring.busy() && ring.release(second, 1));
+  --ring.stopWaiters;
+  assert(!ring.busy());
+
+  // The next camera can reuse both the slot index and the first sequence.
+  // No metadata from the old ring may be leased before it publishes.
+  ring.resetSlots();
+  ring.active = true;
+  assert(ring.busy() && !ring.leaseOldest() && !ring.release(second, 1));
+  frame.slot = ring.reserve(1);
+  frame.sensor = kPianoCameraRear;
+  ring.publish(frame);
+  const auto *fresh = ring.leaseOldest();
+  assert(fresh && fresh->sensor == kPianoCameraRear && fresh->sequence == 1);
+}
 
 FrameLayout dailyRaw(Sensor sensor)
 {
@@ -482,9 +538,10 @@ void testGeometry()
 
 int main()
 {
+  testLiveRing();
   stressSwitchAndClose();
   testStallRecovery(kFront);
   testStallRecovery(kRear);
   testGeometry();
-  std::printf("camera_stream_lifecycle_stress_host: %u alternating sessions, stall recovery and geometry passed\n", kCycles);
+  std::printf("camera_stream_lifecycle_stress_host: ring, %u alternating sessions, stall recovery and geometry passed\n", kCycles);
 }

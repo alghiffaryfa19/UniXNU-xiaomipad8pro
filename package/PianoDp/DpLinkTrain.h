@@ -5,7 +5,7 @@
 
 namespace pianodp {
 
-enum class DpAuxStatus : uint8_t { Ack, Nack, Timeout, Defer, ShortTransfer, IoError };
+enum class DpAuxStatus : uint8_t { Ack, Nack, Timeout, Defer, ShortTransfer, IoError, HpdLost };
 enum class DpTrainingPattern : uint8_t { Disabled, Tps1, Tps2, Tps3, Tps4 };
 enum class DpDownstreamPort : uint8_t { None, DisplayPort, Analog, Tmds, Other };
 
@@ -15,6 +15,7 @@ struct DpReceiverCaps {
   unsigned maxLanes = 0;
   unsigned crDelayUs = 0, eqDelayUs = 0;
   bool enhancedFraming = false, downspread = false;
+  bool tps3 = false, tps4 = false;
   DpTrainingPattern eqPattern = DpTrainingPattern::Tps2;
   DpDownstreamPort downstream = DpDownstreamPort::None;
   uint8_t downstreamPorts = 0;
@@ -52,8 +53,10 @@ inline bool parseDpReceiverCaps(const uint8_t *dpcd, size_t length, DpReceiverCa
   caps.eqDelayUs = interval ? interval * 4000 : 400;
   caps.enhancedFraming = dpcd[2] & 0x80;
   caps.downspread = dpcd[3] & 1;
-  if (caps.revision >= 0x14 && (dpcd[3] & 0x80)) caps.eqPattern = DpTrainingPattern::Tps4;
-  else if (caps.revision >= 0x12 && (dpcd[2] & 0x40)) caps.eqPattern = DpTrainingPattern::Tps3;
+  caps.tps3 = revision >= 0x12 && (dpcd[2] & 0x40);
+  caps.tps4 = revision >= 0x14 && (dpcd[3] & 0x80);
+  if (caps.tps4) caps.eqPattern = DpTrainingPattern::Tps4;
+  else if (caps.tps3) caps.eqPattern = DpTrainingPattern::Tps3;
   if (dpcd[5] & 1) {
     caps.downstream = DpDownstreamPort(1 + ((dpcd[5] >> 1) & 3));
     caps.downstreamPorts = dpcd[7] & 15;
@@ -99,7 +102,7 @@ constexpr uint32_t kReceiverCaps = 0x000, kExtendedReceiverCaps = 0x2200;
 constexpr uint32_t kLinkConfig = 0x100, kPatternSet = 0x102, kLaneSet = 0x103;
 constexpr uint32_t kDownspreadCtrl = 0x107, kLinkStatus = 0x202;
 constexpr unsigned kCrDone = 1, kEqDone = 7, kAlignDone = 1;
-constexpr unsigned kCrTriesPerSwing = 4, kEqTries = 6;
+constexpr unsigned kCrTriesPerSwing = 5, kEqTries = 5;
 
 template <typename Io>
 bool readReceiverCaps(Io &io, DpReceiverCaps &caps, DpAuxStatus &aux)
@@ -135,6 +138,20 @@ constexpr uint8_t dpcdLaneSet(DpDrive drive)
                  (drive.preemphasis << 3) | (drive.preemphasis == 3 - drive.swing ? 0x20 : 0));
 }
 
+inline DpDrive sharedDriveRequest(const uint8_t *status, unsigned lanes)
+{
+  // The source applies one drive pair to all lanes. Use the largest requests
+  // on active lanes, then limit pre-emphasis to what that swing can drive.
+  DpDrive requested;
+  for (unsigned lane = 0; lane < lanes; ++lane) {
+    const unsigned request = status[4 + lane / 2] >> (4 * (lane % 2));
+    const unsigned swing = request & 3, preemphasis = (request >> 2) & 3;
+    if (swing > requested.swing) requested.swing = swing;
+    if (preemphasis > requested.preemphasis) requested.preemphasis = preemphasis;
+  }
+  return clampDpDrive(requested.swing, requested.preemphasis);
+}
+
 inline bool allLanesHaveStatus(const uint8_t *status, unsigned lanes, unsigned bits)
 {
   if (!validDpLaneCount(lanes)) return false;
@@ -155,10 +172,19 @@ struct TrainAttempt {
   const DpReceiverCaps &caps;
   DpDrive drive{};
 
+  bool disconnected()
+  {
+    if constexpr (requires { bool{io.connected()}; }) {
+      if (!io.connected()) result.auxStatus = DpAuxStatus::HpdLost;
+    }
+    return result.auxStatus == DpAuxStatus::HpdLost;
+  }
+
   bool write(uint32_t addr, const uint8_t *data, size_t size)
   {
+    if (disconnected()) return false;
     result.auxStatus = io.auxWrite(addr, data, size);
-    return result.auxStatus == DpAuxStatus::Ack;
+    return result.auxStatus == DpAuxStatus::Ack && !disconnected();
   }
 
   bool setDrive()
@@ -179,31 +205,34 @@ struct TrainAttempt {
   DpTrainStatus phase(DpTrainingPattern pattern)
   {
     const bool cr = pattern == DpTrainingPattern::Tps1;
-    io.setPattern(pattern);
+    if (disconnected()) return DpTrainStatus::AuxError;
+    if constexpr (requires { bool{io.setPattern(pattern)}; }) {
+      if (!io.setPattern(pattern)) return DpTrainStatus::PhyError;
+    } else {
+      io.setPattern(pattern);
+    }
     const uint8_t lane = dpcdLaneSet(drive);
     const uint8_t settings[] = {dpcdPattern(pattern), lane, lane, lane, lane};
     if (!write(kPatternSet, settings, 1 + result.link.lanes)) return DpTrainStatus::AuxError;
 
-    // The total CR poll bound also handles a sink that oscillates between swing requests.
     const unsigned tries = cr ? 4 * kCrTriesPerSwing : kEqTries;
-    unsigned sameSwingTries = 0;
+    unsigned crPolls[4]{};
     for (unsigned i = 0; i < tries; ++i) {
       uint8_t status[6]{};
       io.delayUs(cr ? caps.crDelayUs : caps.eqDelayUs);
+      if (disconnected()) return DpTrainStatus::AuxError;
       result.auxStatus = io.auxRead(kLinkStatus, status, sizeof status);
-      if (result.auxStatus != DpAuxStatus::Ack) return DpTrainStatus::AuxError;
+      if (result.auxStatus != DpAuxStatus::Ack || disconnected()) return DpTrainStatus::AuxError;
 
       const bool crDone = allLanesHaveStatus(status, result.link.lanes, kCrDone);
       if (cr && crDone) return DpTrainStatus::Trained;
       if (!cr && !crDone) return DpTrainStatus::ClockRecoveryFailed;
       if (!cr && linkEqualized(status, result.link.lanes)) return DpTrainStatus::Trained;
 
-      // As on piano's reference path, apply lane 0's drive request to every active lane.
-      const DpDrive next = clampDpDrive(status[4] & 3, (status[4] >> 2) & 3);
+      const DpDrive next = sharedDriveRequest(status, result.link.lanes);
       if (cr) {
-        if (drive.swing == 3) break;
-        if (next.swing != drive.swing) sameSwingTries = 0;
-        else if (++sameSwingTries == kCrTriesPerSwing) break;
+        ++crPolls[drive.swing];
+        if (drive.swing == 3 || crPolls[next.swing] == kCrTriesPerSwing) break;
       }
       if (i + 1 == tries) break;
       const DpTrainStatus adjusted = adjustDrive(next);
@@ -214,7 +243,10 @@ struct TrainAttempt {
 
   DpTrainStatus run()
   {
-    if (!setDrive()) return DpTrainStatus::PhyError;
+    if (disconnected()) return DpTrainStatus::AuxError;
+    const bool phyReady = setDrive();
+    if (disconnected()) return DpTrainStatus::AuxError;
+    if (!phyReady) return DpTrainStatus::PhyError;
     const uint8_t linkConfig[] = {uint8_t(result.link.rateKhz / 27000),
                                   uint8_t(result.link.lanes | (caps.enhancedFraming ? 0x80 : 0))};
     const uint8_t coding[] = {uint8_t(caps.downspread ? 0x10 : 0), 1}; // 0.5% spread, 8b/10b coding
@@ -224,11 +256,15 @@ struct TrainAttempt {
     DpTrainStatus status = phase(DpTrainingPattern::Tps1);
     if (status == DpTrainStatus::Trained) status = phase(caps.eqPattern);
 
-    // A failed AUX transaction may already have reached the sink. Always retire
-    // the source pattern and try to retire the sink pattern, preserving the first AUX error.
+    // A failed AUX transaction may already have reached the sink. Retire its
+    // pattern while connected and always park the source.
     const uint8_t disabled = 0;
-    const DpAuxStatus stopped = io.auxWrite(kPatternSet, &disabled, 1);
+    const DpAuxStatus stopped = disconnected() ? DpAuxStatus::HpdLost : io.auxWrite(kPatternSet, &disabled, 1);
     io.setPattern(DpTrainingPattern::Disabled);
+    if (stopped == DpAuxStatus::HpdLost || disconnected()) {
+      result.auxStatus = DpAuxStatus::HpdLost;
+      return DpTrainStatus::AuxError;
+    }
     if (status != DpTrainStatus::AuxError && stopped != DpAuxStatus::Ack) {
       result.auxStatus = stopped;
       return DpTrainStatus::AuxError;
@@ -238,17 +274,17 @@ struct TrainAttempt {
 };
 
 template <typename Io>
-DpTrainResult trainWithCaps(Io &io, unsigned pinLanes, const DpReceiverCaps &caps)
+DpTrainResult trainWithCaps(Io &io, unsigned pinLanes, const DpReceiverCaps &caps,
+                            uint32_t sourceMaxRateKhz = kPianoDpMaxRateKhz)
 {
   DpTrainResult result{.status = DpTrainStatus::InvalidCaps, .link = {},
                        .enhancedFraming = caps.enhancedFraming, .downspread = caps.downspread};
-  constexpr uint32_t rates[] = {kDpHbr2Khz, kDpHbrKhz, kDpRbrKhz};
-  static_assert(rates[0] == kPianoDpMaxRateKhz);
+  constexpr uint32_t rates[] = {kDpHbr3Khz, kDpHbr2Khz, kDpHbrKhz, kDpRbrKhz};
   const unsigned maxLanes = pinLanes < caps.maxLanes ? pinLanes : caps.maxLanes;
   // Check lower rates before dropping lanes, including when CR passes but EQ fails.
   for (unsigned lanes = maxLanes; lanes; lanes /= 2) {
     for (const uint32_t rate : rates) {
-      if (rate > caps.maxRateKhz) continue;
+      if (rate > caps.maxRateKhz || rate > sourceMaxRateKhz) continue;
       result.link = {rate, lanes};
       ++result.attempts;
       result.status = TrainAttempt<Io>{io, result, caps}.run();
@@ -263,10 +299,11 @@ DpTrainResult trainWithCaps(Io &io, unsigned pinLanes, const DpReceiverCaps &cap
 
 // Io supplies auxRead/auxWrite(addr, buf, len) returning DpAuxStatus (Ack means
 // the full length), setPhy(rateKhz, lanes, swing, preemphasis) returning bool,
-// setPattern(DpTrainingPattern) and delayUs(us). The adapter owns power and timing
-// prerequisites. The model trains one upstream link within piano's HBR2 cap.
+// setPattern(DpTrainingPattern) (void or bool for source readiness) and delayUs(us).
+// An optional connected() lets training check HPD outside AUX transactions.
+// The adapter owns power and timing prerequisites and the source rate limit.
 template <typename Io>
-DpTrainResult trainDpLink(Io &io, unsigned pinLanes)
+DpTrainResult trainDpLink(Io &io, unsigned pinLanes, uint32_t sourceMaxRateKhz = kPianoDpMaxRateKhz)
 {
   DpTrainResult result{.status = DpTrainStatus::InvalidPinLanes, .link = {}};
   if (!validDpLaneCount(pinLanes)) return result;
@@ -275,7 +312,7 @@ DpTrainResult trainDpLink(Io &io, unsigned pinLanes)
     result.status = result.auxStatus == DpAuxStatus::Ack ? DpTrainStatus::InvalidCaps : DpTrainStatus::AuxError;
     return result;
   }
-  return dp_train_detail::trainWithCaps(io, pinLanes, caps);
+  return dp_train_detail::trainWithCaps(io, pinLanes, caps, sourceMaxRateKhz);
 }
 
 struct DpMsaTu {

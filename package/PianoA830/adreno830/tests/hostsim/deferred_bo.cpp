@@ -41,6 +41,8 @@ int main(int argc,char **argv) {
     const bool fenceError=!std::strcmp(argv[2],"fence-error"),freeError=!std::strcmp(argv[2],"free-error");
     const bool leaseError=!std::strcmp(argv[2],"lease-error"),viewError=!std::strcmp(argv[2],"view-error");
     const bool cleanupError=!std::strcmp(argv[2],"map-cleanup-error");
+    const bool sustainedReset=!std::strcmp(argv[2],"sustained-reset");
+    const bool shortView=!std::strcmp(argv[2],"short-view"),shortReply=!std::strcmp(argv[2],"short-reply");
     const bool fatal=fenceError||freeError||leaseError||viewError||cleanupError;
     void *library=dlopen(argv[1],RTLD_NOW|RTLD_LOCAL);REQUIRE(library);
     auto get=(PFN_vkGetInstanceProcAddr)dlsym(library,"vk_icdGetInstanceProcAddr");REQUIRE(get);
@@ -75,6 +77,35 @@ int main(int argc,char **argv) {
     VkDeviceCreateInfo di={.sType=VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,.queueCreateInfoCount=1,.pQueueCreateInfos=&qi};
     VkDevice device;OK(vkCreateDevice(physical,&di,nullptr,&device));
     VkQueue queue;vkGetDeviceQueue(device,(uint32_t)family,0,&queue);
+    if (shortView || shortReply) {
+        VkMemoryAllocateInfo mi={.sType=VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            .allocationSize=65536,.memoryTypeIndex=(uint32_t)type};
+        VkDeviceMemory allocation=VK_NULL_HANDLE;
+        if (shortView) {
+            auto viewUnmaps=(unsigned(*)())dlsym(RTLD_DEFAULT,"host_iokit_view_unmaps");
+            REQUIRE(viewUnmaps);
+            const unsigned views=viewUnmaps(), leases=successes(NativeAdrenoMethodBoCpuUnmap), objects=live();
+            OK(vkAllocateMemory(device,&mi,nullptr,&allocation));
+            void *address=nullptr;
+            setenv("HOSTSIM_SHORT_CPU_VIEW","1",1);
+            REQUIRE(vkMapMemory(device,allocation,0,VK_WHOLE_SIZE,0,&address)==VK_ERROR_MEMORY_MAP_FAILED);
+            unsetenv("HOSTSIM_SHORT_CPU_VIEW");
+            REQUIRE(viewUnmaps()==views+1 && successes(NativeAdrenoMethodBoCpuUnmap)==leases+1);
+            vkFreeMemory(device,allocation,nullptr);
+            REQUIRE(live()==objects);
+        } else {
+            char method[16];
+            std::snprintf(method,sizeof method,"%u",unsigned(NativeAdrenoMethodBoAlloc));
+            setenv("HOSTSIM_SHORT_REPLY",method,1);
+            REQUIRE(vkAllocateMemory(device,&mi,nullptr,&allocation)==VK_ERROR_DEVICE_LOST);
+            REQUIRE(allocation==VK_NULL_HANDLE);
+            unsetenv("HOSTSIM_SHORT_REPLY");
+        }
+        vkDestroyDevice(device,nullptr);vkDestroyInstance(instance,nullptr);
+        REQUIRE(live()==0);
+        std::printf("PASS: deferred BO %s; native objects at close=0\n",argv[2]);
+        return 0;
+    }
     /* UniXNU-piano (Turnip 0009, 2026-11-12): "no-memory": a BoAlloc answered NoMemory twice is made after one or two waits (one when
      * the process's own cache had something to give back first); seven times, refused after the whole series of waits; once more within
      * the second after that, refused at once. "idle-trim" (run with
@@ -130,11 +161,57 @@ int main(int argc,char **argv) {
     VkCommandPool pool;OK(vkCreateCommandPool(device,&pi,nullptr,&pool));
     VkCommandBufferAllocateInfo ci={.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,.commandPool=pool,.level=VK_COMMAND_BUFFER_LEVEL_PRIMARY,.commandBufferCount=1};
     VkCommandBuffer commands;OK(vkAllocateCommandBuffers(device,&ci,&commands));
-    VkCommandBufferBeginInfo begin={.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};OK(vkBeginCommandBuffer(commands,&begin));
+    VkCommandBufferBeginInfo begin={.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    if (sustainedReset)
+        begin.flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
+    OK(vkBeginCommandBuffer(commands,&begin));
     vkCmdFillBuffer(commands,buffer,0,4096,0x5a5a5a5a);OK(vkEndCommandBuffer(commands));
+    VkSubmitInfo si={.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO,.commandBufferCount=1,.pCommandBuffers=&commands};
+    if (sustainedReset) {
+        LOAD(vkCreateFence);LOAD(vkWaitForFences);LOAD(vkResetFences);LOAD(vkDestroyFence);
+        constexpr unsigned depth = 3, rounds = 64;
+        VkFence fences[depth] = {};
+        VkFenceCreateInfo create = {.sType=VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        for (VkFence &fence : fences)
+            OK(vkCreateFence(device, &create, nullptr, &fence));
+        const unsigned initialSubmissions = submissions();
+        const unsigned initialObjects = live();
+        const VkSubmitInfo empty = {.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        for (unsigned frame = 0; frame < rounds; ++frame) {
+            for (VkFence fence : fences)
+                OK(vkQueueSubmit(queue, 1, &si, fence));
+            OK(vkWaitForFences(device, depth, fences, VK_FALSE, 1000000000ull));
+            OK(vkWaitForFences(device, depth, fences, VK_TRUE, 1000000000ull));
+            OK(vkResetFences(device, depth, fences));
+        }
+        REQUIRE(submissions() == initialSubmissions + rounds * depth);
+        REQUIRE(live() == initialObjects);
+        {
+            Peer peer(hold);
+            OK(vkQueueSubmit(queue, 1, &si, fences[0]));
+            OK(vkQueueSubmit(queue, 1, &si, fences[1]));
+            OK(vkQueueSubmit(queue, 1, &empty, fences[2]));
+            REQUIRE(vkWaitForFences(device, 1, &fences[2], VK_TRUE, 0) == VK_TIMEOUT);
+            REQUIRE(vkWaitForFences(device, depth, fences, VK_FALSE, 0) == VK_TIMEOUT);
+            inject(NativeAdrenoMethodWaitFence, 9, 1); // fixture kIOReturnNotResponding
+            REQUIRE(vkWaitForFences(device, depth, fences, VK_FALSE, 100000000ull) == VK_ERROR_DEVICE_LOST);
+        }
+        for (VkFence fence : fences)
+            vkDestroyFence(device, fence, nullptr);
+        for (VkDeviceMemory allocation : unused)
+            vkFreeMemory(device, allocation, nullptr);
+        vkDestroyCommandPool(device, pool, nullptr);
+        vkDestroyBuffer(device, buffer, nullptr);
+        vkFreeMemory(device, used, nullptr);
+        vkDestroyDevice(device, nullptr);
+        vkDestroyInstance(instance, nullptr);
+        REQUIRE(live() == 0);
+        std::printf("PASS: %u frames through a depth-%u fence loop; pending wait-any reports timeout then device loss; objects at close=0\n",
+                    rounds * depth, depth);
+        return 0;
+    }
     Peer peer(hold);
     unsigned beforeSubmit=submissions();
-    VkSubmitInfo si={.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO,.commandBufferCount=1,.pCommandBuffers=&commands};
     OK(vkQueueSubmit(queue,1,&si,VK_NULL_HANDLE));REQUIRE(submissions()>beforeSubmit);
     const unsigned beforeLive=live(),beforeFree=successes(NativeAdrenoMethodBoFree),beforeUnmap=successes(NativeAdrenoMethodBoCpuUnmap);
     if(fenceError)inject(NativeAdrenoMethodWaitFence,7,1); // fixture kIOReturnIOError, before mutation

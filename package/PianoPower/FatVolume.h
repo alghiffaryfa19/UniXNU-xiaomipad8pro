@@ -49,6 +49,10 @@ int fat_mount(FatVolume *v, uint64_t size, FatRead read, void *context);
 int fat_mount_prefix(FatVolume *v, uint64_t size, FatRead read, void *context);
 /* path: names separated by '/', each matched in any case against the long name, else the 8.3 name ("image/adsp.b00"). */
 int fat_open(FatVolume *v, const char *path, FatFile *file);
+/* Checks each directory chain down to its end before looking for a component. */
+int fat_open_checked(FatVolume *v, const char *path, FatFile *file);
+/* Checks that the complete file chain ends exactly at the cluster implied by its size. */
+int fat_validate_file(FatVolume *v, const FatFile *file);
 int fat_read(FatVolume *v, const FatFile *file, uint64_t offset, void *to, size_t length);
 
 #ifdef __cplusplus

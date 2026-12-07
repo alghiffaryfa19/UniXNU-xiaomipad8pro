@@ -33,3 +33,12 @@ for reply in missing disconnected 'incomplete 0' 256; do
     test ! -e "$T/rollback"
     grep -qx 'detached step output' "$ROUND/device-extract-os.log"
 done
+
+MAINT=$T/maint.py
+MSESSION=$T/session
+printf 'import sys\nprint("\\n".join(sys.argv[1:]))\n' > "$MAINT"
+BASE_IMG=$POOL_V10_ESP BOOT_IMAGE=legacy.img ms "$T/v10-maint" maint-attach map
+grep -qxF "$POOL_V10_BOOT" "$T/v10-maint"
+grep -qxF maint-attach "$T/v10-maint"
+BOOT_IMAGE=legacy.img ms "$T/legacy-maint" maint-boot map
+grep -qxF legacy.img "$T/legacy-maint"

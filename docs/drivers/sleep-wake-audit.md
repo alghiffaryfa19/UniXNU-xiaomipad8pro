@@ -1,9 +1,9 @@
 # Native s2idle sleep/wake audit and host-side qualification plan
 
-**Status: HOLD. Analysis only, 2026-11-27.** This audit reads the native sources at main baseline
-`c332164f6845db5b423404b4496469449742502b`. It changes no driver, kernel, build recipe or daily policy.
-No tablet operation or new hardware qualification was performed. `ours-OK` below means the specified mechanism exists in
-source; it does not certify a complete sleep cycle or a hardware power saving.
+**Status HOLD for attended B2 qualification and CX-off evidence.** The original source audit used main baseline
+`c332164f6845db5b423404b4496469449742502b`. The 2026-11-27 [B2 host verification](#b2-host-verification-2026-11-27)
+adds checks for the lid baseline, wake-source arbitration and cancellation recovery. Daily `v13.1y12u` defaults are preserved.
+The [owner checklist](#owner-cover-on-battery-and-power-key-checklist) is pending. `ours-OK` marks a mechanism present in source.
 
 The task's B6 scope includes board-temperature freshness during charging handover. In the
 [hardware backlog](../BACKLOG-hardware.md), **B6 is PMIC ADC thermistors**, B13 is per-unit sensor calibration, and B3
@@ -107,7 +107,7 @@ not by itself establish an unsafe retained-power path. Every failure/timeout row
 | ID / step | Status | Exact native evidence and check |
 | --- | --- | --- |
 | R1: Join off/on power tree | `ours-OK` | [PianoPowerContract.h](../../package/include/PianoPowerContract.h), `join`, `powerStates`: PM init, platform registration, two states, initial on. Confirm each enabled driver's join result; a compiled callback is insufficient. |
-| R2: Admit/cancel system sleep | `ours-OK` | [0062](../../patches/k27/0062-k27-piano-sleep-1-macOS-s-system-sleep-as-suspend-to.patch), `IOCPUSleepKernel`; [0064](../../patches/k27/0064-k27-piano-llcc-island-live-1-and-piano-sleep-cancel-1.patch), `piano_s2idle_cancel`; [contract](../../package/include/PianoPowerContract.h), `cancelSystemSleep`. Cancel is opt-in, may be refused, and still requires safe local rollback. |
+| R2: Admit/cancel system sleep | `ours-OK` | 0062 admits native s2idle. 0064 can honor `piano-sleep-cancel=1` during driver `kOff` and platform PreSleep. The first `piano_cancel_take(true, ...)` at entry shuts the window before wake baselining and CPU park, even without a pending veto. A request during park receives `LATE` despite the later pending check. [0062](../../patches/k27/0062-k27-piano-sleep-1-macOS-s-system-sleep-as-suspend-to.patch) · [0064](../../patches/k27/0064-k27-piano-llcc-island-live-1-and-piano-sleep-cancel-1.patch) |
 | R3: Stop awake power-key poller | `ours-OK` | [PianoInput.cpp](../../package/PianoInput/PianoInput.cpp), `PianoInput::setPowerState`, `park`, `pollThread`: park between samples, wake rereads keys and suppresses a held key until released. |
 | R4: Input park timeout | `unknown` | Same `setPowerState`: 500 ms then implied ACK even if not parked. A frozen thread is not proof that its pre-freeze sample completed. Retain the timeout line and source baseline. |
 | R5: Lid/power-button policy | `ours-OK` | [PianoKeyboard.cpp](../../package/PianoKeyboard/PianoKeyboard.cpp), `lidNotify`, `acceptHall`; [PianoPolicy.cpp](../../package/PianoPolicy/PianoPolicy.cpp), `perform`; [PianoInput.cpp](../../package/PianoInput/PianoInput.cpp), `askPolicy`. Gates distinguish report-only, display wake and actual system sleep. |
@@ -117,7 +117,7 @@ not by itself establish an unsafe retained-power path. Every failure/timeout row
 | R9: CPU park, freeze, watchdog and abort | `ours-OK` | [0062](../../patches/k27/0062-k27-piano-sleep-1-macOS-s-system-sleep-as-suspend-to.patch), `piano_s2idle_enter`, `piano_s2idle_loop`; [0064](../../patches/k27/0064-k27-piano-llcc-island-live-1-and-piano-sleep-cancel-1.patch), cancel handling. Require actual entry/wake or explicit aborted/cancelled classification, not just a root sleep request. |
 | R10: Time and held-key suppression | `ours-OK` | [0062](../../patches/k27/0062-k27-piano-sleep-1-macOS-s-system-sleep-as-suspend-to.patch), `piano_wait_power_release`, `piano_s2idle_take_wake_utc`, `clock_wakeup_calendar` hook. Compare wall time and awake-time deadlines; never infer SSC QTimer behavior from XNU absolute time. |
 | R11: Linux-like complete RPMh SLEEP/WAKE sets | `ours-missing` | [PianoA830.cpp](../../package/PianoA830/board/PianoA830.cpp), `votesDown/votesUp`, and [0062](../../patches/k27/0062-k27-piano-sleep-1-macOS-s-system-sleep-as-suspend-to.patch), `piano_s2idle_enter`, lower active votes/poll counters; they do not implement L10 `rpmh_flush` for all retained resources. |
-| R12: CX-off / DDR self-refresh actually reached | `unknown` | Same kernel entry/wake RPMh `aosd/cxsd/ddr` samples; [contract](../../package/include/PianoPowerContract.h), `llccIslandReady`; [PianoA830.cpp](../../package/PianoA830/board/PianoA830.cpp), LLCC platform query. LLCC reservation and a successful timer wake are prerequisites/evidence fragments, not residency proof. |
+| R12: CX-off / DDR self-refresh actually reached | `unknown` | Compare the same cycle's entry and wake RPMh `cxsd` and `ddr` counts and accumulated residency. LLCC reservation gates ss3. A successful timer wake confirms CPU resume. [Power counters](../power.md#21-facts) · [LLCC contract](../../package/include/PianoPowerContract.h) |
 | R13: Full wake versus optical dark wake | `ours-OK` | [0062](../../patches/k27/0062-k27-piano-sleep-1-macOS-s-system-sleep-as-suspend-to.patch), IOPMrootDomain wake branch, claims `piano.<source>` and calls `requestUserActive`. This native path requests a full wake. M5's “dark wake” describes a failed visible picture; it does not establish an intentional Apple maintenance/dark-wake policy state. |
 
 ### Charging, battery and ADSP
@@ -345,13 +345,65 @@ evidence, not a black frame. Do not trigger a capture or new panel command as pa
 
 ## Host-side qualification and completion criteria
 
-The following existing harnesses are appropriate before proposing any future fix image. They run on the host with
-synthetic inputs, using the repository test runner; this documentation-only audit does not claim to have rerun them.
-No new driver tests or fixtures are introduced here.
+### B2 host verification (2026-11-27)
+
+| Host run | Verified coverage |
+| --- | --- |
+| `python3 scripts/ci/self-tests.py --only package/PianoKeyboard/ --only package/PianoInput/` | 5 passed with ASan/UBSan. `keyboard_host` covers Hall polarity, 20 ms latch confirmation, two-sample fallback, Hall simulation, the closed-lid input gate, GPIO95 latch configuration and cover blank/unblank. `cover_hid_gestures_model_host` and `keyboard_cover_churn_stress_host` cover fold, detach and suspend releases, repeated churn and recovery. `buttons_host` and `input_buttons_safety_host` cover power-key debounce, short/long press policy, PON read errors, the held-at-entry baseline and suppression of a held wake press. |
+| `python3 scripts/ci/self-tests.py --only package/PianoSleep/ --only tooling/k27/test-piano-pm.sh` | 2 passed. The PM runner runs the kernel policy in ordinary and ASan/UBSan builds and checks that the 0061/0064 headers are byte-identical to their patch copies. The coordination test retains 128 timed cycles, CPU freeze faults and deadline recovery, and runs the cases below with `-Wall -Wextra -Werror -fsanitize=address,undefined`. [PM runner](../../tooling/k27/test-piano-pm.sh) · [Coordination test](../../package/PianoSleep/tests/sleep_s2idle_coord_host.cpp) |
+| `self-tests.py` selections for PianoPolicy, PianoPower, PianoWifi, PianoBluetooth, PianoDwc3, `package/include/tests/run.sh` and `tooling/native/test_piano_input.py` | 52 passed. The runner's 21 standalone skips were entries built by their parent suites. The run includes PianoPower's charge handover and resync models, policy decisions, Wi-Fi park/restart and station behavior, BT recovery and shared WCN ownership, USB clock guards and gadget recovery. |
+| Related suspend/resume host checks | 25 passed across the selected UFS, audio, camera, video, display/backlight, DP, GPU board, touch, thermal, USB host, IR, torch, sensors and boot-guard checks. Six additional Adreno830 host tests passed with the macOS paths enabled and local copies of the pinned kits, including `test_a830suspend`, `test_sm8750_rpmh` and `test_start`. |
+
+- **Lid policy and wake arming.** A bounce before 20 ms leaves the awake cover input gate open. A confirmed close publishes once.
+  With `piano-policy-lid-arm=0`, PianoPolicy disables clamshell sleep and still reports the lid. With it armed, a previously
+  observed open cover on battery enables clamshell sleep when system sleep and wake-mask bit 2 are available. The kernel
+  separately bases lid wake on raw GPIO80 at entry. An explicitly requested sleep with the lid closed can therefore arm lid
+  wake even when PianoPolicy's close-to-sleep gate is disarmed. For the shipped polarity, GPIO80 low is closed and high is open.
+- **Rapid reopen.** The coordination test assumes root has already started the sleep request. If GPIO80 has reopened by the
+  kernel baseline, the lid bit is cleared for that attempt. If the keyboard worker still had a confirmed closed state while
+  parking, its GPIO95 latch is off as well. The test verifies both sources stay out and the attempt reaches its fallback timer.
+  If GPIO80 opens after a closed baseline, two consecutive open kernel polls can wake it, including when the first poll is already open.
+  The kernel's usual poll interval is 100 ms. The older lid policy fixture assumes an abort on reopen during freeze and couples
+  lid wake to the policy arm switch. In the current source the Hall worker can publish clamshell-open and PianoPolicy can request
+  user activity while their threads run. Neither calls `cancelSystemSleep` on reopen, and during freeze the kernel polls only
+  the sources armed at baseline. Whether the root domain withdraws a real close request before entry remains a hands-on check.
+  [Older lid policy fixture](../../package/PianoPolicy/tests/sleep_lid_policy_host.cpp)
+- **Wake and input recovery.** A new PON power edge wins on the same poll as the second open sample. Power held at baseline lets
+  the confirmed lid open win. On ordinary wake or an accepted pre-park cancel, the model applies the driver's Hall resample and
+  power-key filter reset. A still-closed lid after cancel stays gated without another close action. A held power key at the
+  first awake sample produces neither HID Power nor a policy request, and a new press after a debounced release is delivered once.
+  The kernel's power-wake release wait is bounded at about 3 s. The test supplies the post-resume sample and models no SPMI timing.
+- **Cancel and resume ordering.** The model checks pre-park veto recovery through PostResume and ordinary `kOn` with no timer
+  wake, refusal of a late veto during park/freeze, and a fresh attempt after recovery. It exercises all six Wi-Fi, USB and BT
+  `kOn` orders for each of lid wake, power wake and accepted cancellation (18 cases). PostResume precedes the sibling callbacks.
+  Wi-Fi association, USB glue clocks and BT transport readiness remain driver-specific endpoints. PianoPower's `kOn` clears its
+  sleep request and wakes its worker for charger resync. Its 2 s handover timeout ACKs with `PianoChargeHandoverFault` and makes
+  no veto request. Keyboard and Input can also ACK without a parked worker after their 900 ms and 500 ms timeouts. The host
+  coordination fixture uses serialized events and does not exercise these IOKit worker deadlines. [Source contract](../../package/include/PianoPowerContract.h)
+
+### Owner cover-on-battery and power-key checklist
+
+1. Boot the existing `v13.1y12u` profile with the cover attached and open. Unplug external power and confirm the system reports
+   battery, Hall open and an armed lid policy. Record the boot identity, `machdep.piano_sleep` and `machdep.piano_policy_lid_arm`.
+   [Daily profile](../y12u-daily-combo-audit.md)
+2. Close the cover and wait for sleep to enter, then open it. Confirm the Hall levels, one sleep/wake pair with `piano-wake-reason=lid`,
+   a visible lock screen and working cover keys and pointer after unlock. Repeat once with a quick close/reopen. Record whether
+   entry was avoided, lid wake fired, or a fallback was needed. If it stays asleep, use the power key and record that wake cause.
+3. With the cover open and display lit, short-press Power to request sleep. After entry, press Power again long enough to span
+   the configured poll interval, about 250–500 ms at the usual 100 ms setting. Check for one `power-key` wake, a visible screen
+   and no immediate second sleep or stuck Power input on release.
+4. For both wakes, check usable Wi-Fi, a previously paired BT HID device if enabled, and USB recovery in a separate cable run
+   or on reconnect after the battery cycle. Record each result with its suspend number. Compare the same cycle's entry and wake
+   RPMh `cxsd` and `ddr` counts and residency. Positive `cxsd` residency is required for a CX-off claim.
+
+If a separate, already selected RAM diagnostic enables `piano-sleep-cancel=1` and injects a PreSleep veto, require `cancelled`,
+ordinary driver recovery, and a successful next sleep. The daily hands-on pass uses the installed settings. [Cancel test C1](../power.md#6-test-plan-order-of-risk)
+
+### Broader qualification harnesses
 
 | Area | Existing source / runner | Cases to retain or extend for a concrete future change |
 | --- | --- | --- |
-| Root cancellation and source policy | [piano PM host harness](../../tooling/k27/piano-pm), [self-tests runner](../../scripts/ci/self-tests.py) | Cancel before/during park, cancellation disabled, aborted entry with ordinary on callbacks, initially held power key, closed-at-entry lid, GPIO95 latch and stale cancel reset. |
+| Root cancellation and source policy | [piano PM host harness](../../tooling/k27/piano-pm), [self-tests runner](../../scripts/ci/self-tests.py) | Pre-park veto, refusal during park, cancellation disabled, aborted entry with ordinary on callbacks, initially held power key, closed-at-entry lid, GPIO95 latch and stale cancel reset. |
 | Charger/B6/ADSP | [power_host.cpp](../../package/PianoPower/tests/power_host.cpp), [battery_host.cpp](../../package/PianoPower/tests/battery_host.cpp), [thermal_host.cpp](../../package/PianoThermal/tests/thermal_host.cpp) | 80/75 boundaries and 76–79 hold memory across wake/generation, stale/failed gauges, long sleep with small absolute-time gauge age, first decision before next report, pending handover timeout, thermal continuous-time age/generation, independent ADC conversion at freeze, shared quiet and CP/MiPPS cleanup. Require plan/ACK/readback distinctions; model missing ADC PM barriers explicitly. |
 | M5/backlight | [dpu_panel_host.cpp](../../package/PianoDpu/tests/dpu_panel_host.cpp), [dpu_snapshot_host.cpp](../../package/PianoDpu/tests/dpu_snapshot_host.cpp), [backlight_host.cpp](../../package/PianoBacklight/tests/backlight_host.cpp) | Bonded stop/CTL handoff/wake/rollback; command-only window; timeout/late reply; independent IC faults and last common code; zero-store snapshot and gated/PLL-unread behavior; pending ALS revision at wake. A synthetic successful DSI transfer cannot certify panel acceptance. |
 | Input and orientation | [keyboard_host.cpp](../../package/PianoKeyboard/tests/keyboard_host.cpp), [touch_host.cpp](../../package/PianoTouch/tests/touch_host.cpp), [touch_native_host.cpp](../../package/PianoTouch/tests/touch_native_host.cpp), [sensor runner](../../package/PianoSensors/tests/run-host-tests.py), [auto runner](../../package/PianoAuto/tests/run-host-tests.py) | 20 ms bounce boundaries, release-only and blank branches, already-blanked suspend, pending SPI/contacts, system-on while panel hold remains, fresh ALS sessions, SSC continuous/jumped/reset clocks and cover attach versus hall state. |
@@ -374,8 +426,7 @@ reconnect; none substitutes for the others.
 
 Status: HOLD
 
-Analysis-only: no code change or fix image is proposed by this document. Daily sleep/display/charging policy remains
-unchanged. Outstanding gates are confirmed hardware quiescence before PM acknowledgement, M5 DSI/PHY and bright-source
+Outstanding gates include the attended B2 checklist, confirmed hardware quiescence before PM acknowledgement, M5 DSI/PHY and bright-source
 evidence, native Wi-Fi same-wake auto-reconnect, fresh post-wake battery/B6 samples, calibrated ALS/orientation, storage/media boundary coverage and
 shared-vote/quiet interactions. A proposed implementation needs a supported failure mechanism and the corresponding
 host and RAM evidence before this gate can change.

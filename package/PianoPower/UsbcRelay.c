@@ -114,3 +114,40 @@ void usbc_relay_status(const UsbcRelay *r, PianoUsbcStatus *out)
     out->refused = r->refused;
     out->dropped = r->dropped;
 }
+
+/* Called with the relay lock held. The worker publishes hardware state while
+ * the host can revoke an outstanding request at any time. */
+int usbc_source_request(PianoUsbcSourceRequest *request, PianoUsbcObservation *observed,
+                        uint32_t generation, uint32_t ticket, uint64_t expires_ms, uint64_t now)
+{
+    if (!ticket) return 0;
+    if (!expires_ms) {
+        if (request->ticket != ticket || request->generation != generation) return 0;
+        request->expires_ms = 0;
+        observed->source_ticket = 0;
+        return 1;
+    }
+    if (expires_ms <= now || expires_ms - now > 10000 ||
+        !piano_usbc_observation_fresh(observed, now) || observed->generation != generation ||
+        !(observed->host_flags & PIANO_USBC_HOST_SOURCE_LEASE)) return 0;
+    if (request->ticket == ticket) {
+        if (request->generation != generation || request->expires_ms <= now || observed->source_retired == ticket) return 0;
+    } else if (ticket < request->ticket ||
+               (request->ticket && (request->expires_ms || observed->source_retired != request->ticket))) {
+        return 0;
+    }
+    *request = (PianoUsbcSourceRequest){generation, ticket, expires_ms};
+    return 1;
+}
+
+void usbc_source_observe(const PianoUsbcSourceRequest *request, PianoUsbcObservation *observed)
+{
+    if (!request->expires_ms || request->generation != observed->generation ||
+        request->ticket != observed->source_ticket || observed->source_retired == request->ticket ||
+        !(observed->host_flags & PIANO_USBC_HOST_SOURCE_LEASE)) {
+        observed->source_ticket = 0;
+        observed->source_expires_ms = 0;
+    } else if (observed->source_expires_ms > request->expires_ms) {
+        observed->source_expires_ms = request->expires_ms;
+    }
+}

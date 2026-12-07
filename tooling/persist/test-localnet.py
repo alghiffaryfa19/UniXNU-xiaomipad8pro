@@ -102,6 +102,7 @@ class MaintSession(unittest.TestCase):
     def main(self, verdict, *args, env=None):
         with tempfile.TemporaryDirectory() as d, \
              mock.patch.object(ms.localnet, 'preflight', return_value=verdict) as pf, \
+             mock.patch.object(ms, 'OUT', Path(d) / 'out'), \
              mock.patch.dict(os.environ, env or {}), \
              mock.patch.object(sys, 'argv', ['maint-session.py', '--session', d, *args, 'no-such-step']), \
              contextlib.redirect_stdout(io.StringIO()) as out:
@@ -119,10 +120,19 @@ class MaintSession(unittest.TestCase):
         self.assertIn('open -a Terminal', out)
         self.assertNotIn('unknown step', out)      # stopped before the steps
 
-    def test_dry_run_reports_and_goes_on(self):
-        rc, out, _ = self.main(('denied', localnet.DENIED), '--dry-run')
-        self.assertIn('a real run from this shell would stop here', out)
+    def test_dry_run_goes_on_without_a_probe(self):
+        rc, out, called = self.main(('denied', localnet.DENIED), '--dry-run')
+        self.assertFalse(called)
+        self.assertIn('Local Network preflight skipped in dry run', out)
         self.assertIn('unknown step no-such-step', out)
+
+    def test_dry_run_host_address_needs_no_socket(self):
+        session = ms.Session.__new__(ms.Session)
+        session.execute = False
+        session.env = {'PIANO_MAINT_HOST': '192.0.2.3'}
+        with mock.patch.object(ms.socket, 'socket') as sock:
+            self.assertEqual(session.host_ip(), '<host-ip>')
+        sock.assert_not_called()
 
     def test_allowed_goes_on(self):
         rc, out, _ = self.main(('allowed', 'a UDP datagram to the default gateway left this process'))

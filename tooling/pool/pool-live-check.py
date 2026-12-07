@@ -4,7 +4,8 @@ installed system compared by content with the manifests of the quiesced capture 
 tablet only runs `pool-manifest --paths LIST /` (no python there).
 
   pool-live-check.py list    --systemos SYS.manifest --os OS.manifest --mounts MOUNT.txt --out LIST
-  pool-live-check.py compare --systemos SYS.manifest --os OS.manifest --mounts MOUNT.txt --list LIST --live LIVE [--json OUT]
+  pool-live-check.py compare --systemos SYS.manifest --os OS.manifest --mounts MOUNT.txt --boot BOOT.txt
+                             --root-proof ROOT.txt --list LIST --live LIVE [--json OUT]
 
 `/` is the owner chain's union: SystemOS mounted read-only with MNT_UNION over the OS root (kern_exec.c:8165-8226); a name missing from a
 SystemOS directory is looked up in the covered OS directory at the same path, at any depth (vfs_lookup.c:1736-1761); the top wins for a
@@ -18,8 +19,8 @@ target, xattrs, ACL, decmpfs type:size, hard links. Tolerated (PLAN-v2.md T1-T7;
   T5 .fseventsd at a volume's root
   T6 a directory listing may also show the other layer's names (a name in neither layer is an added entry: DIFFERENT)
   T7 the hard-link field among the visible members of each layer's group
-Also required: both old volumes mounted on `/` read-only (MOUNT.txt). Exit 0 EQUAL, 1 DIFFERENT, 2 VOID (an incomplete or failed live
-run, a malformed input).
+Both root layers must be read-only. Compare requires the device's live root proof and the boot UUID recorded with MOUNT.txt.
+Exit 0 EQUAL, 1 DIFFERENT, 2 VOID (an incomplete or malformed input).
 """
 import argparse
 import hashlib
@@ -32,6 +33,10 @@ FIRMLINKS = ('private', 'Applications', 'Library', 'Users', 'Volumes', 'cores', 
              'System/Volumes/Hardware')
 FIELDS = ('path', 'type', 'mode', 'uid', 'gid', 'flags', 'size', 'mtime', 'data', 'link', 'hardlink', 'xattrs', 'acl', 'compression')
 SUMMARY = re.compile(r'# entries (\d{1,20}) files \d{1,20} bytes \d{1,20}(?: missing (\d{1,20}))? sha256 ([0-9a-f]{64}) errors 0')
+UUID = re.compile(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', re.I)
+DEVICE = re.compile(r'/dev/disk[0-9]+s[0-9]+')
+OS_OLD = '84581E99-85BE-4957-AC53-2947E887B3E4'
+SYSTEMOS_OLD = '07AD53B3-7565-4004-B574-F45FAC3753FB'
 
 
 def escape(text):
@@ -77,7 +82,7 @@ def mounts(path):
             continue
         where = m.group(2)
         if where == '/':
-            roots.append(line)
+            roots.append((m.group(1), m.group(3).split(', ')))
         elif where.startswith('/'):
             points.append(escape(where[1:]))
     return points, roots
@@ -138,10 +143,43 @@ class View:
 def cmd_list(a):
     v = View(a)
     rows, hidden = v.listing()
+    if a.lower_probe:
+        # A regular file visible only from the lower manifest anchors fstatfs
+        # to that volume even when getfsstat omits its root mount.
+        probe = next((p for t, p in rows if t == 'o' and v.by[t][p][1] == 'f'
+                      and re.fullmatch(r'[a-zA-Z0-9_.+/-]+', p)), '')
+        Path(a.lower_probe).write_text(probe + '\n')
     Path(a.out).write_text(''.join(f'{t}\t{p}\n' for t, p in rows))
     print(f'list: {len(rows)} paths (systemos {sum(1 for t, _ in rows if t == "s")}, os {sum(1 for t, _ in rows if t == "o")}); '
           f'hidden {json.dumps(hidden, sort_keys=True)}; mount points {len(v.points)}')
     return 0
+
+
+def check_roots(a, roots, bad):
+    upper, lower = [], []
+    for device, flags in roots:
+        if (not DEVICE.fullmatch(device) or flags[0] != 'apfs' or flags.count('read-only') != 1
+                or {'rw', 'read-write'}.intersection(flags) or flags.count('union') > 1):
+            bad('root-not-read-only', f'{device}: expected a read-only APFS root layer')
+            return
+        (upper if 'union' in flags else lower).append(device)
+    if len(upper) != 1 or len(lower) > 1 or upper == lower:
+        bad('root-not-read-only', 'expected one SystemOS union and at most one visible lower root')
+        return
+    if not a.root_proof or not a.boot:
+        raise SystemExit('VOID: need a same-boot device proof for the root layers')
+    fields = Path(a.root_proof).read_text().rstrip('\n').split('\t')
+    boot = Path(a.boot).read_text().rstrip('\n')
+    table = Path(a.mounts).read_bytes()
+    digest = hashlib.sha256(table).hexdigest()
+    if not UUID.fullmatch(boot) or len(fields) != 6 or fields[:2] != [boot, digest]:
+        raise SystemExit('VOID: the root proof does not match the boot session and mount table')
+    os_uuid, os_device, sys_uuid, sys_device = fields[2:]
+    if (os_uuid != OS_OLD or sys_uuid != SYSTEMOS_OLD or not DEVICE.fullmatch(os_device)
+            or sys_device != upper[0] or os_device == sys_device or (lower and os_device != lower[0])):
+        bad('root-identity', 'the device proof does not identify the expected System and SystemOS roots')
+    elif not lower and any(line.startswith(os_device.encode() + b' on ') for line in table.splitlines()):
+        bad('root-identity', 'the hidden lower-root device is listed at another mount point')
 
 
 def cmd_compare(a):
@@ -175,9 +213,7 @@ def cmd_compare(a):
         if len(samples) < 20:
             samples.append(f'{kind}: {text}')
 
-    ro = [r for r in v.roots if 'read-only' in r]
-    if len(v.roots) != 2 or len(ro) != 2:
-        bad('root-not-read-only', f'{len(v.roots)} mounts on / ({len(ro)} read-only); both old volumes must be read-only')
+    check_roots(a, v.roots, bad)
     # T7: the expected hard-link field among the visible members, in list order per layer
     first = {}
     for tag, p in rows:
@@ -238,6 +274,9 @@ def main():
     ap.add_argument('--systemos', required=True)
     ap.add_argument('--os', required=True)
     ap.add_argument('--mounts')
+    ap.add_argument('--boot', help='boot session UUID recorded with the mount table')
+    ap.add_argument('--root-proof', help='live-root.txt from pool-device.sh live')
+    ap.add_argument('--lower-probe', help='write a lower-only path for the device root check (list)')
     ap.add_argument('--out')
     ap.add_argument('--list')
     ap.add_argument('--live')

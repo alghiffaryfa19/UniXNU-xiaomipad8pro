@@ -12,6 +12,7 @@ struct ByteRing {
 
   uint32_t used() const { return head - tail; }
   uint32_t space() const { return size - used(); }
+  void clear() { tail = head; }
   uint32_t put(const uint8_t *s, uint32_t n)
   {
     if (n > space()) { dropped += n - space(); n = space(); }

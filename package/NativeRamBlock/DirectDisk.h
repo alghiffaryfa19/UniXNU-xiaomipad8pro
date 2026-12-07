@@ -14,6 +14,9 @@
 #include "SeedDisk.h"
 #include "PersistOverlay.h"
 
+static constexpr uint32_t kDirectStagePages = 32;
+static constexpr uint32_t kDirectLargeStagePages = 256;
+
 template<class Seed, class Store, class Buf, class Policy>
 static uint64_t directDiskIOWithPolicy(const Seed &seed, persist::Overlay &ov, Store &store, uint8_t *stage, uint32_t stagePages, bool write,
                              uint64_t offset, uint64_t length, Buf &buf, bool *storeError, Policy &policy)

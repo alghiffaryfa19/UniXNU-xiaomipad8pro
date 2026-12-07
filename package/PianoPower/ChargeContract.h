@@ -162,6 +162,7 @@ static inline uint32_t piano_contract_firmware_pdo_word(uint32_t min_mv, uint32_
         if (min_mv < 3300 || min_mv > 21000 || min_mv % 50 || max_ma < 100 || max_ma > 5000) return 0;
         return (min_mv / 50u) << 10 | (max_ma / 10u);
     }
+    if (max_ma > 5000 && max_ma <= 6000) max_ma = 5000;
     if (min_mv > max_mv || min_mv < 3300 || max_mv > 21000 || max_ma < 500 || max_ma > 5000) return 0;
     {
         uint32_t lo = (min_mv + 99u) / 100u, hi = max_mv / 100u;

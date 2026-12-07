@@ -110,6 +110,92 @@ inline PinInfo dioRoute(PinInfo p, bool keepUsb2)
 // The USB-only state (fsa4480_set's USB mode): ENABLE DEVICE|USB, SELECT USB.
 constexpr uint8_t kDioUsbEnable = kDioDevice | kDioUsb, kDioUsbSelect = kDioSelUsb;
 
+// A route requires DP HPD, an explicit orientation and a matching pin/mux.
+inline unsigned activeDpRoute(const PortEvent &event)
+{
+  const PinInfo pin = pinInfo(event.pin);
+  if (!event.dp || !event.hpd || !pin.supported || event.orientation > 1 ||
+      event.mux != (pin.usb3 ? kMuxUsb3Dp : kMuxDp4)) return 0;
+  return (unsigned(event.pin) << 1) | event.orientation;
+}
+
+class DpTrainingHpd {
+ public:
+  uint32_t observe(const PortEvent &event)
+  {
+    if (event.valid && event.port == 0) {
+      const unsigned route = activeDpRoute(event);
+      if (route != route_) {
+        route_ = route;
+        return __atomic_add_fetch(&generation_, 1, __ATOMIC_RELEASE);
+      }
+    }
+    return __atomic_load_n(&generation_, __ATOMIC_RELAXED);
+  }
+  bool current(uint32_t generation) const { return generation == __atomic_load_n(&generation_, __ATOMIC_ACQUIRE); }
+
+ private:
+  unsigned route_ = 0;
+  uint32_t generation_ = 0;
+};
+
+struct DpTrainingTicket {
+  using Witness = bool (*)(uint64_t epoch, uint8_t orientation);
+  const DpTrainingHpd *hpd = nullptr;
+  uint32_t generation = 0;
+  Witness witness = nullptr;
+  uint64_t epoch = 0;
+  uint8_t orientation = 0;
+
+  DpTrainingTicket() = default;
+  DpTrainingTicket(const DpTrainingHpd &source, uint32_t gen) : hpd(&source), generation(gen) {}
+  bool current() const
+  {
+    if (!revoked_)
+      revoked_ = (hpd && !hpd->current(generation)) || (witness && !witness(epoch, orientation)) ||
+                 (hpd && !hpd->current(generation));
+    return !revoked_;
+  }
+
+ private:
+  mutable bool revoked_ = false; // Only the serialized DP worker uses this ticket.
+};
+
+// The producer and worker hold the port lock for submission and drain.
+// Diagnostic ring overflow cannot discard the hardware handoff. A newer
+// route supersedes older work and an IRQ survives repeats on the same route.
+class DpTrainingEvents {
+ public:
+  void submit(const PortEvent &event)
+  {
+    if (!event.valid || event.port != 0) return;
+    const uint32_t generation = hpd_.observe(event);
+    const bool irq = pending_ && generation == generation_ && latest_.irq;
+    latest_ = event;
+    latest_.irq = activeDpRoute(event) && (event.irq || irq);
+    generation_ = generation;
+    pending_ = true;
+  }
+
+  bool take(PortEvent &event, uint32_t &generation)
+  {
+    if (!pending_) return false;
+    event = latest_;
+    generation = generation_;
+    pending_ = false;
+    return true;
+  }
+
+  bool pending() const { return pending_; }
+  DpTrainingTicket ticket(uint32_t generation) const { return {hpd_, generation}; }
+
+ private:
+  DpTrainingHpd hpd_;
+  PortEvent latest_{};
+  uint32_t generation_ = 0;
+  bool pending_ = false;
+};
+
 // --------------------------------------------------------------------------------------------------------- the link budget
 // 8b/10b: payload = lanes x rate x 8 / 10. A mode fits when pixel clock x bits per pixel stays within it (the blanking is in the pixel
 // clock; MSA/TU overhead aside, which the stream level computes).
@@ -183,9 +269,9 @@ inline PortStep portStep(PortState &s, const PortEvent &e)
   if (!dpMode && r.before.dp) r.changes |= kChDpExit;
   if (dpMode && r.before.dp && e.pin != r.before.pin) r.changes |= kChPin;
   if (dpMode && !pin.supported) r.changes |= kChUnsupportedPin;
-  if (dpMode && pin.supported && ((pin.lanes == 4) != (e.mux == kMuxDp4))) r.changes |= kChPinMuxMismatch;
+  if (dpMode && pin.supported && e.mux != (pin.usb3 ? kMuxUsb3Dp : kMuxDp4)) r.changes |= kChPinMuxMismatch;
   // HPD: reported with SVID DP, also in the safe state (SVID DP, no connection: an HPD-low report, Linux's special case).
-  const bool hpd = e.dp && e.hpd;
+  const bool hpd = dpMode && e.hpd;
   if (hpd && !r.before.hpd) r.changes |= kChHpdUp;
   if (!hpd && r.before.hpd) r.changes |= kChHpdDown;
   if (e.dp && e.irq) r.changes |= hpd ? kChIrqHpd : kChIrqLow;
@@ -217,7 +303,7 @@ inline PlugPlan plugPlan(const PortState &s)
   PlugPlan p;
   if (!s.dp) return p;
   const PinInfo pin = pinInfo(s.pin);
-  if (!pin.supported) return p;
+  if (!pin.supported || s.orientation > 1 || s.mux != (pin.usb3 ? kMuxUsb3Dp : kMuxDp4)) return p;
   p.drive = true;
   p.dioEnable = pin.dioEnable;
   p.dioSelect = dioSelect(pin, s.orientation == 1);

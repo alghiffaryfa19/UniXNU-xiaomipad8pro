@@ -243,6 +243,15 @@ static void testPath()
   p.ctls[0].merge3dActive = 0x3;
   v = pianodp::viewPath(p);
   CHECK(!v.merge3d1Free && !v.fourK);
+  p.ctls[0].merge3dActive = 1;
+  p.ctls[1].wbActive = 1;
+  p.ctls[2].dscActive = 1;
+  p.merge3d[1][1] = 1;
+  v = pianodp::viewPath(p);
+  CHECK(v.readable && v.dpCtl == 3 && !v.merge3d1Free && !v.fourK);
+  p.ctls[2].dscActive = UINT32_MAX;
+  v = pianodp::viewPath(p);
+  CHECK(!v.readable && v.dpCtl == -1 && !v.fourK);
 }
 
 // ----------------------------------------------------------------------------------------------------------------- D2
@@ -367,7 +376,13 @@ static void testStateMachine()
   {  // mismatches and unsupported pins are flagged, not driven
     PortState s;
     PortStep r = portStep(s, dec(notify(0, 0, kMuxUsb3Dp, kSvidDp, dpExt(3, false, false))));   // pin C with USB3 + DP
-    CHECK(r.changes & kChPinMuxMismatch);
+    CHECK((r.changes & kChPinMuxMismatch) && !plugPlan(s).drive);
+    r = portStep(s, dec(notify(0, 0, kMuxUsb3, kSvidDp, dpExt(4, true, false))));
+    CHECK((r.changes & kChPinMuxMismatch) && !plugPlan(s).drive);
+    portStep(s, dec(notify(0, 0xff, kMuxUsb3Dp, kSvidDp, dpExt(4, true, false))));
+    CHECK(!plugPlan(s).drive);
+    r = portStep(s, dec(notify(0, 0xff, kMuxNone, kSvidDp, dpExt(0, true, true))));
+    CHECK((r.changes & kChHpdDown) && (r.changes & kChIrqLow) && !s.hpd);
     PortState a;
     r = portStep(a, dec(notify(0, 0, kMuxDp4, kSvidDp, dpExt(1, true, false))));   // pin A
     CHECK((r.changes & kChUnsupportedPin) && !plugPlan(a).drive);

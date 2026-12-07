@@ -117,6 +117,7 @@ def main():
         consumer.write_text(CONSUMER, encoding='utf-8')
         exe = work / 'consumer'
         subprocess.run([os.environ.get('CXX') or 'c++', '-std=c++20', '-O2', '-Wall', '-Wextra', '-Werror',
+                        '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
                         '-I', str(ROOT / 'package/PianoDp'), '-I', str(work),
                         str(consumer), '-o', str(exe)], check=True)
         subprocess.run([str(exe)], check=True)

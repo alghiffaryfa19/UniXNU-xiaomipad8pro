@@ -1,0 +1,88 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UniXNU-piano <noreply@unixnu-piano.invalid>
+Date: Sun, 29 Nov 2026 13:00:00 +0800
+Subject: [PATCH] k27: the paired boot volumes report VOL_CAP_FMT_VOL_GROUPS
+ (k27-root-volgroups, default on)
+
+CarbonCore decides whether the Data volume is part of the boot volume by
+getattrlist("/", ATTR_VOL_CAPABILITIES) & VOL_CAP_FMT_VOL_GROUPS
+(IsPairedBootVolume). Only then getCorrectedDevice() maps the device of
+the mount at /System/Volumes/Data to the root mount's, coreservicesd
+leaves the Data mount out of its volume table, and kCFURLVolumeURLKey of
+a file under /Applications is "/". LaunchServices takes its container
+from that key (-[FSNode volumeNodeWithFlags:error:]) and sets
+isOnRootVolume when the container equals "/".
+
+On a Mac APFS sets the capability for the volumes of the boot volume
+group. Here the root is the SystemOS union and the owner Data volume has
+no role and no volume group, so the bit is clear, the volume URL is
+/System/Volumes/Data and LaunchServices records and launches
+/System/Volumes/Data/Applications/X.app (WeChat: pc 0). 0079's
+MNT_EXT_ROOT_DATA_VOL alone does not change that.
+
+getvolattrlist() now ORs the bit into ATTR_VOL_CAPABILITIES for the root
+mount and for the MNTK_SYSTEMDATA mount once 0079 has marked the owner
+Data mount. vfs_getattr() is untouched, so the kernel's volfs root
+lookups behave as before. Nothing on disk changes.
+k27-root-volgroups=0 restores the previous behaviour;
+native_root_volgroups and one console line record the first report.
+---
+ bsd/vfs/vfs_attrlist.c | 35 +++++++++++++++++++++++++++++++++++
+ 1 file changed, 35 insertions(+)
+
+diff --git a/bsd/vfs/vfs_attrlist.c b/bsd/vfs/vfs_attrlist.c
+index 7233e77..6580755 100644
+--- a/bsd/vfs/vfs_attrlist.c
++++ b/bsd/vfs/vfs_attrlist.c
+@@ -57,6 +57,30 @@
+ #include <security/mac_framework.h>
+ #endif
+ 
++/* k27 (k27-root-volgroups, default on): the root mount and the owner Data mount report VOL_CAP_FMT_VOL_GROUPS in
++ * ATTR_VOL_CAPABILITIES once the Data mount carries MNTK_SYSTEMDATA (k27 0079, native_owner_data_systemdata == 1). On a Mac APFS
++ * sets the bit for the boot volume group's System and Data volumes. Here the root is the SystemOS union and the owner Data volume has
++ * no APFS role and no volume group, so APFS reports neither. CarbonCore's IsPairedBootVolume() is exactly
++ * getattrlist("/", ATTR_VOL_CAPABILITIES) & VOL_CAP_FMT_VOL_GROUPS; only when it is true does getCorrectedDevice() fold the Data
++ * volume's device into the root's, which makes kCFURLVolumeURLKey of /Applications/X.app "/" and LaunchServices' container the root
++ * volume (isOnRootVolume, path /Applications/X.app). Without it the volume URL is /System/Volumes/Data and LaunchServices records and
++ * launches /System/Volumes/Data/Applications/X.app.
++ * Only this user-visible attribute changes: vfs_getattr() is untouched, so the kernel's own readers (the volfs root lookups in
++ * vfs_lookup.c and vnode_getfromid()) keep VFS_ROOT for object id 2, and nothing on disk changes. k27-root-volgroups=0 is the course
++ * before. native_root_volgroups: 0 never reported, 1 reported at least once. */
++static TUNABLE(bool, k27_root_volgroups, "k27-root-volgroups", true);
++extern volatile int native_owner_data_systemdata;       /* kern_exec.c, k27 0079 */
++volatile int native_root_volgroups = 0;
++
++static bool
++k27_paired_boot_volume(mount_t mnt)
++{
++	if (!k27_root_volgroups || native_owner_data_systemdata != 1) {
++		return false;
++	}
++	return (mnt->mnt_kern_flag & MNTK_SYSTEMDATA) || (rootvnode != NULLVP && mnt == rootvnode->v_mount);
++}
++
+ #define ATTR_TIME_SIZE  -1
+ 
+ static int readdirattr(vnode_t, struct fd_vn_data *, uio_t, struct attrlist *,
+@@ -1626,6 +1650,17 @@ getvolattrlist(vfs_context_t ctx, vnode_t vp, struct attrlist *alp,
+ 		vs.f_capabilities.capabilities[VOL_CAPABILITIES_INTERFACES] |= VOL_CAP_INT_USERACCESS;
+ 		vs.f_capabilities.valid[VOL_CAPABILITIES_INTERFACES] |= VOL_CAP_INT_USERACCESS;
+ 
++		/* k27: the paired boot volumes (root, owner Data) are a volume group to user space */
++		if (k27_paired_boot_volume(mnt)) {
++			if (!native_root_volgroups) {
++				native_root_volgroups = 1;
++				printf("k27: root volgroups: %s reports VOL_CAP_FMT_VOL_GROUPS (fs format caps 0x%x)\n",
++				    mnt->mnt_vfsstat.f_mntonname, vs.f_capabilities.capabilities[VOL_CAPABILITIES_FORMAT]);
++			}
++			vs.f_capabilities.capabilities[VOL_CAPABILITIES_FORMAT] |= VOL_CAP_FMT_VOL_GROUPS;
++			vs.f_capabilities.valid[VOL_CAPABILITIES_FORMAT] |= VOL_CAP_FMT_VOL_GROUPS;
++		}
++
+ 		ATTR_PACK(&ab, vs.f_capabilities);
+ 		ab.actual.volattr |= ATTR_VOL_CAPABILITIES;
+ 	}
+-- 
+2.50.1
+

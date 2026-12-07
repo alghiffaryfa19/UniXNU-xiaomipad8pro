@@ -112,6 +112,16 @@ template<class Read,class Write,class Expired> bool identitySync(uint32_t invali
   while(rd(status)&1)if(expired())return false;
   return true;
 }
+// The caller owns the context bank and has quiesced the controller.
+template<class Write>
+void clearSmmuContextFault(uint32_t cb, uint32_t fsr, Write wr)
+{
+  const uint32_t faults = fsr & kFsrFaults;
+  if (!faults) return;
+  wr(cb + kCbFsr, faults);
+  if (faults & (1u << 30)) wr(cb + 8, 1);
+}
+
 template<class Read,class Write,class Expired,class Audit>
 const char *applySmmuIdentity(const IdentityPlan &p,uint16_t stream,uint64_t table,Read rd,Write wr,Expired expired,IdentityTxn &tx,Audit audit) {
   if(p.error)return p.error;
@@ -127,8 +137,7 @@ const char *applySmmuIdentity(const IdentityPlan &p,uint16_t stream,uint64_t tab
   wr(cb+0x10,kTcr2Identity);wr(cb+0x30,kTcrIdentity);
   wr(cb+0x20,uint32_t(table));wr(cb+0x24,uint32_t(table>>32)|(p.asid<<16));
   wr(cb+0x28,0);wr(cb+0x2c,p.asid<<16);wr(cb+0x34,0);wr(cb+0x38,0xff);wr(cb+0x3c,0);
-  const uint32_t faults=rd(cb+kCbFsr)&kFsrFaults;
-  if(faults){wr(cb+kCbFsr,faults);if(faults&(1u<<30))wr(cb+8,1);}
+  clearSmmuContextFault(cb, rd(cb + kCbFsr), wr);
   if(!identitySync(cb+kCbTlbiAll,cb+kCbTlbSync,cb+kCbTlbStatus,rd,wr,expired))return "context sync timeout";
   wr(cb,kSctlrIdentity);
   if(!verifySmmuIdentity(p,table,rd,audit))return "context bank readback";

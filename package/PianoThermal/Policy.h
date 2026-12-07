@@ -5,12 +5,11 @@
 //   warm      any sensor >= piano-thermal-warm (default 85.0 C; hysteresis 5 C): logged, nothing else;
 //   passive   any sensor >= its stock passive trip (105.0 or 118.0 C; zones without one: 105.0 C, Tsens.h passiveOf), at most 5 C
 //             under the critical threshold below (so 110.0 C for the 118 C zones with the default margin), with the zone's
-//             hysteresis (5 or 8 C): the GPU is parked at its lowest level for the rest of the boot (adreno830_dcvs_park), the
-//             CPU governor (piano-cpufreq >= 2) takes its slowest levels;
+//             hysteresis (5 or 8 C): a reversible GPU ceiling; the CPU has its own per-cluster ladder.
 //   critical  any sensor >= its stock critical trip (125.0 C) - piano-thermal-margin (default 10 C, so 115.0 C) on every update
 //             for criticalHoldMs (1 s) and at least two updates in a row (a single wild reading is not a shutdown; hysteresis 5 C):
 //             logged loudly; with piano-thermal-shutdown=1 the kext halts the system (PianoThermal.cpp).
-//   unknown   (a flag next to the state) no usable sensor at all for unknownMs (5 s) and two updates: logged loudly; the state is
+//   unknown   (a flag next to the state) no fresh sensor at all for unknownMs (5 s) and two updates: logged loudly; the state is
 //             kept.
 // Time-based, so the update rate may change (PianoThermal.cpp updates every 1 s, every 20 ms while a sensor is near its trip).
 #ifndef PIANO_THERMAL_POLICY_H
@@ -37,6 +36,7 @@ struct PolicyConfig {
   int32_t criticalMarginDeci = 100, criticalHystDeci = 50;
   uint32_t criticalHoldMs = 1000;
   uint32_t unknownMs = 5000;
+  uint32_t criticalMaxGapMs = 1000;
 };
 
 struct PolicyEvent {
@@ -58,7 +58,7 @@ class Policy {
   PolicyEvent update(const Monitor &m, uint64_t nowMs)
   {
     PolicyEvent e{state_, state_, unknown_, unknown_, false, !m.allFresh(), 0, 0, 0};
-    if (!m.anyUsable()) {
+    if (!m.anyFresh()) {
       if (!noReading_) noReadingSinceMs_ = nowMs;
       if (noReading_ < 0xffffffffu) ++noReading_;
       if (noReading_ >= 2 && nowMs - noReadingSinceMs_ >= config_.unknownMs) unknown_ = true;
@@ -98,8 +98,10 @@ class Policy {
           if (t >= thr[k] - hyst[k]) hold[k] = true;
         }
       }
-    // critical needs criticalHoldMs (and two updates) in a row at its threshold
+    // Only an observed hot streak counts. Time spent stalled between hot polls cannot confirm the trip.
     if (enter[3]) {
+      if (criticalStreak_ && nowMs - lastCriticalMs_ > config_.criticalMaxGapMs) criticalStreak_ = 0;
+      lastCriticalMs_ = nowMs;
       if (!criticalStreak_) criticalSinceMs_ = nowMs;
       if (criticalStreak_ < 0xffffffffu) ++criticalStreak_;
       if ((criticalStreak_ < 2 || nowMs - criticalSinceMs_ < config_.criticalHoldMs) && state_ != State::critical) {
@@ -144,7 +146,7 @@ class Policy {
   State state_ = State::normal, peak_ = State::normal;
   bool unknown_ = false;
   uint32_t noReading_ = 0, criticalStreak_ = 0;
-  uint64_t noReadingSinceMs_ = 0, criticalSinceMs_ = 0;
+  uint64_t noReadingSinceMs_ = 0, criticalSinceMs_ = 0, lastCriticalMs_ = 0;
 };
 
 }  // namespace pianothermal

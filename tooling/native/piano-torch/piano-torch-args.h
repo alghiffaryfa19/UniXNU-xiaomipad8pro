@@ -15,12 +15,13 @@ struct arguments {
 
 static inline bool decimal(const char *text, long long limit, long long *value)
 {
-  if (!*text) return false;
+  if (!text || !*text || !value || limit < 0) return false;
   long long n = 0;
   for (; *text; ++text) {
     if (*text < '0' || *text > '9') return false;
-    n = n * 10 + (*text - '0');
-    if (n > limit) n = limit;
+    const int digit = *text - '0';
+    if (n > limit / 10 || (n == limit / 10 && digit > limit % 10)) n = limit;
+    else n = n * 10 + digit;
   }
   *value = n;
   return true;

@@ -2,7 +2,7 @@
 // Host test of PianoTouch's native touch screen (piano-touch-native=1|2), no hardware:
 //   - TouchScreenHid.h: the usage constants against the SDK's IOHIDUsageTables.h (when the host has it); the descriptor parsed by an
 //     independent item parser written from the HID 1.11 specification: one application collection Digitizer / Touch Screen, report 1
-//     of 49 bytes, eight Finger logical collections each with Tip Switch, In Range, Touch Valid, Untouch (1 bit), padding, Contact
+//     of 61 bytes, ten Finger logical collections each with Tip Switch, In Range, Touch Valid, Untouch (1 bit), padding, Contact
 //     Identifier (8 bits, 0..255), X and Y (16 bits, logical 0..32767, physical 0.1 mm, absolute), nothing global leaking from one item
 //     into the next (the bits logical 0..1, unit none); the packer's bytes read back through the parsed field offsets;
 //   - a model of IOHIDEventDriver's digitizer rules (Apple's public IOHIDFamily-2238 IOHIDEventDriver.cpp, read for the behaviour only:
@@ -455,27 +455,25 @@ static void testTwoFingers()
   CHECK(leftIndex != 0 && rightIndex != 0 && leftIndex != rightIndex && kept && after >= 5);
 }
 
-static void testNineFingers()
+static void testSlotOverflow()
 {
-  // TouchTrack.h follows eight contacts and the injection plays five at most: a direct router test of the ninth finger
   NativeRouter r;
-  nativeReset(r, false);
-  NativeContact c[9];
-  for (unsigned i = 0; i < 9; ++i) c[i] = NativeContact{uint8_t(10 + i), false, int32_t(200 + 300 * i), 1000, 0, 0};
+  NativeContact c[kScreenSlots + 1];
+  for (unsigned i = 0; i <= kScreenSlots; ++i) c[i] = NativeContact{uint8_t(10 + i), false, int32_t(200 + 250 * i), 1000, 0, 0};
   NativeOut o;
-  nativeUpdate(r, c, 9, 3200, 2136, 3200, 2136, o);
-  CHECK(o.count == 1 && r.downs == 8 && r.full == 1);
-  for (unsigned s = 0; s < kScreenSlots; ++s) CHECK(o.report[0][1 + 6 * s + 1] == s + 1);   // path indices 1..8 (< 30)
-  nativeUpdate(r, c + 1, 8, 3200, 2136, 3200, 2136, o);
-  CHECK(o.count == 1 && r.ups == 1 && r.full == 2 && r.downs == 8);
+  nativeUpdate(r, c, kScreenSlots + 1, kPanelW, kPanelH, kPanelW, kPanelH, o);
+  CHECK(o.count == 1 && r.downs == kScreenSlots && r.full == 1);
+  for (unsigned s = 0; s < kScreenSlots; ++s) CHECK(o.report[0][1 + kScreenSlotBytes * s + 1] == s + 1);
+  nativeUpdate(r, c + 1, kScreenSlots, kPanelW, kPanelH, kPanelW, kPanelH, o);
+  CHECK(o.count == 1 && r.ups == 1 && r.full == 2 && r.downs == kScreenSlots);
   CHECK(o.report[0][1] == kSlotValid && o.report[0][2] == 1);
-  nativeUpdate(r, c + 1, 8, 3200, 2136, 3200, 2136, o);
-  CHECK(o.count == 1 && r.downs == 9 && r.slot[0].track == c[8].id);
+  nativeUpdate(r, c + 1, kScreenSlots, kPanelW, kPanelH, kPanelW, kPanelH, o);
+  CHECK(o.count == 1 && r.downs == kScreenSlots + 1 && r.slot[0].track == c[kScreenSlots].id);
   CHECK((o.report[0][1] & kSlotTip) && o.report[0][2] == 1);
-  nativeUpdate(r, c, 0, 3200, 2136, 3200, 2136, o);
-  CHECK(o.count == 1 && r.ups == 9);
-  for (unsigned s = 0; s < kScreenSlots; ++s) CHECK((o.report[0][1 + 6 * s] & kSlotTip) == 0);
-  nativeUpdate(r, c, 0, 3200, 2136, 3200, 2136, o);
+  nativeUpdate(r, nullptr, 0, kPanelW, kPanelH, kPanelW, kPanelH, o);
+  CHECK(o.count == 1 && r.ups == kScreenSlots + 1);
+  for (unsigned s = 0; s < kScreenSlots; ++s) CHECK((o.report[0][1 + kScreenSlotBytes * s] & kSlotTip) == 0);
+  nativeUpdate(r, nullptr, 0, kPanelW, kPanelH, kPanelW, kPanelH, o);
   CHECK(o.count == 0 && nativeIdle(r));
 }
 
@@ -642,7 +640,7 @@ int main()
   testTap();
   testDrag();
   testTwoFingers();
-  testNineFingers();
+  testSlotOverflow();
   testPalms();
   testLost();
   testRotation();

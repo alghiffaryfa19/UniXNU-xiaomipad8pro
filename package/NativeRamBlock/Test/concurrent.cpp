@@ -303,13 +303,14 @@ struct Disk {
     env.lock();
     if (!admission.beginFence(env)) { env.unlock(); return false; }
     bool ok = !state.failed();
-    if (!op && writeBack) ok = state.flush(medium);
+    if (!op && writeBack) ok = state.fence(admission.held, [&] { return state.flush(medium); });
     if (op == 1) {
       struct SleepStore {
         Disk &disk;
         bool sync() {
-          return !disk.state.failed() && !disk.admission.quarantined &&
-            (disk.writeBack ? disk.state.flush(disk.medium) : disk.medium.sync());
+          if (disk.admission.quarantined) return false;
+          if (disk.writeBack) return disk.state.fence(false, [&] { return disk.state.flush(disk.medium); });
+          return !disk.state.failed() && disk.medium.sync();
         }
         void veto(const char *who) { disk.medium.veto(who); }
       } store{*this};
@@ -320,7 +321,7 @@ struct Disk {
       admission.held = ok;
     }
     if (op == 2 || op == 3) {
-      if (writeBack && state.dirty()) ok = state.flush(medium);
+      if (ok && writeBack && state.dirty()) ok = state.flush(medium);
       if (ok && !admission.quarantined) admission.parallel = op == 3;
       else ok = false;
     }
@@ -851,7 +852,8 @@ static void writeBackFailures()
   disk.medium.partialFlush = true;
   assert(!disk.fence(0) && disk.state.dirty() && disk.state.failed() && disk.medium.cache.size() == 1);
   disk.medium.partialFlush = false;
-  assert(!disk.fence(0) && disk.medium.syncs == syncs + 1);
+  assert(!disk.fence(0) && disk.medium.syncs == syncs + 2);
+  assert(!disk.state.dirty() && disk.medium.cache.empty() && disk.state.failed());
   assert(!disk.fence(1) && !disk.admission.held && disk.medium.vetoes == 1);
   assert(!disk.fence(2) && disk.admission.parallel);
   assert(disk.io(true, 2 * kBlock, data) == 0);

@@ -10,6 +10,41 @@
   native path remains pending.
   [Support status](../STATUS.md) · [Hardware backlog](../BACKLOG-hardware.md#1-already-covered-in-flight-or-done--extend-only-where-a-gap-is-listed)
 
+## Host touchscreen audit (2026-11-28)
+
+The daily arguments are `piano-touch=2 piano-touch-native=1 piano-touch-pinch=1`. The display-bound native digitizer
+sends direct contacts in panel axes by default. B3 changes the display rotation and BackBoard maps those contacts into the
+rotated desktop. The optional desktop-axis and pointer paths latch the reported rotation at the next gesture. Command-wheel
+pinch synthesis belongs to the pointer fallback. Native pinch and scrolling are handled by macOS. [B3 auto-rotate](auto-rotate.md)
+
+| Path | Finding and fix |
+| --- | --- |
+| THP transport and framing | Frame readers check buffer capacity, packet bounds and checksums. A short DMA receive with DONE set now fails the transfer before the caller can decode it. Duplicate and backward packet counters are rejected. Forward gaps and 16-bit wrap are allowed, and a restart starts a fresh counter epoch. Malformed firmware descriptors fail before download. |
+| Contact rollover and palm rejection | The tracker and native HID now carry ten fingers with distinct IDs and a 61-byte report. A slot carries its final lift before reuse, including when a new finger lands in the same frame. Expired palm zones are removed before new palms can join them. Regressing host timestamps are ignored for contact and gesture updates. |
+| Rotation and routing | Host replay checks native panel and desktop axes and pointer tap, wheel, pan and pinch at 0°, 90°, 180° and 270°. Pointer double-tap history is cleared when the coordinate map changes. A deferred native publication waits for the active gesture to end, and explicit UUID replacement serializes device ownership with report submission. |
+| Sleep, display blank and cover close | The worker cancels live touches and releases pointer buttons and pinch modifiers before parking. Failed HID releases are retained for retry. Reporting after wake or a bad frame with live contacts waits for a decoded frame showing clear glass. Wake restores the GPIO162 latch and optional IRQ path, and keeps a compatible baseline so fingers held across wake are still visible to the decoder. |
+| SPI / ESD recovery | Eleven consecutive watchdog signatures or 50 consecutive unusable reads start recovery. An interrupted signature run resets its watchdog count. Recovery sets up GENI again, reloads the pinned firmware, and retries a failed recovery pass after ten seconds while the display is usable, even if no new IRQ arrives. The panel transport is SPI. The disabled trackpad experiment uses an I2C HID identity. |
+| Startup and ownership | Startup failures release partial frame and injection allocations. GCC vote changes require the shared lock. A rejected test injection leaves the previous script intact, and an in-progress injection cancels on a power transition. |
+
+## Fix-image gate
+
+**HOLD under OWNER-1037.** The host gate covers the source, simulated SPI and digitizer behavior, and the arm64e link
+against macOS 27.3. The historical 90° RAM result predates these changes. Hardware qualification and deployment require
+owner authorization.
+
+- Run an attended RAM session with the daily arguments and B3 auto-rotate. Confirm the internal display UUID and panel axes.
+  At each of the four rotations, check taps at the corners and center, scrolling in both directions, pinch in and out, and
+  rollover from ten fingers through a lift and replacement. Compare the native result with the host-tested pointer fallback.
+- Repeat display blank, cover close and system sleep with fingers and a palm already on the glass. Confirm that existing
+  contacts are released, the held fingers stay suppressed through wake, and a fresh touch works after clear glass.
+- Where fault injection is authorized, verify GPIO162 delivery after wake, recovery from SPI faults and watchdog bursts,
+  and the first clean touch after MCU reset. Confirm that recovery pauses while the panel is parked.
+- Host checks cover the calibration generator, TLMM helpers, GENI SPI, THP model with both pinned panel firmware images,
+  pointer and multitouch routing, native HID, stylus descriptor model, and gesture and recovery stress. The PianoTouch C/C++
+  suites use ASan, UBSan, and `-Wall -Wextra -Werror`.
+- The arm64e build passed import resolution against the 27.3 native kernel. The mac17j collection link reported zero
+  IOHIDDevice vtable problems for PianoTouchHID, PianoTouchScreen and PianoTouchMT.
+
 ## Historical bring-up notes
 
 The design, boot arguments, test plans and measurements below describe the builds under test at the time.
@@ -654,25 +689,24 @@ The touch part of the driver contract (`package/include/PianoPowerContract.h`, `
 - **On**: returns at once; the thread restarts asynchronously (Ubuntu: touch restarting asynchronously made the screen wake ~0.3 s
   faster). It probes the controller by reads only (`Nt36532.h` `probeState`: the firmware info valid with the version and counts
   `start()` saw, the reset state in 0xa0..0xaf; a probe whose read fails sets the GENI engine up again once, clocks and loopback
-  included): kept, the frames go on and the reference is learned again (the time asleep is
-  unknown: ~0.4 s without touch); lost, the download again (at most twice), then the reference; still nothing, the frames stay
-  stopped until the next wake. The latch, the contacts and the gestures start afresh.
+  included). The 2026-11-28 path keeps a compatible reference, restores the GPIO162 configuration, and waits for clear glass.
+  If firmware state was lost, the worker tries up to two downloads per recovery pass, with a ten-second retry after a failed pass.
+  A system resume into a dark display defers the probe until the display comes on.
 - **The display off** (`piano-touch-display`, default 1): NativeGopDisplay's `piano-display-power` (published with
   `piano-backlight=2`; without it the display counts as on), read every 250 ms. Off: every contact and gesture ended, nothing
   reported, the latch looked at once per 200 ms and an announced frame read (§13; decoded only so that the reference keeps following the drift), never busy (no
   latency hold), read errors and watchdog frames only counted (a TDDI stops scanning with its panel: Ubuntu started the THP stream
-  after panel enable and stopped it at disable, `../ubuntu-history/device.md` §2.10). On: the same probe; kept, nothing more
-  (the reference was followed); lost, the download and the reference.
+  after panel enable and stopped it at disable, `../ubuntu-history/device.md` §2.10). A panel sleep handshake parks SPI completely
+  until release. The display's return uses the wake probe and clear-glass gate.
 - The probe (both returns) reads the firmware info and the reset state only, no frame (§13: a frame is read when the controller
   announces it; 2026-11-11 to 12 it read one frame too). Both survive the watchdog state (attend1's "kept its state" followed by 0xfd
   frames): a controller in it announces its blocks all the time, and the frame loop downloads after eleven of them (§13).
 - Lines: `power: joined the power tree: ...`, `power: system off (suspend N): ...`, `power: system off taken, frames stopped after
-  M ms` (or `NOT taken yet`), `power: the controller kept|lost its state: firmware info V/C (started with S), reset state R`,
-  `power: system on: touch back after T ms` (or `the controller did not come back: frames stopped until the next resume`),
-  `display: following NativeGopDisplay's piano-display-power (on now)`, `display off: touch muted ...`, `display: the controller
-  ...`, `display on: touch back after T ms`.
+  M ms` (or `NOT taken yet`), `recovery: controller kept|lost its state`, `panel sleep: touch SPI parked`,
+  `power: system on: touch back after T ms` or `display on: touch back after T ms`. If firmware recovery is pending, the wake
+  log records `controller unavailable, retry scheduled`.
 - Host tests: the state machine (mute, suspend from either, resume into a dark display, an unknown display as on,
-  `piano-touch-display=0`), the restart plan (kept, relearn, two downloads, give up), the probe on the chip model (kept after the
+  `piano-touch-display=0`), the restart plan (kept, two downloads per pass, retry), the probe on the chip model (kept after the
   start, a lost SRAM detected, the download bringing it back, another image's version refused) and a drag released at a mute.
 - Risks: the power tree's `off` also comes at a restart (harmless: the frames stop); a controller that loses its firmware with the
   panel is re-downloaded at each display return (~1 s without touch); NativeGopDisplay publishes the display's state only with
@@ -750,7 +784,7 @@ with our own identity and descriptor; no Apple file, no device-tree node, no dis
 
 #### 18.1 The device (`TouchScreenHid.h`) and its driver
 `PianoTouchScreen` (vendor 0x1af4, product 0x5453, location 0x50545300, transport SPI, manufacturer UniXNU, built-in, DisplayIntegrated,
-primary usage Digitizer / Touch Screen): a Touch Screen application collection, report 1 of 49 bytes, eight Finger collections of Tip
+primary usage Digitizer / Touch Screen): a Touch Screen application collection, report 1 of 61 bytes, ten Finger collections of Tip
 Switch, In Range, Touch Valid, Untouch, Contact Identifier and X / Y (0..32767, physical 236.8 x 158.1 mm). PianoTouch.json's
 `PianoTouchScreenEventDriver` gives it IOHIDFamily's IOHIDEventDriver (score 3000, DigitizerCollectionDispatch). Never Apple's vendor or
 manufacturer (AppleMultitouchDriver's touch-screen personality would take it for its own parser).
@@ -770,10 +804,10 @@ gives the driver macOS gave the device, its DisplayIntegrated / Built-In / colle
 cancels, palms. Needs `piano-touch=2`. Default 0: nothing published.
 
 #### 18.4 Host tests (`tests/touch_native_host.cpp`)
-The usage constants against the SDK; the descriptor through an independent item parser (one Touch Screen application collection, eight
+The usage constants against the SDK; the descriptor through an independent item parser (one Touch Screen application collection, ten
 Finger collections with every field at its bit offset, nothing global leaking between items); the packer through the parsed offsets; a
 model of IOHIDEventDriver's digitizer rules (finger transducers, collection dispatch, Touch Valid, the transducer index, dropped empty
-slots, touch / range / position / cancel masks) fed with the router's reports for a tap, a drag, two fingers, nine fingers, palms (resting,
+slots, touch / range / position / cancel masks) fed with the router's reports for a tap, a drag, two fingers, ten-finger rollover, palms (resting,
 grown), frames lost, 90 degrees in both axes and an injected two-finger spread.
 
 #### 18.5 Not yet

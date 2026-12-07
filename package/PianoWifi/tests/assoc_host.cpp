@@ -302,6 +302,20 @@ static void testVdev()
   const uint8_t *psCmd = fixedOf(ps, psLength, kWmiTagStaPowersaveModeCmd, &size);
   CHECK(psCmd && size == 2 * 4 && wmiGet(psCmd, 1) == kWmiStaPsOff);
 
+  // Level 8 uses these builders for the inactivity time followed by PS mode 1
+  // after authorization. The two commands must target the same vdev.
+  constexpr uint32_t psVdev = 3;
+  constexpr uint8_t inactivity[] = {0x02, 0x90, 0, 0, 12, 0, 0x6d, 0,
+                                    psVdev, 0, 0, 0, 3, 0, 0, 0, 200, 0, 0, 0};
+  constexpr uint8_t enablePs[] = {0x01, 0x90, 0, 0, 8, 0, 0x6c, 0,
+                                  psVdev, 0, 0, 0, 1, 0, 0, 0};
+  CHECK(assocBuildStaPsParam(w7, ps, sizeof inactivity - 1, psVdev, kWmiStaPsParamInactivityTime, 200) == 0);
+  CHECK(assocBuildStaPsParam(w7, ps, sizeof inactivity, psVdev, kWmiStaPsParamInactivityTime, 200) == sizeof inactivity);
+  CHECK(std::memcmp(ps, inactivity, sizeof inactivity) == 0);
+  CHECK(assocBuildPowersaveMode(w7, ps, sizeof enablePs - 1, psVdev, kWmiStaPsOn) == 0);
+  CHECK(assocBuildPowersaveMode(w7, ps, sizeof enablePs, psVdev, kWmiStaPsOn) == sizeof enablePs);
+  CHECK(std::memcmp(ps, enablePs, sizeof enablePs) == 0);
+
   // The radio's own set-up of P22, built by the same header.
   WmiWriter w8;
   uint8_t mode[64] = {};

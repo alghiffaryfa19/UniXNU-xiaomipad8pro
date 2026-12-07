@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "NativeAdrenoRing.h"
+#include "NativeAdrenoFenceSeq.h"
 #include "A830Regs.h"
 #include "AdrenoPM4.h"
 #include <IOKit/IOLib.h>
@@ -273,7 +274,7 @@ IOReturn NativeAdrenoRing::attach(const NativeAdrenoRingIo *io,const NativeAdren
     fence_=static_cast<volatile uint32_t *>(fence);fence_bytes_=fence_bytes;fence_iova_=fence_iova;
     for(size_t i=0;i<ring_bytes_/4;++i)ring_[i]=0;
     for(size_t i=0;i<fence_bytes_/4;++i)fence_[i]=0;
-    next_=rptr_shadow_=seqno_=completed_=submissions_=0;
+    next_=rptr_shadow_=completed_=submissions_=0;issued_=0;
     reset_pending_=true;   /* the first user submission enters a fresh context */
     attached_=true;return kIOReturnSuccess;
 }
@@ -286,7 +287,7 @@ IOReturn NativeAdrenoRing::detach()
     else if(outstanding())status=kIOReturnBusy;
     else {
         attached_=false;ring_=nullptr;fence_=nullptr;ring_bytes_=fence_bytes_=0;
-        ring_iova_=fence_iova_=0;next_=rptr_shadow_=seqno_=completed_=submissions_=0;
+        ring_iova_=fence_iova_=0;next_=rptr_shadow_=completed_=submissions_=0;issued_=0;
     }
     leave();
     return status;
@@ -330,9 +331,10 @@ IOReturn NativeAdrenoRing::submitWords(const uint32_t *words,size_t word_count,u
     IOReturn status=kIOReturnSuccess;
     do {
         if(!attached_ || poisoned()) {status=kIOReturnNotReady;break;}
-        /* A replay takes back a fence this ring issued, after the one it follows: after < replay <= seqno_ (sequence numbers). */
-        if(replay && ((int32_t)(replay-after)<=0 || (int32_t)(seqno_-replay)<0)) {status=kIOReturnBadArgument;break;}
-        const uint32_t seq=replay?replay:seqno_+1,waitFor=replay?after:seqno_;
+        /* A replay takes back a fence this ring issued, after the one it follows. */
+        if(replay && ((int32_t)(replay-after)<=0 || !issuedFence(replay))) {status=kIOReturnBadArgument;break;}
+        const uint32_t previous=uint32_t(issued_);
+        const uint32_t seq=replay?replay:NativeAdrenoNextFence(previous),waitFor=replay?after:previous;
         const uint32_t size_words=(uint32_t)(ring_bytes_/4),mask=size_words-1;
         const bool framed=kind==RingFenceFramed,reset=framed && reset_pending_;
         const uint32_t extra=kind==RingFenceNone?0:extraWords(framed,reset);
@@ -366,13 +368,22 @@ IOReturn NativeAdrenoRing::submitWords(const uint32_t *words,size_t word_count,u
             if(reset)reset_pending_=false;
         }
         else {
-            __atomic_store_n(&seqno_,seqno_+1,__ATOMIC_RELEASE);
-            *fence=seqno_;
+            __atomic_store_n(&issued_,issued_+(previous==UINT32_MAX?2u:1u),__ATOMIC_RELEASE);
+            *fence=seq;
             if(reset)reset_pending_=false;
         }
     } while(false);
     leave();
     return status;
+}
+bool NativeAdrenoRing::issuedFence(uint32_t fence) const
+{
+    const uint64_t issued=__atomic_load_n(&issued_,__ATOMIC_ACQUIRE);
+    return fence && (issued>>32 || fence<=issued) && int32_t(uint32_t(issued)-fence)>=0;
+}
+uint32_t NativeAdrenoRing::outstanding() const
+{
+    return NativeAdrenoFenceDistance(completedFence(),lastSubmitted());
 }
 void NativeAdrenoRing::noteCompleted(uint32_t value)
 {
@@ -406,7 +417,7 @@ NativeAdrenoRingFence NativeAdrenoRing::wait(uint32_t fence,const NativeAdrenoRi
 {
     if(observed)*observed=0;
     if(!attached_ || poisoned())return NativeAdrenoRingFencePoisoned;
-    if(!fence || (int32_t)(fence-lastSubmitted())>0)return NativeAdrenoRingFenceArgument;
+    if(!issuedFence(fence))return NativeAdrenoRingFenceArgument;
     if(!waiter_.wait)return poll(fence,clock,timeout_us,observed,true);
     uint32_t seen=0;
     const IOReturn result=waiter_.wait(waiter_.cookie,fence,timeout_us,&seen);
@@ -423,7 +434,7 @@ NativeAdrenoRingFence NativeAdrenoRing::observeFence(uint32_t fence,const Native
 {
     if(observed)*observed=0;
     if(!attached_ || poisoned())return NativeAdrenoRingFencePoisoned;
-    if(!fence || (int32_t)(fence-lastSubmitted())>0)return NativeAdrenoRingFenceArgument;
+    if(!issuedFence(fence))return NativeAdrenoRingFenceArgument;
     if(!waiter_.wait || !timeout_us)return poll(fence,clock,timeout_us,observed,false);
     uint32_t seen=0;
     const IOReturn result=waiter_.wait(waiter_.cookie,fence,timeout_us,&seen);
@@ -445,7 +456,7 @@ IOReturn NativeAdrenoRing::waitForSpace(size_t word_count,bool framed,const Nati
         const uint64_t spent=clock && clock->now_us?clock->now_us(clock->cookie)-start:timeout_us;
         if(spent>=timeout_us)return kIOReturnTimeout;
         /* The CP frees space as it retires work: sleep until the next fence completes (the oldest outstanding one). */
-        const uint32_t next=completedFence()+1;
+        const uint32_t next=NativeAdrenoNextFence(completedFence());
         if(waiter_.wait && (int32_t)(next-lastSubmitted())<=0) {
             uint32_t seen=0;
             const IOReturn result=waiter_.wait(waiter_.cookie,next,uint32_t(timeout_us-spent),&seen);
@@ -462,18 +473,22 @@ IOReturn NativeAdrenoRing::recover(uint32_t *last,const uint32_t *restart)
     if(!attached_)status=kIOReturnNotReady;
     else {
         for(size_t i=0;i<ring_bytes_/4;++i)ring_[i]=0;
-        const uint32_t issued=seqno_;
+        const uint32_t issued=lastSubmitted();
         /* A restart fence past the last one issued is none: every waiter wakes, as without one. */
         const uint32_t to=restart && (int32_t)(issued-*restart)>=0?*restart:issued;
+        if(io_.barrier(io_.cookie)) {
+            status=poison();
+            leave();
+            return status;
+        }
         /* Fence waiters and the watchdog still read memptrs while the ring is halted. */
         __atomic_store_n(&fence_[A830_MEMPTRS_RPTR/4],0u,__ATOMIC_RELAXED);
         __atomic_store_n(&fence_[A830_MEMPTRS_BV_RPTR/4],0u,__ATOMIC_RELAXED);
         __atomic_store_n(&fence_[NativeAdrenoRingFenceBvOffset/4],to,__ATOMIC_RELAXED);
         __atomic_store_n(&fence_[A830_MEMPTRS_FENCE/4],to,__ATOMIC_RELEASE);
         __atomic_thread_fence(__ATOMIC_RELEASE);
-        if(io_.barrier(io_.cookie))status=kIOReturnIOError;
         next_=rptr_shadow_=0;
-        noteCompleted(to);
+        __atomic_store_n(&completed_,to,__ATOMIC_RELEASE);
         __atomic_store_n(&poisoned_,false,__ATOMIC_RELEASE);reset_pending_=true;
         if(last)*last=issued;
     }

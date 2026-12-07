@@ -32,6 +32,7 @@
 #include "BtHw.h"
 #include "GeniUart.h"
 #include "HciH4.h"
+#include "PianoWcnRails.h"
 #include "QcaCodec.h"
 
 namespace pianobt {
@@ -48,7 +49,7 @@ enum BringupStep : int {
 enum BringupError : int {
   kBtOk = 0, kBtStopped = -1, kBtArgument = -2, kBtRails = -3, kBtNoBtEn = -4, kBtBtEnOwner = -5, kBtBtEnKind = -6,
   kBtBtEnWrite = -7, kBtBranch = -8, kBtProtocol = -9, kBtFifo = -10, kBtRcg = -11, kBtClock = -12, kBtLoopback = -13,
-  kBtCancelled = -14, kBtTx = -15, kBtSetup = -16, kBtPmuLock = -17,
+  kBtCancelled = -14, kBtTx = -15, kBtSetup = -16, kBtPmuLock = -17, kBtVoteLock = -18, kBtRxOverrun = -19,
 };
 inline const char *bringupErrorName(int e)
 {
@@ -69,8 +70,10 @@ inline const char *bringupErrorName(int e)
   case kBtLoopback: return "the loopback self test did not echo";
   case kBtCancelled: return "a system sleep or stop is pending";
   case kBtTx: return "the UART did not send (CTS never asserted?)";
+  case kBtRxOverrun: return "UART RX FIFO overrun";
   case kBtSetup: return "the controller set-up failed";
   case kBtPmuLock: return "the PMU lock stayed held by the other radio";
+  case kBtVoteLock: return "the GCC vote lock stayed held";
   default: return "?";
   }
 }
@@ -92,7 +95,7 @@ struct Hw {
   int (*voteLock)(void *ctx, int take) = nullptr;     // PianoA830's sm8750_gcc_vote_owner around 0x52010. 0: taken (or given)
   int (*pmuLock)(void *ctx, int take) = nullptr;      // PianoWcnRails.h piano_wcn_pmu_lock. 0, or negative (busy)
   int (*railsGet)(void *ctx) = nullptr;               // piano_wcn_rails_get(PIANO_WCN_BT). 0, or negative
-  unsigned (*railsPut)(void *ctx, bool release) = nullptr;   // piano_wcn_rails_put(PIANO_WCN_BT [| PIANO_WCN_RELEASE]): owners left
+  unsigned (*railsPut)(void *ctx, bool release, bool systemSleep) = nullptr;   // returns the owners left
   int (*btEnInfo)(void *ctx, BtEnInfo *out) = nullptr;       // BT_EN's APID, owner, TYPE/SUBTYPE. 0, or negative
   int (*pmicRead)(void *ctx, uint8_t reg, uint8_t *value, unsigned bytes) = nullptr;   // observer channel. 0, or negative
   int (*pmicWrite)(void *ctx, uint8_t reg, uint8_t value) = nullptr;   // the owner channel (EE 0 only). 0, or negative
@@ -111,6 +114,7 @@ struct Options {
   unsigned level = 0;                  // piano-bt: 2 power, 3 + UART, 4 + controller
   bool loopback = true;                // piano-bt-loop=0: no self test
   bool release = true;                 // the rails put with PIANO_WCN_RELEASE when this driver gives them up
+  bool sampleBtEn = false;             // opt-in sleep release requires a sampled low before relinquishing ownership
   unsigned btEnLowMs = kBtEnLowMs, pmuMs = kPmuPowerUpMs;
   int stopAfter = 0;                   // piano-bt-stop=N: return after step N (2xx/3xx here, 4xx in setup)
   int32_t maxClockErrorPpm = 25000;    // a serial clock further than 2.5 % from the baud rate is refused
@@ -188,6 +192,7 @@ struct Port {
   unsigned evHead = 0, evCount = 0;
   uint8_t *raw = nullptr;              // the loopback test's capture: raw bytes instead of the decoder
   size_t rawCap = 0, rawHave = 0;
+  bool rxOverrun = false;               // a raw byte stream cannot continue after a lost byte
   uint64_t backpressurePolls = 0;
 };
 
@@ -234,10 +239,21 @@ inline void portFeed(Port &p, const uint8_t *bytes, size_t n)
   });
 }
 
+inline bool portRxOverrun(Port &p, uint32_t status)
+{
+  if (!p.raw || (!p.rxOverrun && !(status & kSRxFifoWriteError))) return false;
+  p.rxOverrun = true;
+  p.rawHave = 0;
+  return true;
+}
+
 // Pops what the RX FIFO holds. Returns the bytes taken.
 inline size_t portPoll(Port &p)
 {
   using namespace detail;
+  // Check even on an empty or backpressured FIFO. Leave the loss latched
+  // until restart so no staged bytes from an overrun reach the H4 consumer.
+  if (p.raw && portRxOverrun(p, seRd(p, kSIrqStatus))) return 0;
   const RxStatus rs = decodeRxStatus(seRd(p, kRxFifoStatus));
   if (!rs.words) return 0;
   // A raw owner must make room before popping any FIFO word. The GENI's hardware RFR
@@ -254,7 +270,9 @@ inline size_t portPoll(Port &p)
     portFeed(p, b, n);
     total += n;
   }
-  const uint32_t st = seRd(p, kSIrqStatus) & (kSRxFifoWatermark | kSRxFifoLast);
+  const uint32_t status = seRd(p, kSIrqStatus);
+  if (portRxOverrun(p, status)) return 0;
+  const uint32_t st = status & (kSRxFifoWatermark | kSRxFifoLast);
   if (st) seWr(p, kSIrqClear, st, "clear the RX FIFO status bits");
   p.rxBytes += total;
   return total;
@@ -265,28 +283,38 @@ inline void portStartRx(Port &p)
   using namespace detail;
   seWr(p, kSIrqClear, 0xffffffffu, "clear the secondary sequencer's status");
   seWr(p, kSCmd0, kUartStartRead << kOpcodeShift, "secondary sequencer: START_READ");
+  p.rxOverrun = false;
   p.rxOn = true;
 }
 
-// Cancel, else abort, the receiver (qcom_geni_serial's stop_rx order); what the FIFO still held goes to the decoder first.
-inline void portStopRx(Port &p)
+// Cancel, else abort, the receiver. A retired stream discards residual words,
+// including a partial word committed while the sequencer was stopping.
+inline void portStopRx(Port &p, bool discard = false)
 {
   using namespace detail;
-  (void)portPoll(p);
+  const auto drain = [&] {
+    if (!discard) {
+      (void)portPoll(p);
+      return;
+    }
+    const uint32_t words = seRd(p, kRxFifoStatus) & kRxWordsMask;
+    for (uint32_t i = 0; i < words && i < p.rxDepth; ++i) (void)seRd(p, kRxFifo);
+  };
+  drain();
   if (seRd(p, kGeniStatus) & kSCmdActive) {
     seWr(p, kSCmdCtrl, kCmdCancel, "secondary sequencer: cancel");
     ++p.cancels;
     const bool cancelledOk = sePoll(p, kSIrqStatus, kIrqCmdCancel, true, 1000);
-    (void)portPoll(p);
-    seWr(p, kSIrqClear, seRd(p, kSIrqStatus), "clear the secondary sequencer's status");
+    drain();
     if (!cancelledOk || (seRd(p, kGeniStatus) & kSCmdActive)) {
       seWr(p, kSCmdCtrl, kCmdAbort, "secondary sequencer: abort");
       ++p.aborts;
       (void)sePoll(p, kSCmdCtrl, kCmdAbort, false, 1000);
-      seWr(p, kSIrqClear, 0xffffffffu, "clear the secondary sequencer's status");
       seWr(p, kForceDefault, 1, "force the IO defaults");
+      drain();
     }
   }
+  seWr(p, kSIrqClear, seRd(p, kSIrqStatus), "clear the secondary sequencer's status");
   p.rxOn = false;
 }
 
@@ -297,7 +325,7 @@ inline void portStopTx(Port &p)
   if (!(seRd(p, kGeniStatus) & kMCmdActive)) return;
   seWr(p, kMCmdCtrl, kCmdCancel, "main sequencer: cancel");
   ++p.cancels;
-  if (!sePoll(p, kMIrqStatus, kIrqCmdCancel, true, 1000)) {
+  if (!sePoll(p, kMIrqStatus, kIrqCmdCancel, true, 1000) || (seRd(p, kGeniStatus) & kMCmdActive)) {
     seWr(p, kMCmdCtrl, kCmdAbort, "main sequencer: abort");
     ++p.aborts;
     (void)sePoll(p, kMIrqStatus, kIrqCmdAbort, true, 1000);
@@ -306,38 +334,59 @@ inline void portStopTx(Port &p)
   seWr(p, kMIrqClear, kIrqCmdCancel | kMCmdDone, "clear the main sequencer's cancel");
 }
 
-// Sends n bytes as one TX command. 0, kBtTx (the deadline passed: the command cancelled) or kBtCancelled.
-inline int portSend(Port &p, const uint8_t *b, size_t n, unsigned timeoutMs)
+// Sends n bytes as one TX command. The command stops if the deadline passes,
+// cancellation is requested, or the raw RX stream overruns during the send.
+inline int portSend(Port &p, const uint8_t *b, size_t n, unsigned timeoutMs,
+                    void (*receive)(void *) = nullptr, void *context = nullptr)
 {
   using namespace detail;
   if (!n) return kBtOk;
   if (!b || n > 0xffffff) return kBtArgument;
   const Hw &hw = *p.hw;
   if (cancelled(hw)) return kBtCancelled;   // checked before every command too: an ELF download waits only at its end
+  if (p.raw && portRxOverrun(p, seRd(p, kSIrqStatus))) return kBtRxOverrun;
   if (seRd(p, kGeniStatus) & kMCmdActive) portStopTx(p);
   seWr(p, kMIrqClear, kMCmdDone | kMTxFifoWatermark, "clear the main sequencer's done");
   seWr(p, kUartTxTransLen, uint32_t(n), "UART TX length");
   seWr(p, kMCmd0, kUartStartTx << kOpcodeShift, "main sequencer: START_TX");
   const uint64_t deadline = hw.nowUs(hw.ctx) + uint64_t(timeoutMs) * 1000;
+  uint64_t serviceAt = 0;
+  const auto waitForTx = [&]() {
+    if (p.rxOn) (void)portPoll(p);
+    if (p.raw && p.rxOverrun) {
+      portStopTx(p);
+      return false;
+    }
+    // Deliver RX during a TX stall as well as after TX completes. Draining only
+    // GENI into staging can keep RFR deasserted while the controller holds CTS.
+    if (receive && p.rawHave) {
+      const uint64_t now = hw.nowUs(hw.ctx);
+      if (now >= serviceAt) {
+        receive(context);
+        serviceAt = now + 100;
+      }
+    }
+    hw.udelay(hw.ctx, 5);
+    return true;
+  };
   size_t i = 0;
   while (i < n) {
+    if (cancelled(hw)) {
+      portStopTx(p);
+      return kBtCancelled;
+    }
     if ((seRd(p, kTxFifoStatus) & kTxWordsMask) < p.txDepth) {
       const size_t take = n - i < 4 ? n - i : 4;
       seWr(p, kTxFifo, packWord(b + i, take), "TX FIFO word");
       i += take;
       continue;
     }
-    if (cancelled(hw)) {
-      portStopTx(p);
-      return kBtCancelled;
-    }
     if (hw.nowUs(hw.ctx) >= deadline) {
       ++p.txTimeouts;
       portStopTx(p);
       return kBtTx;
     }
-    if (p.rxOn) (void)portPoll(p);
-    hw.udelay(hw.ctx, 5);
+    if (!waitForTx()) return kBtRxOverrun;
   }
   while (!(seRd(p, kMIrqStatus) & kMCmdDone)) {
     if (cancelled(hw)) {
@@ -349,11 +398,12 @@ inline int portSend(Port &p, const uint8_t *b, size_t n, unsigned timeoutMs)
       portStopTx(p);
       return kBtTx;
     }
-    if (p.rxOn) (void)portPoll(p);
-    hw.udelay(hw.ctx, 5);
+    if (!waitForTx()) return kBtRxOverrun;
   }
   seWr(p, kMIrqClear, kMCmdDone | kMTxFifoWatermark, "clear the main sequencer's done");
   p.txBytes += n;
+  if (cancelled(hw)) return kBtCancelled;
+  if (p.raw && portRxOverrun(p, seRd(p, kSIrqStatus))) return kBtRxOverrun;
   return kBtOk;
 }
 
@@ -363,6 +413,7 @@ inline int portEvent(Port &p, uint8_t *out, size_t cap, unsigned timeoutMs)
   const Hw &hw = *p.hw;
   const uint64_t deadline = hw.nowUs(hw.ctx) + uint64_t(timeoutMs) * 1000;
   for (;;) {
+    if (cancelled(hw)) return kBtCancelled;
     if (p.evCount) {
       const unsigned at = p.evHead;
       p.evHead = (p.evHead + 1) % Port::kQueue;
@@ -372,10 +423,8 @@ inline int portEvent(Port &p, uint8_t *out, size_t cap, unsigned timeoutMs)
       for (size_t i = 0; i < n; ++i) out[i] = p.ev[at][i];
       return int(n);
     }
-    if (cancelled(hw)) return kBtCancelled;
-    if (portPoll(p)) continue;
     if (hw.nowUs(hw.ctx) >= deadline) return 0;
-    hw.udelay(hw.ctx, 20);
+    if (!portPoll(p)) hw.udelay(hw.ctx, 20);
   }
 }
 
@@ -479,6 +528,10 @@ inline SetupIo portSetupIo(PortSetup &ps)
     const Hw &hw = *static_cast<PortSetup *>(c)->port->hw;
     hw.msleep(hw.ctx, ms);
   };
+  io.nowUs = [](void *c) {
+    const Hw &hw = *static_cast<PortSetup *>(c)->port->hw;
+    return hw.nowUs(hw.ctx);
+  };
   io.fwSize = [](void *c, const char *name, uint32_t *bytes) {
     const FwIo *f = static_cast<PortSetup *>(c)->fw;
     return f && f->size ? f->size(f->ctx, name, bytes) : -1;
@@ -499,27 +552,58 @@ struct Bringup {
   SetupResult setup;
   int step = 0, error = 0;
   bool up = false;                       // the ladder reached the asked level
+  bool waitBtEnLow = false;
+  uint64_t btEnLowSince = 0;
 };
 
 // ============================================================================================================ safe off
+enum class PowerOff { runtime, sleep, shutdown };
+
+inline unsigned wcnBtSampledPutFlags(bool release, bool wifiMayOwn, bool wcnSleepRelease)
+{
+  if (!release) return PIANO_WCN_BT;
+  if (!wifiMayOwn) return PIANO_WCN_BT | PIANO_WCN_RELEASE;
+  // WLAN may have published its verified park before BT received its sleep callback.
+  return PIANO_WCN_BT | (wcnSleepRelease ? unsigned(PIANO_WCN_FINISH_WLAN_RELEASE) : 0u);
+}
+
+inline bool parkBtEn(const Hw &hw, const BtEnInfo &pin)
+{
+  uint8_t regs[7] = {}, pad = 0;
+  if (!hw.pmicRead || !hw.pmicWrite || pin.apid < 0 || pin.owner != 0 || hw.pmicRead(hw.ctx, kPgMode, regs, sizeof regs))
+    return false;
+  if (piano_wcn_bt_en_low(pin.type, pin.subtype, regs)) {
+    // Keep driving low while enabling the GPIO's input buffer.
+    const uint8_t mode = uint8_t((regs[0] & ~3u) | kPgModeInputOutput);
+    if (hw.pmicWrite(hw.ctx, kPgMode, mode) || hw.pmicRead(hw.ctx, kPgMode, regs, sizeof regs)) return false;
+  }
+  return !hw.pmicRead(hw.ctx, kPgRtSts, &pad, 1) && piano_wcn_bt_en_sampled_low(pin.type, pin.subtype, regs, pad);
+}
+
 // From any state: the engine stopped (its commands cancelled, loopback off, interrupt outputs off) and the pins back to GPIO inputs
 // with pull-downs (no pad drives an unpowered chip), BT_EN low (only if this driver touched it), the vote bits this driver added
 // withdrawn (the SE first, its clocks after), the rails put (released when this driver may: Options::release and no other owner).
 // Used on every failure, for system sleep and at shutdown.
-inline void safeOff(Bringup &b, const Hw &hw, const Options &o)
+inline void safeOff(Bringup &b, const Hw &hw, const Options &o, PowerOff reason = PowerOff::runtime)
 {
   if (!hwUsable(hw)) return;
   Port &p = b.port;
   UartState &u = b.uart;
   PowerState &s = b.power;
+  // This session is over. Drain the hardware FIFO even if runtime staging
+  // was full when sleep or recovery interrupted the stream.
+  p.raw = nullptr;
+  p.rawHave = p.rawCap = 0;
   if (u.engineUp && u.clocked) {
     p.hw = &hw;
     portStopTx(p);
-    portStopRx(p);
+    portStopRx(p, true);
     hw.write(hw.ctx, kWinSe, kUartLoopback, 0, "no loopback");
     hw.write(hw.ctx, kWinSe, kSeIrqEn, 0, "interrupt outputs off (polled)");
     u.engineUp = false;
   }
+  p.evHead = p.evCount = 0;
+  p.dec.reset();
   if (u.pinsMuxed) {
     for (unsigned i = kPinCts; i <= kPinRx; ++i)
       hw.write(hw.ctx, kWinTlmm, kPins[i].gpio * kTlmmStride, pinConfig(-1, 0, kUartDriveMa, false), "UART pin: GPIO input, pull-down (off)");
@@ -527,19 +611,26 @@ inline void safeOff(Bringup &b, const Hw &hw, const Options &o)
   }
   if (s.touched && hw.pmicWrite) {
     uint8_t now = 0;
-    if (!hw.pmicRead || hw.pmicRead(hw.ctx, kPgOutSrc, &now, 1) || (now & kPgOutLevel)) hw.pmicWrite(hw.ctx, kPgOutSrc, 0);
+    if (hw.pmicRead && !hw.pmicRead(hw.ctx, kPgOutSrc, &now, 1) && !(now & kPgOutLevel)) {
+      s.touched = false;
+    } else if (!hw.pmicWrite(hw.ctx, kPgOutSrc, 0)) {
+      b.btEnLowSince = hw.nowUs(hw.ctx);
+      b.waitBtEnLow = true;
+      if (hw.pmicRead && !hw.pmicRead(hw.ctx, kPgOutSrc, &now, 1) && !(now & kPgOutLevel)) s.touched = false;
+    }
     s.high = false;
   }
-  if (u.added) {
-    const int locked = hw.voteLock ? hw.voteLock(hw.ctx, 1) : 0;
+  if (u.added && (!hw.voteLock || !hw.voteLock(hw.ctx, 1))) {
     const uint32_t v = hw.read(hw.ctx, kWinGcc, kGccQup2Vote);
     hw.write(hw.ctx, kWinGcc, kGccQup2Vote, v & ~u.added, "GCC QUP2 votes: withdraw this driver's");
-    if (hw.voteLock && !locked) hw.voteLock(hw.ctx, 0);
+    if (hw.voteLock) hw.voteLock(hw.ctx, 0);
     u.added = 0;
     u.clocked = false;
   }
-  if (s.railsHeld && hw.railsPut) {
-    hw.railsPut(hw.ctx, o.release);
+  // Keep the owner for quiesce if sleep arrived while runtime teardown parked the pins.
+  if (s.railsHeld && hw.railsPut && (!o.sampleBtEn || parkBtEn(hw, s.bten)) &&
+      (reason != PowerOff::runtime || !cancelled(hw))) {
+    hw.railsPut(hw.ctx, o.release, reason == PowerOff::sleep);
     s.railsHeld = false;
   }
   b.up = false;
@@ -549,7 +640,17 @@ inline void safeOff(Bringup &b, const Hw &hw, const Options &o)
 inline int powerOn(Bringup &b, const Hw &hw, const Options &o)
 {
   PowerState &s = b.power;
+  if (cancelled(hw)) return s.step = -kStepRails, s.error = kBtCancelled;
+  const bool retained = o.sampleBtEn && s.railsHeld;
+  const bool touched = s.touched;
+  const BtEnInfo pin = s.bten;
   s = PowerState();
+  if (retained) {
+    // A failed park kept ownership. Preserve it until a later teardown verifies the pin.
+    s.railsHeld = true;
+    s.touched = touched;
+    s.bten = pin;
+  }
   auto failed = [&](int step, int error, bool locked) {
     s.step = -step;
     s.error = error;
@@ -596,6 +697,10 @@ inline int powerOn(Bringup &b, const Hw &hw, const Options &o)
   if (s.wasHigh) {
     if (!put(kPgOutSrc, 0, 0x8fu)) return failed(kStepBtEnConfig, kBtBtEnWrite, true);
     hw.msleep(hw.ctx, o.btEnLowMs);
+  } else if (b.waitBtEnLow) {
+    const uint64_t required = uint64_t(o.btEnLowMs) * 1000;
+    const uint64_t elapsed = hw.nowUs(hw.ctx) - b.btEnLowSince;
+    if (elapsed < required) hw.msleep(hw.ctx, unsigned((required - elapsed + 999) / 1000));
   }
   if (!s.configured) {
     if (!put(kPgOutSrc, 0, 0x8fu) || !put(kPgVin, kPgVin1, 7u) || !put(kPgPull, kPgPullNone, 7u) ||
@@ -606,7 +711,9 @@ inline int powerOn(Bringup &b, const Hw &hw, const Options &o)
   if (o.stopAfter == kStepBtEnConfig) return hw.pmuLock(hw.ctx, 0), s.error = kBtStopped;
 
   announce(hw, kStepBtEnHigh, "BT_EN high (rails up, the PMU lock held), read back");
+  if (cancelled(hw)) return failed(kStepBtEnHigh, kBtCancelled, true);
   if (!put(kPgOutSrc, kPgOutLevel, 0x8fu)) return failed(kStepBtEnHigh, kBtBtEnWrite, true);
+  b.waitBtEnLow = false;
   s.high = true;
   hw.pmicRead(hw.ctx, kPgMode, s.after, 7);
   hw.pmuLock(hw.ctx, 0);
@@ -627,7 +734,9 @@ inline int uartUp(Bringup &b, const Hw &hw, const Options &o)
 {
   UartState &u = b.uart;
   Port &p = b.port;
+  const uint32_t retainedVotes = u.added;
   u = UartState();
+  u.added = retainedVotes;
   p.hw = &hw;
   p.maxErrorPpm = o.maxClockErrorPpm;
   auto failed = [&](int step, int error) {
@@ -648,11 +757,11 @@ inline int uartUp(Bringup &b, const Hw &hw, const Options &o)
   announce(hw, kStepClocks, "GCC: the QUP2 wrapper's and SE6's votes (0x52010), the five branches running");
   u.voteBefore = hw.read(hw.ctx, kWinGcc, kGccQup2Vote);
   if ((u.voteBefore & kVoteBits) != kVoteBits) {
-    const int locked = hw.voteLock ? hw.voteLock(hw.ctx, 1) : 0;
+    if (hw.voteLock && hw.voteLock(hw.ctx, 1)) return failed(kStepClocks, kBtVoteLock);
     const uint32_t v = hw.read(hw.ctx, kWinGcc, kGccQup2Vote);
-    u.added = kVoteBits & ~v;
+    u.added |= kVoteBits & ~v;
     hw.write(hw.ctx, kWinGcc, kGccQup2Vote, v | kVoteBits, "GCC QUP2 votes: core, s-ahb, m-ahb, core2x, s6");
-    if (hw.voteLock && !locked) hw.voteLock(hw.ctx, 0);
+    if (hw.voteLock) hw.voteLock(hw.ctx, 0);
   }
   u.voteAfter = hw.read(hw.ctx, kWinGcc, kGccQup2Vote);
   bool on = false;
@@ -758,6 +867,7 @@ inline int uartUp(Bringup &b, const Hw &hw, const Options &o)
     u.loopEchoed = unsigned(p.rawHave);
     for (unsigned i = 0; i < sizeof pattern; ++i) u.loopMismatch += i >= p.rawHave || echo[i] != pattern[i];
     p.raw = nullptr;
+    p.rawHave = p.rawCap = 0;
     if (rc) return failed(kStepLoopback, rc);
     if (u.loopMismatch) return failed(kStepLoopback, kBtLoopback);
     portStopRx(p);

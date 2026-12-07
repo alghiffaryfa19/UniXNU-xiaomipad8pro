@@ -43,7 +43,10 @@ class MockTransport:
         mode = self.prefs[self.source]
         low, high = int(mode == 1), int(mode == 2)
         profile = (2 if self.profile_rule == 2 else 0, 1, 3)[mode]
-        written, cap, ext, bind = (342, 342, 3, "lpm") if low else (0, 832, 0, "skinband")
+        written = 342 if low else 0
+        level, cap, ext, bind = (3, 342, 3, "lpm") if low else (10, 832, 0, "skinband")
+        if self.fault == "passive-thermal":
+            level, cap, ext, bind = 1, 160, 1, "thermal"
         power = "AC Power" if self.source == "ac" else "Battery Power"
         source = f"Now drawing from '{power}'"
         sample = {
@@ -53,7 +56,7 @@ class MockTransport:
             "lpm": f"com.apple.system.lowpowermode {low}\n", "hpm": f"com.apple.system.highpowermode {high}\n",
             "policy_lpm": f"{low}\n", "policy_hpm": f"{high}\n",
             "cpu": f"perf=2 profile={profile} above_refused=0/0 tick_ms=20 uptime_ms={self.t // 1000 - 5}",
-            "gpu": f"at_us={self.t - 100_000} lvl=2 mhz=222 cap_mhz={cap} why=demand bind={bind} ext={ext}",
+            "gpu": f"at_us={self.t - 100_000} lvl=1 mhz=160 cap={level} cap_mhz={cap} why=demand bind={bind} ext={ext}",
             "policy": f"PianoPolicy 2 (acting); GPU ceiling {written} MHz (written {written}, client 1); sent: ...\n",
         }
         if self.attempts and not self.finishing:
@@ -148,7 +151,7 @@ class PickerWorkflow(unittest.TestCase):
         verdict.assert_called_once_with(status, f"Energy Mode picker: {reason} (gui-checks/energy-picker.json)")
         return fixture, capture, reason
 
-    def test_all_transitions_starting_from_every_mode_and_both_power_sources(self):
+    def test_picker_cycle_starting_from_every_mode_and_both_power_sources(self):
         for source in ("ac", "battery"):
             for initial, expected in ((0, (2, 1, 0)), (1, (0, 2, 1)), (2, (1, 0, 2))):
                 with self.subTest(source=source, initial=initial):
@@ -169,6 +172,30 @@ class PickerWorkflow(unittest.TestCase):
     def test_delayed_propagation_with_the_default_thermal_rule(self):
         fixture, _, _ = self.invoke("PASS", source="battery", fault="delayed", profile_rule=1)
         self.assertGreater(fixture.host_time, 4)
+
+    def test_active_pmset_report_uses_only_the_current_section(self):
+        _, capture, _ = self.invoke("PASS", source="battery", ac=2, battery=1)
+        pmset = "System-wide power settings:\nCurrently in use:\n powermode 1\n"
+        initial = capture["initial"]["receipt"]
+        initial["pmset"] = "AC Power:\n powermode 2\n" + pmset
+        self.assertEqual(grade.grade_capture(capture)[0], "PASS")
+        for unusable in (initial["custom"], pmset + pmset, pmset.replace("powermode 1", "powermode 3")):
+            with self.subTest(pmset=unusable):
+                initial["pmset"] = unusable
+                self.assertEqual(grade.grade_capture(capture)[0], "VOID")
+
+    def test_passive_thermal_ceiling_dominates_every_reported_mode(self):
+        for source in ("ac", "battery"):
+            _, capture, _ = self.invoke("PASS", source=source, fault="passive-thermal")
+            for step in capture["steps"]:
+                target = step["selection"]["receipt"]["target"]
+                with self.subTest(source=source, target=target):
+                    receipt = step["state"]["receipt"]
+                    gpu = receipt["gpu"]
+                    receipt["gpu"] = gpu.replace("cap=1 cap_mhz=160", "cap=3 cap_mhz=342")
+                    state = grade.parse_state(step["state"])
+                    self.assertEqual(grade.differences(state, state.preferences, 2), ["PianoA830 ceiling"])
+                    receipt["gpu"] = gpu
 
     def test_propagation_mismatch_checks_every_layer(self):
         for fault, layer in (("wrong-notify", "powerd"), ("wrong-policy", "PianoPolicy"),

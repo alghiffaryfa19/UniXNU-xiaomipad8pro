@@ -18,9 +18,18 @@ BINARIES = (KERNEL, 'kernel-k273-native.macho', 'piano-kexts.tar.gz')
 SKILL = 'skills/install-piano-macos/SKILL.md'
 RECIPES = (
     'unixnu.lock', 'feeds.toml', 'board.toml', 'patches/example.patch', 'configs/example.toml',
-    'tooling/ci/example.sh', 'tooling/k27/fetch-k27-tree.sh', 'tooling/k27/build-native-image.sh',
-    'tooling/k27/kext/example.json', 'tooling/k273/example.sh', 'tooling/kc/example.py',
-    'scripts/fetch-pins.py', 'docs/ci.md',
+    'tooling/ci/stage-kdk-headers.sh', 'tooling/k27/build-native-image.sh',
+    'tooling/bootimg/darwinboot/packed_ramdisk.py', 'tooling/bootimg/darwinboot/LICENSE', 'tooling/bootimg/darwinboot/UPSTREAM',
+    'tooling/k273/systemos-shims/sbin/fsck', 'tooling/k273/systemos-shims/LICENSE', 'tooling/k273/systemos-shims/UPSTREAM',
+    'tooling/metal/UPSTREAM', 'tooling/metal/build-metal-bridge.py', 'tooling/metal/build-turnip-a830.sh', 'tooling/metal/turnip-a830/plugin/LICENSE', 'tooling/metal/turnip-a830/frontend/LICENSE',
+    'tooling/metal/turnip-a830/mesa/MIT-LICENSE', 'tooling/metal/turnip-a830/NATIVEADRENO-MIT-LICENSE',
+    'package/NativeSoftMetal/frameworks/IOGPU.framework/IOGPU.tbd', 'firmware/patches/example.patch', 'dts/example.dts',
+    'tooling/k27/build-native-kext.py', 'tooling/k27/kext-inputs.sh', 'tooling/k27/k27-tree.sh', 'tooling/k27/k27_tree.py',
+    'tooling/kernel/build-kernel.py', 'tooling/kernel/xnu.json', 'tooling/kernel/UPSTREAM',
+    'tooling/k27/kext/example.json', 'tooling/k273/example.sh', 'tooling/kc/kc-build.py', 'tooling/kc/LICENSE', 'tooling/kc/UPSTREAM',
+    'tooling/repro/k27-inputs.py', 'tooling/repro/k27-baseline-patches.json',
+    'tooling/repro/pins.json', 'tooling/repro/K27-INPUTS-LICENSE',
+    'scripts/fetch-pins.py', 'scripts/repo_manifest.py', 'docs/ci.md', 'docs/k27-tree-audit.md',
 )
 
 
@@ -106,7 +115,7 @@ class ReleaseAssets(unittest.TestCase):
 
     def test_archives_only_committed_recipe_and_skill_content(self):
         untracked = 'tooling/k273/local-build.img'
-        recipe = 'tooling/ci/example.sh'
+        recipe = 'tooling/ci/stage-kdk-headers.sh'
         (self.root / untracked).write_bytes(b'local build fixture')
         (self.root / recipe).write_bytes(b'working copy edit')
         (self.root / SKILL).with_name('local-notes.txt').write_text('local skill fixture')

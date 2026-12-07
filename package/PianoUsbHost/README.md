@@ -45,7 +45,7 @@ Design, hardware facts, the macOS-side verdict, the bring-up ladder, the test im
 | `tests/smmu_identity_host.cpp` | host tests of the identity map against a model of piano's apps SMMU |
 | `tests/ucsi_host.cpp` | host tests of the UCSI client, the witnesses and the switch against a simulated PPM (1.10 and 2.0; plugs, the Mac, a dock's swap, unplugs, no notifications, BUSY, stuck and refused writes, a generation's end, SET_UOR accepted/unsupported/rejected, a change storm, a bogus connector) |
 
-Build: `tooling/k27/build-native-piano-usbhost.sh` (the four host tests, a store check of the survey headers, the objects, the import
+Build: `tooling/k27/build-native-piano-usbhost.sh` (the sanitized host tests, a store check of the survey headers, the objects, the import
 check). PianoUsbHost is in `configs/k27-native-kexts.txt` after PianoPower (it links the relay's `piano_usbc_*` and the port events'
 `piano_port_*` functions by name;
 its descriptor names `com.unixnu.driver.PianoPower`) and inert without `piano-usbhost`. It includes
@@ -95,3 +95,24 @@ rejected usb-a2c after the DWC3 host switch and H5 No-Op had already succeeded.
 failed; loan-start failures log their step before cleanup. This gate does not
 prove Apple's command DMA or peripheral enumeration. The existing deadline,
 Apple stop, callback drain and gadget reclaim requirements still apply.
+
+### Active-device loan opt-ins
+
+Each boot argument defaults to `0`.
+
+- `piano-usbhost-teardown-v2=1` gives Apple's subtree up to 2 seconds to terminate
+  while nub callbacks can still deliver xHCI completions. The host then latches and
+  drains the callback gate. Confirmed detach and drain permit xHCI reset and device
+  return. A failed wait or drain holds the controller and DMA for the boot guard.
+- `piano-usbhost-strict-gate=1` requires a USB-data-capable partner, a 32-byte
+  PAN with a USB-capable mux received in the current generation within 30 seconds,
+  and an independent orientation witness that agrees with PAN. The gate is
+  checked before release, after release, and during the loan, including for
+  diagnostic requests. During the loan, PORTSC.OCA/OCC and valid faults in the
+  pinned SMMU bank end the session. PianoDwc3 acknowledges latched SMMU faults
+  after confirmed xHCI stop and device-mode return, then verifies the bank before
+  restarting the gadget.
+- `piano-usbhost-repeater=1` uses the repeater's SPMI owner channel to force the
+  19.2 MHz clock after gadget release. The host verifies the force bits and
+  restores their pre-loan values before gadget reclaim. An unconfirmed restore
+  holds the loan for the boot guard.

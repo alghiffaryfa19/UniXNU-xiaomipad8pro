@@ -12,8 +12,8 @@
 # pins it) is never committed: it is copied into the ignored out/native-kexts/PianoKeyboard/firmware and .incbin'd from there.
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
-. "$D/tooling/k27/k27-tree.sh"; K=$PIANO_K27_TREE
-HID=$K/out/x12377/inc-hid
+. "$D/tooling/k27/kext-inputs.sh" headers
+HID=$K27_HEADER_ROOT/inc-hid
 P=$D/package/PianoKeyboard; O=$D/out/native-kexts/PianoKeyboard
 [ -f "$HID/IOKit/hid/IOHIDDevice.h" ] || { echo "Error: no IOKit/hid headers at $HID" >&2; exit 1; }
 mkdir -p "$O/host-tests" "$O/gen" "$O/firmware" "$D/out/k27/kext"
@@ -38,7 +38,7 @@ fi
 "$O/host-tests/keyboard_host" ${PIANO_KEYBOARD_NO_FIRMWARE:+--no-firmware} "$O/firmware/MCU_Upgrade.bin" \
   || { echo "Error: PianoKeyboard host tests failed" >&2; exit 1; }
 python3 "$D/tooling/k27/build-native-kext.py" PianoKeyboard "$P/PianoKeyboard.cpp" "$D/tooling/k27/NativeKextGlue.cpp" "$GEN" \
-  -I "$P" -I "$HID" -I "$K/out/x12377/inc-gfx" -I "$K/out/x12377/storage-abi/include" -D U:TARGET_OS_OSX -D TARGET_OS_OSX=1 \
+  -I "$P" -I "$HID" -I "$K27_HEADER_ROOT/inc-gfx" -I "$K27_HEADER_ROOT/storage-abi/include" -D U:TARGET_OS_OSX -D TARGET_OS_OSX=1 \
   --obj "${K27_OBJ:-k27-native-obj}" >&2
 KERNEL=${K27_KERNEL:-$K27_KEXT_TREE/out/k27/kernel-k27-0059-native.macho}
 # IOHIDDevice's symbols come from IOHIDFamily, the DRV-2 owner word from PianoA830 (both libraries of the descriptor; PianoA830 is

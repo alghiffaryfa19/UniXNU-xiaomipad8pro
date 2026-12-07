@@ -3,8 +3,10 @@
 // docs/drivers/camera.md section 4.5), its RAW10 frame through the first software ISP (package/PianoCamera/CameraIsp.h: quads, grey
 // world, a digital gain, sRGB) to a PPM, its numbers and a thumbnail as lines on stdout. An administrator only (the kext checks).
 //   piano-camera-grab [front|rear|both] [--pattern] [--no-ae] [--target N] [--scale N] [--out DIR] [--thumb W] [--raw]
+//                     [--full-resolution]  save a demosaiced PPM at the captured RAW dimensions; scale still sets metering/thumbnail
 //   piano-camera-grab --boot      the launchd job's mode: exits at once unless the kernel's boot arguments have piano-camera-grab=1;
 //                                 waits for level 5 (at most 300 s), captures the front, then the rear, as `both`
+//   piano-camera-grab --focus status|scan|DAC   administrator control of an active, opted-in rear live stream
 // Files: DIR/piano-camera-<sensor>.ppm (default DIR /private/var/tmp; --raw also .raw10, the frame as the kext kept it). Lines:
 //   piano-camera-grab: <sensor>: <the kext's result line>; exposure E gain G (x.xx); WxH stride S; means a/b/c/d
 //   piano-camera-grab: <sensor> isp: WxH (scale N) means r/g/b, white balance r/b, digital gain k -> FILE
@@ -23,6 +25,7 @@
 #include <unistd.h>
 #include "CameraIsp.h"
 #include "PianoCameraABI.h"
+#include "../../camera/CameraStill.h"
 
 static const char *sensorName(uint32_t s) { return s == kPianoCameraFront ? "front" : "rear"; }
 
@@ -55,21 +58,44 @@ static io_connect_t openCamera(unsigned waitSeconds)
   }
 }
 
-static int writePpm(const char *path, const uint8_t *rgb, uint32_t w, uint32_t h)
+// Replace the directory entry atomically. The privileged grabber's default output directory is shared.
+static int replaceCaptureFile(const char *path, const uint8_t *pixels, size_t bytes,
+                              const PianoCameraFrameInfo *full, const PianoIspStats *ppm, int pattern)
 {
-  FILE *f = fopen(path, "wb");
-  if (!f) return -1;
-  fprintf(f, "P6\n%u %u\n255\n", w, h);
-  const size_t n = (size_t)w * h * 3;
-  const int ok = fwrite(rgb, 1, n, f) == n;
-  return fclose(f) == 0 && ok ? 0 : -1;
+  char temp[512 + sizeof(".XXXXXX")];
+  const int len = snprintf(temp, sizeof temp, "%s.XXXXXX", path);
+  if (len < 0 || (size_t)len >= sizeof temp) return -1;
+  const int fd = mkstemp(temp);
+  if (fd < 0) return -1;
+  FILE *file = fdopen(fd, "wb");
+  int rc = -1;
+  if (file) {
+    int write;
+    if (full) {
+      write = pianoStillWritePpm(file, pixels, bytes, full->width, full->height, full->stride, full->bayer, full->black, ppm,
+                                 pattern ? 0.f : pianoIspAnalogGain(full->gain, full->gainUnit));
+    } else {
+      write = (ppm && fprintf(file, "P6\n%u %u\n255\n", ppm->width, ppm->height) < 0) ||
+              fwrite(pixels, 1, bytes, file) != bytes;
+    }
+    // Keep the temporary file private until complete, then apply the caller's umask.
+    const mode_t mask = umask(077);
+    umask(mask);
+    const int ready = !write && !fflush(file) && !fchmod(fd, 0666 & ~mask);
+    const int finish = fclose(file);
+    if (ready && !finish) rc = rename(temp, path);
+  } else close(fd);
+  if (rc) unlink(temp);
+  return rc;
 }
 
 static void printThumb(const char *name, const uint8_t *rgb, uint32_t w, uint32_t h, uint32_t tw)
 {
-  if (!tw) return;
-  const uint32_t th = (uint32_t)((uint64_t)h * tw / w);
-  uint8_t *t = malloc((size_t)tw * th * 3);
+  if (!rgb || !w || !h || !tw) return;
+  const uint64_t rows = (uint64_t)h * tw / w;
+  if (!rows || rows > UINT32_MAX || rows > SIZE_MAX / 3 / tw) return;
+  const uint32_t th = (uint32_t)rows;
+  uint8_t *t = calloc((size_t)tw * th, 3);
   if (!t) return;
   pianoThumb(rgb, w, h, tw, th, t);
   static const char hex[] = "0123456789abcdef";
@@ -91,7 +117,7 @@ static void printThumb(const char *name, const uint8_t *rgb, uint32_t w, uint32_
 }
 
 static int grab(io_connect_t c, uint32_t sensor, int pattern, int ae, uint32_t target, uint32_t scale, const char *dir, uint32_t thumb,
-                int raw)
+                int raw, int fullResolution)
 {
   const char *name = sensorName(sensor);
   PianoCameraCaptureArgs a = {kPianoCameraABIVersion, sensor, (uint32_t)pattern, (uint32_t)ae, target, 30000};
@@ -126,13 +152,12 @@ static int grab(io_connect_t c, uint32_t sensor, int pattern, int ae, uint32_t t
   }
   const uint8_t *frame = (const uint8_t *)(uintptr_t)va;
   char path[512];
+  int rawResult = 0;
   if (raw) {
-    snprintf(path, sizeof path, "%s/piano-camera-%s.raw10", dir, name);
-    FILE *f = fopen(path, "wb");
-    if (f) {
-      fwrite(frame, 1, info.bytes, f);
-      fclose(f);
-    }
+    const int len = snprintf(path, sizeof path, "%s/piano-camera-%s.raw10", dir, name);
+    rawResult = len < 0 || (size_t)len >= sizeof path ||
+        replaceCaptureFile(path, frame, (size_t)info.bytes, NULL, NULL, 0);
+    if (rawResult) fprintf(stderr, "piano-camera-grab: %s: RAW10 export failed\n", name);
   }
   float *work = malloc(layout.samples * sizeof(float));
   uint8_t *rgb = malloc(layout.samples);
@@ -140,10 +165,14 @@ static int grab(io_connect_t c, uint32_t sensor, int pattern, int ae, uint32_t t
   int rc = -1;
   if (pianoIsp(frame, (size_t)info.bytes, info.width, info.height, info.stride, info.bayer, info.black, scale,
                work, layout.samples, rgb, layout.samples, &st) == 0) {
-    snprintf(path, sizeof path, "%s/piano-camera-%s.ppm", dir, name);
-    rc = writePpm(path, rgb, st.width, st.height);
-    printf("piano-camera-grab: %s isp: %ux%u (scale %u) means %.1f/%.1f/%.1f above black, white balance %.2f/%.2f, digital gain %.2f -> %s%s\n",
-           name, st.width, st.height, scale, st.mean[0], st.mean[1], st.mean[2], st.gain[0], st.gain[2], st.digital, path,
+    const int len = snprintf(path, sizeof path, "%s/piano-camera-%s.ppm", dir, name);
+    if (len >= 0 && (size_t)len < sizeof path)
+      rc = fullResolution ? replaceCaptureFile(path, frame, (size_t)info.bytes, &info, &st, pattern) :
+                            replaceCaptureFile(path, rgb, layout.samples, NULL, &st, 0);
+    printf("piano-camera-grab: %s isp: %ux%u (%s %u) means %.1f/%.1f/%.1f above black, white balance %.2f/%.2f, digital gain %.2f -> %s%s\n",
+           name, fullResolution ? info.width : st.width, fullResolution ? info.height : st.height,
+           fullResolution ? "demosaiced; metering scale" : "scale", scale,
+           st.mean[0], st.mean[1], st.mean[2], st.gain[0], st.gain[2], st.digital, path,
            rc ? " (NOT written)" : "");
     fflush(stdout);
     printThumb(name, rgb, st.width, st.height, thumb);
@@ -151,12 +180,50 @@ static int grab(io_connect_t c, uint32_t sensor, int pattern, int ae, uint32_t t
   free(work);
   free(rgb);
   IOConnectUnmapMemory64(c, kPianoCameraMemoryRaw, mach_task_self(), va);
-  return rc;
+  return rawResult ? -1 : rc;
+}
+
+static int focus(const char *arg)
+{
+  const int get = !strcmp(arg, "status");
+  unsigned long command = kPianoCameraFocusScan;
+  if (!get && strcmp(arg, "scan")) {
+    char *end;
+    errno = 0;
+    command = strtoul(arg, &end, 10);
+    if (*arg < '0' || *arg > '9' || *end || errno || command > kPianoCameraFocusMax) {
+      fprintf(stderr, "usage: piano-camera-grab --focus status|scan|DAC (0..1023)\n");
+      return 2;
+    }
+  }
+  io_connect_t c = openCamera(0);
+  if (!c) return 1;
+  const PianoCameraFocusArgs args = {kPianoCameraLiveVersion, (uint32_t)command};
+  PianoCameraFocusStatus status = {0};
+  size_t size = get ? sizeof status : 0;
+  const kern_return_t rc = IOConnectCallStructMethod(c, get ? kPianoCameraFocusGet : kPianoCameraFocusSet,
+                                                    get ? NULL : &args, get ? 0 : sizeof args, get ? &status : NULL, &size);
+  IOServiceClose(c);
+  if (rc != KERN_SUCCESS) {
+    fprintf(stderr, "piano-camera-grab: focus: %#x (requires piano-camera-rear-focus=1 and a ready rear live stream)\n", rc);
+    return 1;
+  }
+  if (get) {
+    static const char *const states[] = {"off", "initializing", "ready", "moving", "scanning", "unavailable", "failed"};
+    if (size != sizeof status || status.version != kPianoCameraLiveVersion || status.state >= sizeof states / sizeof states[0])
+      return 1;
+    printf("focus %s", states[status.state]);
+    if (status.dac <= kPianoCameraFocusMax) printf(" dac=%u", status.dac);
+    if (status.queued <= kPianoCameraFocusScan) printf(" queued=%u", status.queued);
+    putchar('\n');
+  }
+  return 0;
 }
 
 int main(int argc, char **argv)
 {
-  int pattern = 0, ae = 1, raw = 0, boot = 0;
+  if (argc == 3 && !strcmp(argv[1], "--focus")) return focus(argv[2]);
+  int pattern = 0, ae = 1, raw = 0, boot = 0, fullResolution = 0;
   uint32_t target = 0, scale = 2, thumb = 64, which = 3;   // 1 rear, 2 front, 3 both (the front first)
   const char *dir = "/private/var/tmp";
   for (int i = 1; i < argc; ++i) {
@@ -167,6 +234,7 @@ int main(int argc, char **argv)
     else if (!strcmp(a, "--pattern")) pattern = 1;
     else if (!strcmp(a, "--no-ae")) ae = 0;
     else if (!strcmp(a, "--raw")) raw = 1;
+    else if (!strcmp(a, "--full-resolution")) fullResolution = 1;
     else if (!strcmp(a, "--boot")) boot = 1;
     else if (!strcmp(a, "--target") && i + 1 < argc) target = (uint32_t)strtoul(argv[++i], NULL, 10);
     else if (!strcmp(a, "--scale") && i + 1 < argc) scale = (uint32_t)strtoul(argv[++i], NULL, 10);
@@ -174,7 +242,7 @@ int main(int argc, char **argv)
     else if (!strcmp(a, "--out") && i + 1 < argc) dir = argv[++i];
     else {
       fprintf(stderr, "usage: piano-camera-grab [front|rear|both] [--pattern] [--no-ae] [--target N] [--scale N] [--out DIR] "
-                      "[--thumb W] [--raw] | --boot\n");
+                      "[--thumb W] [--raw] [--full-resolution] | --boot | --focus status|scan|DAC\n");
       return 2;
     }
   }
@@ -190,8 +258,8 @@ int main(int argc, char **argv)
     return 1;
   }
   int failed = 0;
-  if (which & 2) failed |= grab(c, kPianoCameraFront, 0, ae, target, scale, dir, thumb, raw) != 0;
-  if (which & 1) failed |= grab(c, kPianoCameraRear, pattern, ae, target, scale, dir, thumb, raw) != 0;
+  if (which & 2) failed |= grab(c, kPianoCameraFront, 0, ae, target, scale, dir, thumb, raw, fullResolution) != 0;
+  if (which & 1) failed |= grab(c, kPianoCameraRear, pattern, ae, target, scale, dir, thumb, raw, fullResolution) != 0;
   IOServiceClose(c);
   printf("piano-camera-grab: done%s\n", failed ? " (a capture failed)" : "");
   return failed;

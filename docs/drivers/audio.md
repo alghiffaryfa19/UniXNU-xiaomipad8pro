@@ -21,6 +21,45 @@
 
 [November 26 installed checks](../results-2026-11-26.md#install) · [Support status](../STATUS.md) · [Hardware backlog](../BACKLOG-hardware.md)
 
+## Host lifecycle audit (2026-11-28)
+
+The host model used the following daily profile.
+
+```text
+piano-audio=10 piano-audio-ceiling=1 piano-audio-idle=15000 piano-audio-sleep=1
+piano-audio-mic-route=4 piano-audio-spk=3 piano-audio-gain=243 piano-audio-miplay=1
+```
+
+| Path | Finding and fix |
+| --- | --- |
+| HAL I/O and sleep | A StopIO or close from one connection could stop the other connections on the same device. A StartIO waiting for the stop could race transport shutdown. The device lock now orders per-connection I/O leases and keeps starts behind the last stop until the engine exits and the transport is stopped. PM can park running readers or wait for a reader already exiting. Wake reanchors the existing ring with a fresh seed and clears its per-epoch diagnostics. The 48 kHz host clock advances monotonically within each seed. Startup and short capture reads produce silence for the missing frames at the scheduled positions. DSP timestamps are diagnostic fields. |
+| Speaker idle and controls | A control could race another registry or selector write, and the published initial volume could disagree with an explicit boot volume. Updates and notifications are serialized and the initial value comes from the transport's boot setting. The worker rechecks demand after the amplifier unmute and checks for new PCM promptly after teardown. The daily-profile test scrubs mute and volume across 15-second idle and duplex sleep, checks all four gains, and checks that the ceiling and requested protected MIPLAY graph are restored. Idle speaker teardown leaves a running Mic's votes and map in place. |
+| Capture and abrupt client exit | Warm reopen could consume the preceding client's FIFO backlog, and DSP graph start used to reset the HAL reader's cursor. The HAL owns FIFO discards and primes on each new capture boundary. A closed HAL input stops receiving PCM while a warm graph or a tap may still run. Cancelling a capture start lets the submitted command complete before graph and VA cleanup. The noise-reduced plug-in releases a client's tap hold on removal, handles repeated StartIO and StopIO idempotently, and yields silence if I/O overlaps teardown. |
+| AudioReach recovery | The protection monitor could wait forever for a missing reply during stop. A persistent GLINK enqueue refusal could also block both paths. Enqueue and reply waits now expire separately, and the worker services timers after a bounded receive batch. A late period completion from a retired graph is ignored even when the DSP reuses the same handle and slot. An earlier recoverable timeout permits later sleep once the current resources are released. |
+| Ownership and failure | A lost MEM_MAP handle or unconfirmed UNMAP retains the affected DMA backing and prevents graph fallback from reusing it. An uncertain shared VA vote prevents microphone reacquisition. A PianoPower link or charger-domain generation change stops DSP traffic, closes delivery, and holds the amps in reset. The current client contract observes charger PDR and link health. Audio-domain-only restarts surface as GPR faults or command timeouts. A stalled drain cancels sleep within the existing eight-second budget. PianoPower owns the shared ADSP and its rail votes. PianoAudio releases the PRM resources requested by each acknowledged plan. |
+
+Movie selection is in the pinned blob. The existing extractor's `--profile Movie` output
+matched the supplied Movie blob and the staged `spk-dolby.bin` byte for byte. The
+arm64e object's embedded pin records matched all four staged files. The driver
+loads the same calibration on each clean protected restart, with gain 243
+available during protection and a 231 cap on passthrough. Existing per-boot
+fallback policy applies after a DSP refusal.
+
+## Fix-image gate
+
+**HOLD under OWNER-1037.** Host validation covers the source, simulated DSP
+transport, generated objects, and firmware pins. A future attended RAM session
+must qualify actual idle power-down and timer wake during playback, capture, and
+duplex operation, with mute and volume changes before and after wake. Check
+QuickTime and Voice Memos through start, abrupt exit, and reopen, then compare
+acoustic output, microphone continuity, all four amp readbacks, Movie graph
+restoration, and DSP clock and map release. Hardware acceptance and deployment
+are pending owner authorization.
+
+- The PianoAudio runner uses ASan, UBSan and `-Wall -Wextra -Werror` for all suites, including the capture FIFO and duplex timing replays, threaded GLINK stress, and FAT32 preset load.
+- The arm64e build uses the 27.3 native kernel for import resolution and the 27.3 mac17j collection base for the IOAudio2Family vtable and superclass check.
+- Host integration checks cover the signed arm64e PianoMicNS bundle, noise-reduced plug-in I/O and lifecycle stress, control capture and microphone boundary helpers, and the shared firmware loader and calibration extractors.
+
 ## Historical audio bring-up
 
 The level ladder, DSP and amplifier notes, and later experiments below record the test state at the time of each run.

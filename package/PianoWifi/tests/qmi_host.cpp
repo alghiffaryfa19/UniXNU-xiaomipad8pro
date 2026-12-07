@@ -41,6 +41,7 @@
 //             with its read-backs, and each refusal (no free bank, a masked group, a 32-bit output size).
 // Keep the object path based on the executable path so self-tests.py relocates both into its temporary directory.
 //   cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -c ../WifiQrtr.c -o /tmp/qmi_host.o && c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. qmi_host.cpp /tmp/qmi_host.o -o /tmp/qmi_host && /tmp/qmi_host
+#include "WifiCal.h"
 #include "WifiChannels.h"
 #include "WifiQmi.h"
 #include "WifiRddm.h"
@@ -373,6 +374,10 @@ struct Firmware {
   uint32_t mode = 0xffffffffu;
   bool iniSeen = false, cfgSeen = false, ready = false, memReadySent = false;
   bool refuseBoard = false, refuseHostCap = false, answerPhyCap = true, refuseQdss = false, ignoreQdss = false;
+  // the cold-boot calibration and the soft off (WifiCal.h): the modes asked for in order, the host capability's cal_done
+  std::vector<uint32_t> modes;
+  uint8_t expectCalDone = 0, hostCapCalDone = 0xff;
+  bool refuseCal = false, calSilent = false, earlyCalDone = false, ignoreCalMode = false, ignoreOff = false, refuseOff = false;
   uint32_t lastFileId = 0;
   uint8_t boardType = 0xff;            // the kind the board file's segments carried
   bool wrongTransaction = false, earlyMemReady = false, earlyMemRequest = false, earlyFwReady = false;
@@ -563,7 +568,8 @@ struct Firmware {
       CHECK(qmiReadU8(m, 0x14, &bdf) && bdf == 1);
       CHECK(qmiReadU8(m, 0x16, &m3) && m3 == 1);
       CHECK(qmiReadU8(m, 0x17, &m3cache) && m3cache == 1);
-      CHECK(qmiReadU8(m, 0x1a, &calDone) && calDone == 0);
+      CHECK(qmiReadU8(m, 0x1a, &calDone) && calDone == expectCalDone);
+      hostCapCalDone = calDone;
       CHECK(qmiReadU8(m, 0x1c, &memMode) && memMode == kWlfwMemCfgModeDefault);
       CHECK(qmiReadU64(m, 0x27, &features) && features == kWlfwFeatureList);
       if (refuseHostCap) {
@@ -761,8 +767,33 @@ struct Firmware {
     }
     case kWlfwWlanMode: {
       uint8_t debug = 1;
-      CHECK(qmiReadU32(m, 0x01, &mode) && mode == kFirmwareModeNormal);
+      uint32_t asked = 0xffffffffu;
+      CHECK(qmiReadU32(m, 0x01, &asked));
       CHECK(qmiReadU8(m, 0x10, &debug) && debug == 0);
+      modes.push_back(asked);
+      if (asked == kFirmwareModeCalibration) {   // the calibration: straight after the ready indication, nothing configured
+        CHECK(!cfgSeen && !iniSeen);
+        if (ignoreCalMode) return;
+        if (refuseCal) {
+          respond(m.transaction, m.message, 1, 0x2a);
+          return;
+        }
+        if (earlyCalDone) {
+          indicate(kWlfwCalDoneInd);
+          respond(m.transaction, m.message, kQmiResultSuccess, 0);
+          return;
+        }
+        respond(m.transaction, m.message, kQmiResultSuccess, 0);
+        if (!calSilent) indicate(kWlfwCalDoneInd);
+        return;
+      }
+      if (asked == kFirmwareModeOff) {
+        if (ignoreOff) return;
+        respond(m.transaction, m.message, refuseOff ? 1 : kQmiResultSuccess, refuseOff ? 0x31 : 0);
+        return;
+      }
+      mode = asked;
+      CHECK(mode == kFirmwareModeNormal);
       respond(m.transaction, m.message, kQmiResultSuccess, 0);
       ready = true;
       return;
@@ -855,6 +886,17 @@ struct Host {
     if (!p) return 0;
     if (va) *va = p;
     return bus;
+  }
+  // The calibration database's region as PianoWifi's wlfwRegion answers it (WifiCal.h): kept when this pass is a calibrated one.
+  WifiCalDb calDb;
+  unsigned regionCalls = 0;
+  static uint64_t region(void *ctx, uint32_t type, uint32_t bytes, uint8_t **va)
+  {
+    Host &h = *static_cast<Host *>(ctx);
+    ++h.regionCalls;
+    if (type != kMemCaldb) return memory(ctx, bytes, va);
+    const uint64_t bus = wifiCalDbRegion(h.calDb, h.arena, bytes, h.client.cal == kCalPassCalibrated, va);
+    return bus ? bus : memory(ctx, bytes, va);
   }
   static void step(void *ctx, int step, const char *)
   {
@@ -965,7 +1007,9 @@ struct Host {
     for (unsigned i = 0; i < turns; ++i) {
       const unsigned before = device.doorbells + side->events;
       turn();
-      if (client.step == kWlfwStepDone || client.step == kWlfwStepStopped) return client.step;
+      if (client.step == kWlfwStepDone || client.step == kWlfwStepStopped || client.step == kWlfwStepCalDone ||
+          client.step == kWlfwStepOff)
+        return client.step;
       if (device.doorbells + side->events == before && device.toHost.empty()) return client.step;
     }
     return client.step;
@@ -1685,6 +1729,250 @@ static void testClientFaults()
   }
 }
 
+// ============================================================== the cold-boot calibration and the soft off (WifiCal.h)
+static WlfwIo ioWithRegion(Host &h)
+{
+  WlfwIo io = ioOf(h);
+  io.region = &Host::region;
+  return io;
+}
+static unsigned countUnexpected(const Host &h)
+{
+  unsigned n = 0;
+  for (const WlfwEvent &e : h.events) n += e.kind == kWlfwEventUnexpected;
+  return n;
+}
+
+static void testCalibration()
+{
+  {   // piano-wifi-cal=1, the first pass: mode 7 straight after the ready indication, the done indication, mode OFF, the pass end
+    Host h;
+    h.bring();
+    CHECK(wlfwStart(h.client, ioWithRegion(h), 1, 0, kCalPassCalibrate));
+    CHECK(h.run(128) == kWlfwStepCalDone);
+    CHECK(wlfwCalEnded(h.client) && !wlfwFinished(h.client) && h.client.error == kWlfwErrNone);
+    CHECK(h.firmware.hostCapCalDone == 0);
+    CHECK(h.firmware.modes == std::vector<uint32_t>({kFirmwareModeCalibration, kFirmwareModeOff}));
+    CHECK(!h.firmware.iniSeen && !h.firmware.cfgSeen && !h.firmware.ready);   // nothing of the mission mode on this pass
+    CHECK(h.client.calAccepted && h.client.calIndicated && h.client.calOffAnswered && !h.client.calOffRefused);
+    CHECK(!h.client.calRefused && !h.client.calGivenUp && h.client.unexpected == 0 && countUnexpected(h) == 0);
+    CHECK(h.client.requests == h.client.responses);
+    // the calibration database's region: carved from the window's top, inside the window, nothing else allocated above it
+    CHECK(h.calDb.carves == 1 && h.calDb.bytes == (64u << 10));
+    CHECK(h.calDb.bus + h.calDb.bytes <= kBusBase + kWindowBytes && h.calDb.bus >= kBusBase + (kWindowBytes - (128u << 10)));
+    CHECK(h.arena.bytes == uint32_t(h.calDb.bus - kBusBase));
+    bool found = false;
+    for (unsigned i = 0; i < h.client.regionCount; ++i)
+      if (h.client.regions[i].type == kMemCaldb) found = h.client.regions[i].address == h.calDb.bus;
+    CHECK(found);
+    // the pass's outcome: a restart with cal_done 1 follows, every later pass is a calibrated one
+    WifiCalState st;
+    wifiCalInit(st, 1);
+    CHECK(wifiCalPassMode(st) == kCalPassCalibrate);
+    CHECK(wifiCalAfterExchange(st, h.client, true) && st.outcome == kCalDone && st.restarts == 1);
+    CHECK(wifiCalPassMode(st) == kCalPassCalibrated);
+    CHECK(!wifiCalAfterExchange(st, h.client, false) && st.outcome == kCalDone);
+  }
+  {   // the restart's pass: cal_done 1 in the host capability, the normal mission mode, no mode 7
+    Host h;
+    h.bring();
+    h.firmware.expectCalDone = 1;
+    CHECK(wlfwStart(h.client, ioWithRegion(h), 1, 0, kCalPassCalibrated));
+    CHECK(h.run(128) == kWlfwStepDone);
+    CHECK(h.firmware.hostCapCalDone == 1 && h.firmware.modes == std::vector<uint32_t>({kFirmwareModeNormal}));
+    CHECK(h.firmware.iniSeen && h.firmware.cfgSeen && h.firmware.ready && h.client.error == kWlfwErrNone);
+  }
+  {   // the done indication before the answer to mode 7: kept, the OFF follows the answer
+    Host h;
+    h.bring();
+    h.firmware.earlyCalDone = true;
+    CHECK(wlfwStart(h.client, ioWithRegion(h), 1, 0, kCalPassCalibrate));
+    CHECK(h.run(128) == kWlfwStepCalDone);
+    CHECK(h.client.calIndicated && !h.client.pendingCalDone && h.client.unexpected == 0);
+    CHECK(h.firmware.modes == std::vector<uint32_t>({kFirmwareModeCalibration, kFirmwareModeOff}));
+  }
+  {   // mode 7 refused: today's exchange goes on in the same pass (options, configuration, mode 0), no restart
+    Host h;
+    h.bring();
+    h.firmware.refuseCal = true;
+    CHECK(wlfwStart(h.client, ioWithRegion(h), 1, 0, kCalPassCalibrate));
+    CHECK(h.run(128) == kWlfwStepDone);
+    CHECK(h.client.calRefused && h.client.calResult == 1 && h.client.calError == 0x2a && !h.client.calIndicated);
+    CHECK(h.firmware.modes == std::vector<uint32_t>({kFirmwareModeCalibration, kFirmwareModeNormal}));
+    CHECK(h.firmware.cfgSeen && h.firmware.ready);
+    WifiCalState st;
+    wifiCalInit(st, 1);
+    CHECK(!wifiCalAfterExchange(st, h.client, wlfwCalEnded(h.client)) && st.outcome == kCalRefused);
+    CHECK(wifiCalPassMode(st) == kCalPassNone);   // never asked again this boot
+  }
+  {   // no done indication: the owner's deadline ends the pass without it, the restart runs today's exchange
+    Host h;
+    h.bring();
+    h.firmware.calSilent = true;
+    CHECK(wlfwStart(h.client, ioWithRegion(h), 1, 0, kCalPassCalibrate));
+    CHECK(h.run(128) == kWlfwStepCalWait);
+    CHECK(!wlfwQdssGiveUp(h.client));
+    CHECK(wlfwCalGiveUp(h.client) && h.client.step == kWlfwStepCalDone && h.client.calGivenUp && !h.client.calIndicated);
+    CHECK(h.firmware.modes == std::vector<uint32_t>({kFirmwareModeCalibration}));   // no OFF without a calibration
+    CHECK(wlfwTimedOut(h.client) == kWlfwStepCalDone);                               // the end stays the end
+    WifiCalState st;
+    wifiCalInit(st, 1);
+    CHECK(wifiCalAfterExchange(st, h.client, true) && st.outcome == kCalTimedOut);
+    CHECK(wifiCalPassMode(st) == kCalPassNone);
+  }
+  {   // no answer to mode 7 at all: the same end (the deadline in the calibration's first step)
+    Host h;
+    h.bring();
+    h.firmware.ignoreCalMode = true;
+    CHECK(wlfwStart(h.client, ioWithRegion(h), 1, 0, kCalPassCalibrate));
+    CHECK(h.run(128) == kWlfwStepCalMode && h.client.waiting);
+    CHECK(wlfwCalGiveUp(h.client) && h.client.timedOutWaiting && !h.client.calAccepted && wlfwCalEnded(h.client));
+  }
+  {   // the OFF unanswered after the calibration: the pass ends all the same, with the calibration in it
+    Host h;
+    h.bring();
+    h.firmware.ignoreOff = true;
+    CHECK(wlfwStart(h.client, ioWithRegion(h), 1, 0, kCalPassCalibrate));
+    CHECK(h.run(128) == kWlfwStepCalOff);
+    CHECK(wlfwCalGiveUp(h.client) && h.client.calIndicated && !h.client.calOffAnswered);
+    WifiCalState st;
+    wifiCalInit(st, 1);
+    CHECK(wifiCalAfterExchange(st, h.client, wlfwCalEnded(h.client)) && st.outcome == kCalDone);
+  }
+  {   // the OFF refused: noted, the pass ends with the calibration
+    Host h;
+    h.bring();
+    h.firmware.refuseOff = true;
+    CHECK(wlfwStart(h.client, ioWithRegion(h), 1, 0, kCalPassCalibrate));
+    CHECK(h.run(128) == kWlfwStepCalDone && h.client.calOffAnswered && h.client.calOffRefused && h.client.calIndicated);
+  }
+  {   // default (piano-wifi-cal absent): today's exchange byte for byte: cal_done 0, mode 0 only, the give-up is not taken, and a
+      // stray done indication is counted and never acted on
+    Host h;
+    h.bring();
+    CHECK(wlfwStart(h.client, ioOf(h), 1, 0));
+    CHECK(h.client.cal == kCalPassNone);
+    for (unsigned i = 0; i < 200 && h.client.step != kWlfwStepRegdb && h.client.step != kWlfwStepDone; ++i) h.turn();
+    CHECK(h.client.step == kWlfwStepRegdb);
+    h.firmware.indicate(kWlfwCalDoneInd);
+    CHECK(h.run(128) == kWlfwStepDone);
+    CHECK(h.firmware.hostCapCalDone == 0 && h.firmware.modes == std::vector<uint32_t>({kFirmwareModeNormal}));
+    CHECK(!h.client.calIndicated && !h.client.pendingCalDone && h.client.unexpected == 1 && countUnexpected(h) == 1);
+    CHECK(!wlfwCalGiveUp(h.client) && !wlfwCalEnded(h.client));
+    WifiCalState st;
+    wifiCalInit(st, 0);
+    CHECK(st.outcome == kCalNotAsked && wifiCalPassMode(st) == kCalPassNone);
+    CHECK(!wifiCalAfterExchange(st, h.client, false) && st.outcome == kCalNotAsked);
+    wifiCalInit(st, 2);   // only 1 asks for it
+    CHECK(wifiCalPassMode(st) == kCalPassNone);
+    // an out-of-range pass mode is none
+    Host g;
+    g.bring();
+    CHECK(wlfwStart(g.client, ioOf(g), 1, 0, 9) && g.client.cal == kCalPassNone);
+  }
+  {   // a calibration pass a stop interrupted before its end leaves the calibration pending for the next pass
+    Host h;
+    h.bring();
+    h.firmware.calSilent = true;
+    CHECK(wlfwStart(h.client, ioWithRegion(h), 1, 0, kCalPassCalibrate));
+    CHECK(h.run(128) == kWlfwStepCalWait);
+    CHECK(wlfwTimedOut(h.client) == kWlfwStepStopped);
+    WifiCalState st;
+    wifiCalInit(st, 1);
+    CHECK(!wifiCalAfterExchange(st, h.client, wlfwCalEnded(h.client)) && st.outcome == kCalPending);
+    CHECK(wifiCalPassMode(st) == kCalPassCalibrate);
+  }
+}
+
+// The calibration database's region across a restart: the arena's allocations start again from the window's start (ladderReset),
+// the carved region keeps its address, zeroed until a calibration is in it, untouched afterwards.
+static void testCalDbRegion()
+{
+  std::vector<uint8_t> window(4u << 20, 0xee);
+  Arena a;
+  arenaInit(a, window.data(), 0x40000000, uint32_t(window.size()));
+  uint64_t bus = 0;
+  CHECK(arenaAlloc(a, 1u << 20, &bus) && bus == 0x40000000);
+  WifiCalDb db;
+  uint8_t *va = nullptr;
+  const uint64_t at = wifiCalDbRegion(db, a, 256u << 10, false, &va);
+  CHECK(at == 0x40000000 + (4u << 20) - (256u << 10) && va == window.data() + (at - 0x40000000));
+  CHECK(a.bytes == uint32_t(at - 0x40000000) && db.carves == 1);
+  bool zero = true;
+  for (uint32_t i = 0; i < (256u << 10); ++i) zero = zero && va[i] == 0;
+  CHECK(zero);
+  std::memset(va, 0x5a, 256u << 10);   // the firmware's calibration
+  // the restart: the window's allocations from its start again, up to its (shrunk) end, never into the region
+  a.used = 0;
+  a.allocations = 0;
+  uint64_t last = 0, b = 0;
+  while (arenaAlloc(a, 64u << 10, &b)) last = b;
+  CHECK(last + (64u << 10) <= at && a.failures >= 1);
+  CHECK(va[0] == 0x5a && va[(256u << 10) - 1] == 0x5a);   // arenaAlloc zeroes only what it hands out
+  // a calibrated pass: the same address, the contents kept
+  uint8_t *again = nullptr;
+  CHECK(wifiCalDbRegion(db, a, 256u << 10, true, &again) == at && again == va && va[100] == 0x5a && db.kept == 1);
+  CHECK(wifiCalDbRegion(db, a, 128u << 10, true, &again) == at && db.reuses == 2);   // smaller: the same region
+  // a pass without a calibration in it: the same address, zeroed
+  CHECK(wifiCalDbRegion(db, a, 256u << 10, false, &again) == at && va[100] == 0 && va[(256u << 10) - 1] == 0 && db.zeroed == 1);
+  // larger than carved: refused (the owner answers from the window's start)
+  CHECK(wifiCalDbRegion(db, a, 512u << 10, true, &again) == 0 && db.refused == 1);
+  CHECK(wifiCalDbRegion(db, a, 0, true, &again) == 0);
+  // a carve that would reach what is allocated already is refused
+  Arena full;
+  arenaInit(full, window.data(), 0x40000000, 1u << 20);
+  CHECK(arenaAlloc(full, 1000u << 10, &bus));
+  WifiCalDb db2;
+  CHECK(wifiCalDbRegion(db2, full, 256u << 10, false, &va) == 0 && db2.refused == 1 && full.bytes == (1u << 20));
+  // the carve's alignment is arenaAlloc's (the size's power of two)
+  Arena odd;
+  arenaInit(odd, window.data(), 0x40000000, (1u << 20) + 4096);
+  CHECK(arenaCarveTail(odd, 100000, &bus) && (bus & (131072 - 1)) == 0 && bus + 100000 <= 0x40000000 + (1u << 20) + 4096);
+}
+
+static void testSoftOff()
+{
+  // the argument: 1 and 2 only
+  CHECK(wifiSoftOffArg(0) == kSoftOffNone && wifiSoftOffArg(1) == kSoftOffModeOff && wifiSoftOffArg(2) == kSoftOffMission);
+  CHECK(wifiSoftOffArg(3) == kSoftOffNone && wifiSoftOffArg(0xffffffffu) == kSoftOffNone);
+  // the action: default off is today's hard off; a sleep or shutdown, a dead chip or a chip not held take the hard off too
+  CHECK(wifiSoftOffAction(0, true, false, false) == kSoftOffNone);
+  CHECK(wifiSoftOffAction(1, true, false, false) == kSoftOffModeOff && wifiSoftOffAction(2, true, false, false) == kSoftOffMission);
+  CHECK(wifiSoftOffAction(1, false, false, false) == kSoftOffNone && wifiSoftOffAction(1, true, true, false) == kSoftOffNone);
+  CHECK(wifiSoftOffAction(2, true, false, true) == kSoftOffNone);
+  {   // the mode OFF on a finished exchange's link: answered, the client ends OFF; nothing more is taken after it
+    Host h;
+    h.bring();
+    CHECK(!wlfwModeOff(h.client));                         // not before the exchange is done
+    CHECK(wlfwStart(h.client, ioOf(h), 1, 0));
+    CHECK(!wlfwModeOff(h.client) && h.client.step != kWlfwStepModeOff);
+    CHECK(h.run(128) == kWlfwStepDone);
+    const unsigned before = h.client.requests;
+    CHECK(wlfwModeOff(h.client) && h.client.step == kWlfwStepModeOff && h.client.waiting);
+    CHECK(h.run(32) == kWlfwStepOff && h.client.offAnswered && !h.client.offRefused && h.client.requests == before + 1);
+    CHECK(h.firmware.modes == std::vector<uint32_t>({kFirmwareModeNormal, kFirmwareModeOff}));
+    CHECK(!wlfwModeOff(h.client) && wlfwTimedOut(h.client) == kWlfwStepOff);   // once
+  }
+  {   // refused: noted with its codes
+    Host h;
+    h.bring();
+    h.firmware.refuseOff = true;
+    CHECK(wlfwStart(h.client, ioOf(h), 1, 0));
+    CHECK(h.run(128) == kWlfwStepDone && wlfwModeOff(h.client));
+    CHECK(h.run(32) == kWlfwStepOff && h.client.offAnswered && h.client.offRefused && h.client.offResult == 1 &&
+          h.client.offError == 0x31);
+  }
+  {   // unanswered: the owner's deadline ends it
+    Host h;
+    h.bring();
+    h.firmware.ignoreOff = true;
+    CHECK(wlfwStart(h.client, ioOf(h), 1, 0));
+    CHECK(h.run(128) == kWlfwStepDone && wlfwModeOff(h.client));
+    CHECK(h.run(32) == kWlfwStepModeOff && wlfwModeOffGiveUp(h.client) && h.client.step == kWlfwStepOff);
+    CHECK(!h.client.offAnswered && !h.client.waiting);
+  }
+}
+
 static void testShadowList()
 {
   uint32_t list[kShadowRegisters] = {};
@@ -2129,6 +2417,9 @@ int main()
   testClientGate();
   testClientFaults();
   testFlowControl();
+  testCalibration();
+  testCalDbRegion();
+  testSoftOff();
   testShadowList();
   testWindow();
   testDmaPhysicalRun();

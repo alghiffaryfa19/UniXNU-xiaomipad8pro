@@ -5,7 +5,10 @@
 # tooling/pool/pool-device.sh itself (preflight, create, extract, verify for os and systemos, fstab, undo) against a stand-in for the
 # owner's Data container (a fresh APFS container in a sparse image, its own "Data" volume) with both pinned images attached read-only
 # as the "old windows" (the window hash checks run for real). Negative checks: a changed byte and a removed extended attribute make
-# verify FAIL; a second create and fstab are no-ops; undo removes only the tool's volumes and gives fstab back.
+# verify FAIL; a second create and fstab are no-ops; undo removes only the tool's volumes and gives fstab back. The SystemOS inode
+# floor on real APFS: ino-advance refuses a subfolder of the new volume; every SystemOS-copy entry has st_ino > os_max_ino (and
+# above the floor); the gate holds again after both copies are extracted a second time. Needs root (an attended sudo run): the
+# mock-tablet cases of the floor and the gate run without it in test-pool-device.sh.
 #
 #   sudo fidelity-proof.sh [OUT]       (default out/pool/proof)
 # Set POOL_OS_IMAGE and POOL_SYSTEMOS_IMAGE to the input images.
@@ -39,7 +42,9 @@ archive() {   # VOL IMG SHA: OUT dir
 }
 archive os "$OS_IMG" "$OS_SHA"
 archive systemos "$SYS_IMG" "$SYS_SHA"
-cp -c "$D/out/pool/pool-manifest" "$WORK/"
+[ -x "$D/out/pool/ino-advance" ] && [ ! "$D/tooling/pool/ino-advance.c" -nt "$D/out/pool/ino-advance" ] ||
+    bash "$D/tooling/pool/build-pool-manifest.sh" >> "$LOG" 2>&1 || { say 'build-pool-manifest.sh failed'; exit 1; }
+cp -c "$D/out/pool/pool-manifest" "$D/out/pool/ino-advance" "$WORK/"
 printf '#!/bin/sh\necho 27.3\n' > "$WORK/fake-sw_vers"; chmod 755 "$WORK/fake-sw_vers"
 SP=$WORK/data-standin.sparseimage
 hdiutil create -size 40g -type SPARSE -fs APFS -volname Data "$SP" > /dev/null 2>&1
@@ -68,7 +73,15 @@ for v in os systemos; do
     t1=$(date +%s); run verify $v; must $? "verify $v: the copy = the archive volume ($(( $(date +%s) - t1 )) s)"
     grep -E '^(EQUAL|DIFFERENT)' "$WORK/$v-verify.txt" | tee -a "$LOG"
 done
-grep -E '_(inline_uncompressed|restricted_settable|window_read_seconds|extract_seconds|volume_uuid)=' "$WORK/state.env" | sed 's/^/  state: /' | tee -a "$LOG"
+grep -E '_(inline_uncompressed|restricted_settable|window_read_seconds|extract_seconds|volume_uuid|max_ino|min_ino|ino_floor|ino_advanced)=' \
+    "$WORK/state.env" | sed 's/^/  state: /' | tee -a "$LOG"
+st() { sed -n "s/^$1=//p" "$WORK/state.env" | tail -1; }
+inodes_ok() {   # the SystemOS copy's lowest inode above the System copy's highest and above the floor
+    [[ "$(st os_max_ino)" =~ ^[0-9]+$ ]] && [[ "$(st systemos_min_ino)" =~ ^[0-9]+$ ]] && [[ "$(st systemos_ino_floor)" =~ ^[0-9]+$ ]] &&
+        [ "$(st systemos_min_ino)" -gt "$(st os_max_ino)" ] && [ "$(st systemos_min_ino)" -gt "$(st systemos_ino_floor)" ] &&
+        [ "$(st systemos_ino_floor)" -ge $(( $(st os_max_ino) + 250000 )) ] && [ "$(st systemos_ino_floor)" -ge 2000000 ]
+}
+inodes_ok; check $? "the inodes disjoint: SystemOS lowest $(st systemos_min_ino) > floor $(st systemos_ino_floor) > System highest $(st os_max_ino)"
 for v in os systemos; do
     u=$(sed -n "s/^${v}_volume_uuid=//p" "$WORK/state.env")
     diskutil info "$u" | grep -E 'Volume Name|Volume Used Space|Role' | sed "s/^/  $v copy: /" | tee -a "$LOG"
@@ -79,6 +92,11 @@ run fstab; check $? 'fstab again: a no-op'
 [ "$(grep -c 'none apfs ro,noauto$' "$POOL_FSTAB")" = 4 ] && grep -q '^LABEL=Something' "$POOL_FSTAB"; check $? 'fstab: four noauto lines, the owner line kept'
 # negatives: one changed byte (os), one removed extended attribute (systemos): verify must refuse
 odisk=$(sed -n 's/^os_volume_disk=//p' "$WORK/state.env"); sdisk=$(sed -n 's/^systemos_volume_disk=//p' "$WORK/state.env")
+mkdir -p "$WORK/mnt"; mount -t apfs -o nobrowse "/dev/$sdisk" "$WORK/mnt"
+"$WORK/ino-advance" "$WORK/mnt/System" 100 "/dev/$sdisk" >> "$LOG" 2>&1; [ $? = 1 ]; r1=$?
+"$WORK/ino-advance" "$WORK/mnt" 100 "/dev/$odisk" >> "$LOG" 2>&1; [ $? = 1 ]; r2=$?
+umount "$WORK/mnt"
+[ $r1 = 0 ] && [ $r2 = 0 ]; check $? 'ino-advance refuses a subfolder of the SystemOS copy and another device'
 mkdir -p "$WORK/mnt"; mount -t apfs -o nobrowse "/dev/$odisk" "$WORK/mnt"
 # a file SIP lets root change (no SF_RESTRICTED; most of the OS volume has it) and the change itself checked first
 f=$(cd "$WORK/mnt" && find usr/share -type f -size +10k ! -flags +compressed ! -flags +restricted 2>/dev/null | head -1)
@@ -96,6 +114,7 @@ umount "$WORK/mnt"
 run verify systemos; [ $? != 0 ] && grep -q 'xattrs' "$WORK/systemos-verify.txt"; check $? "verify systemos refuses a removed extended attribute ($x)"
 run extract os; run verify os; check $? 'os: extract + verify again: repaired, equal'
 run extract systemos; run verify systemos; check $? 'systemos: extract + verify again: repaired, equal'
+inodes_ok; check $? "the inodes still disjoint after both were extracted again ($(st systemos_min_ino) > $(st os_max_ino))"
 uo=$(sed -n 's/^os_volume_uuid=//p' "$WORK/state.env")
 POOL_TEST_ROOT_SYSTEMOS=$(sed -n 's/^systemos_volume_uuid=//p' "$WORK/state.env") bash "$P" undo "$WORK" >> "$LOG" 2>&1; [ $? != 0 ]
 check $? 'undo refused while / runs on a copy'

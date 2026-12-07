@@ -646,28 +646,39 @@ struct PortResetResult {
 template <class Hal> PortResetResult portReset(Hal &h, const Xhci &x, unsigned port, uint32_t timeoutMs = 500)
 {
   PortResetResult r;
-  r.before = h.rd(portscAt(x, port));
-  if (!(r.before & kPortCcs)) {
-    r.why = "nothing connected";
-    return r;
-  }
-  if (portMajor(x, port) != 2) {
+  if (!x.sane || !port || port > x.maxPorts || portMajor(x, port) != 2) {
     r.why = "not a USB 2 port";
     return r;
   }
-  h.wr(portscAt(x, port), portNeutral(r.before) | kPortPr);
+  r.before = h.rd(portscAt(x, port));
+  if (r.before == ~0u || !(r.before & kPortCcs)) {
+    r.why = "nothing connected";
+    return r;
+  }
+  if ((r.before & (kPortPr | kPortWpr | kPortOvercurrent)) || (x.ppc && !(r.before & kPortPp))) {
+    r.why = "port busy, overcurrent or unpowered";
+    return r;
+  }
+  // Clear a previous PRC with the request so only this reset can complete it.
+  h.wr(portscAt(x, port), portNeutral(r.before) | kPortPr | (r.before & kPortPrc));
   for (;;) {
     r.after = h.rd(portscAt(x, port));
+    if (r.after == ~0u || !(r.after & kPortCcs) || (r.after & kPortOvercurrent)) {
+      r.why = "port lost or faulted during reset";
+      return r;
+    }
     if ((r.after & kPortPrc) && !(r.after & kPortPr)) break;
     if (r.waitedMs >= timeoutMs) {
       r.why = "no port reset change within the timeout";
       return r;
     }
-    h.sleepMs(10);
-    r.waitedMs += 10;
+    const uint32_t remaining = timeoutMs - r.waitedMs;
+    const uint32_t delay = remaining < 10 ? remaining : 10;
+    h.sleepMs(delay);
+    r.waitedMs += delay;
   }
   portAck(h, x, port, r.after);
-  if (!(r.after & kPortPed)) r.why = "the port is not enabled after the reset";
+  if (!(r.after & kPortPed) || !portSpeed(r.after)) r.why = "the port is not enabled at a valid speed after reset";
   else r.ok = true;
   return r;
 }
@@ -682,32 +693,63 @@ template <class Hal> StopResult xhciStop(Hal &h, const Xhci &x)
 {
   StopResult s;
   const XhciAt at = xhciAt(x);
-  if (!h.glueClocked()) {
-    s.why = "the core is not powered/clocked";
+  const auto waitClocked = [&h, &s, at](uint64_t reg, uint32_t mask, uint32_t bits, uint32_t timeoutUs, uint32_t stepUs) {
+    for (uint32_t elapsed = 0; h.glueClocked(); elapsed += stepUs) {
+      const uint32_t value = h.rd(reg);
+      if (reg == at.op + kOpUsbSts) s.usbsts = value;
+      if (value != UINT32_MAX && (value & mask) == bits) return true;
+      if (elapsed >= timeoutUs) break;
+      if (stepUs >= 1000) h.sleepMs(stepUs / 1000);
+      else h.delayUs(stepUs);
+    }
+    return false;
+  };
+  if (!x.sane || !h.glueClocked()) {
+    s.why = "xHCI capability or clock state unavailable";
     return s;
   }
-  if (!waitBits(h, at.op + kOpUsbSts, kUsbStsCnr, 0, 1000000, 1000, nullptr)) {
-    s.why = "USBSTS.CNR stays set before stop";
-    s.usbsts = h.rd(at.op + kOpUsbSts);
+  if (!waitClocked(at.op + kOpUsbSts, kUsbStsCnr, 0, 1000000, 1000)) {
+    s.why = "USBSTS.CNR or clocks unconfirmed before stop";
     return s;
   }
-  h.wr(at.op + kOpUsbCmd, h.rd(at.op + kOpUsbCmd) & ~(kUsbCmdRun | kUsbCmdInte));
-  if (!waitBits(h, at.op + kOpUsbSts, kUsbStsHalted | kUsbStsCnr, kUsbStsHalted, 100000, 100, nullptr)) {
+  const uint32_t command = h.rd(at.op + kOpUsbCmd);
+  if (command == UINT32_MAX || !h.glueClocked()) {
+    s.why = "USBCMD or clocks unconfirmed before stop";
+    return s;
+  }
+  h.wr(at.op + kOpUsbCmd, command & ~(kUsbCmdRun | kUsbCmdInte));
+  if (!waitClocked(at.op + kOpUsbSts, kUsbStsHalted | kUsbStsCnr, kUsbStsHalted, 100000, 100)) {
     s.why = "the controller does not halt within 100 ms";
-    s.usbsts = h.rd(at.op + kOpUsbSts);
+    return s;
+  }
+  if (!h.glueClocked() || (h.rd(at.op + kOpUsbCmd) & kUsbCmdRun)) {
+    s.why = "clocks or halted RUN state unconfirmed before HCRST";
     return s;
   }
   h.wr(at.op + kOpUsbCmd, kUsbCmdHcrst);
   h.delayUs(1000);
-  if (!waitBits(h, at.op + kOpUsbCmd, kUsbCmdHcrst | kUsbCmdRun, 0, 1000000, 1000, nullptr)) {
+  if (!waitClocked(at.op + kOpUsbCmd, kUsbCmdHcrst | kUsbCmdRun, 0, 1000000, 1000)) {
     s.why = "USBCMD.HCRST or RUN does not clear within 1 s";
-    s.usbsts = h.rd(at.op + kOpUsbSts);
     return s;
   }
-  const bool halted = waitBits(h, at.op + kOpUsbSts, kUsbStsHalted | kUsbStsCnr, kUsbStsHalted, 1000000, 1000, nullptr);
+  const bool halted = waitClocked(at.op + kOpUsbSts, kUsbStsHalted | kUsbStsCnr, kUsbStsHalted, 1000000, 1000);
+  if (!halted || !h.glueClocked()) {
+    s.why = "USBSTS does not read halted and ready after HCRST";
+    return s;
+  }
   s.usbsts = h.rd(at.op + kOpUsbSts);
-  s.ok = halted && (s.usbsts & (kUsbStsHalted | kUsbStsCnr)) == kUsbStsHalted;
-  if (!s.ok) s.why = "USBSTS does not read halted and ready after HCRST";
+  s.ok = (s.usbsts & (kUsbStsHalted | kUsbStsCnr)) == kUsbStsHalted;
+  if (!s.ok) {
+    s.why = "USBSTS does not read halted and ready after HCRST";
+    return s;
+  }
+  // CRCR's address reads as zero. Check its running bit and the readable DMA pointers.
+  const uint64_t ir = at.rt + kRtIr0;
+  s.ok = h.glueClocked() && !(h.rd(at.op + kOpConfig) & 0xffu) && !(h.rd(ir + kIrIman) & kImanIe) &&
+         !(h.rd(ir + kIrErstsz) & 0xffffu) && !(h.rd(at.op + kOpCrcr) & kCrcrCrr) &&
+         !(rd64(h, at.op + kOpDcbaap) & ~0x3full) && !(rd64(h, ir + kIrErstba) & ~0x3full) &&
+         !(rd64(h, ir + kIrErdp) & ~0xfull);
+  if (!s.ok) s.why = "xHCI DMA registers did not reset";
   return s;
 }
 

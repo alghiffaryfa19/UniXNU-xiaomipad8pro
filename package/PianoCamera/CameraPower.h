@@ -52,6 +52,7 @@ struct VrmCmd {
 
 struct PowerOptions {
   bool rearCci = true;       // piano-camera-rear-bus=0 (default): CCI0; 1: software I2C on gpio115/116
+  bool rearFocus = false;    // opt-in live rear session owns the shared VAF/VIO sequence
   bool mclk24 = false;       // piano-camera-mclk24=1: the rear's MCLK at 24 MHz from the MCLK controller's PLL0 (960 MHz / 10 x 1/4)
   unsigned cciKhz = 400;     // 100 or 400 (CCI clock from the XO)
   unsigned bitHalfUs = 5;    // the software I2C's half bit (5: about 80-100 kHz)
@@ -167,6 +168,7 @@ class Session {
   {
     renew(r_);
     renew(u_);
+    focusPower_ = focusPowerOrder_ = false;
     r_.attempted = true;
     r_.which = which;
     rear_ = which == Sensor::rear;
@@ -179,6 +181,37 @@ class Session {
   void end() { powerDown(); }
   const SensorResult &result() const { return r_; }
   bool viaCci() const { return rear_ && opt.rearCci; }
+  bool sensorBusReady() const { return !viaCci() || (cci_.ready && !cci_.auxPending()); }
+  bool focusPowered() const { return focusPower_ && u_.cciUp && r_.idOk; }
+  CciResult focusWrite(const uint8_t *bytes, unsigned count, uint64_t now)
+  {
+    if (!focusPowered()) return CciResult::notReady;
+    quietBus_ = true;
+    const CciResult rc = cci_.startAuxWrite(0x0c, bytes, count, now);
+    quietBus_ = false;
+    return rc;
+  }
+  bool focusReadPosition(uint32_t &dac)
+  {
+    if (!focusPowered() || !sensorBusReady()) return false;
+    uint8_t code[2];
+    quietBus_ = true;
+    const CciResult rc = cci_.readAuxReg(0x0c, 0x03, code, sizeof code);
+    quietBus_ = false;
+    if (rc != CciResult::ok || code[0] > 3) return false;
+    dac = uint32_t(code[0]) << 8 | code[1];
+    return true;
+  }
+  CciResult focusPoll(uint64_t now)
+  {
+    quietBus_ = true;
+    const CciResult rc = cci_.pollAux(now);
+    quietBus_ = false;
+    if (rc != CciResult::pending && rc != CciResult::ok)
+      ops.note("gt9764: CCI0 M1 Q0 SID=0x0c %s irq=%08x words=%u cmd=%08x recovered=%u",
+               cciName(rc), cci_.auxStatus, cci_.auxCount, cci_.auxCmd, cci_.ready);
+    return rc;
+  }
   bool ownsTitan() const { return u_.titan; }   // TITAN_TOP was found collapsed and powered by this session
   void assertReset()
   {
@@ -457,6 +490,10 @@ class Session {
   }
 
   // ------------------------------------------------------------------------------------------------------------ rails
+  bool focusOrderedRail(unsigned i) const
+  {
+    return focusPowerOrder_ && (i == kRailRearVddio || i == kRailRearAfvdd);
+  }
   bool railOn(unsigned i, int step)
   {
     RailRecord &rec = r_.rails[i - railFirst()];
@@ -468,7 +505,12 @@ class Session {
     }
     const VrmCmd cmds[3] = {{kVrmMode, kVrmModeHpm}, {kVrmVoltage, kRails[i].mv}, {kVrmEnable, 1}};
     rec.voted = true;
-    if (ops.vrm(i, cmds, 3)) return fail(step, Failure::rail);
+    const int vote = ops.vrm(i, cmds, 3);
+    if (vote) {
+      // The enable may have reached the PMIC before an RPMh timeout.
+      if (vote == -60 && focusOrderedRail(i) && !rec.found.enabled()) u_.rail[i] = true;
+      return fail(step, Failure::rail);
+    }
     rec.ours = true;
     u_.rail[i] = true;
     ops.msleep(1);
@@ -484,13 +526,39 @@ class Session {
   {
     if (!u_.rail[i]) return;
     const VrmCmd off = {kVrmEnable, 0};
-    if (ops.vrm(i, &off, 1)) ++r_.offWarnings;
+    int rc = ops.vrm(i, &off, 1);
+    if (rc && focusOrderedRail(i)) rc = ops.vrm(i, &off, 1);
+    if (rc) {
+      ++r_.offWarnings;
+      if (focusOrderedRail(i)) return;
+    }
     u_.rail[i] = false;
     RailState now;
     if (!ops.pmic(i, now)) r_.rails[i - railFirst()].off = now;
     if (now.read && now.enabled()) ++r_.offWarnings;   // another voter keeps it on
   }
   unsigned railFirst() const { return rear_ ? kRailRearVddd : kRailFrontVddio; }
+  bool focusRailReady(unsigned i, const RailState &on) const
+  {
+    return on.enabled() && on.ready() && on.mv + 8 >= kRails[i].mv && on.mv <= kRails[i].mv + 8;
+  }
+  bool rearIoRails()
+  {
+    const RailState &vio = found_.rails[kRailRearVddio];
+    const RailState &vaf = found_.rails[kRailRearAfvdd];
+    // Never cycle an externally owned rail to establish the actuator order.
+    focusPowerOrder_ = opt.rearFocus && viaCci() && !opt.blind && vio.read && !vio.enabled() && vaf.read &&
+                       (!vaf.enabled() || focusRailReady(kRailRearAfvdd, vaf));
+    if (!focusPowerOrder_)
+      return railOn(kRailRearVddio, kStepRails) && railOn(kRailRearAfvdd, kStepRails);
+    if (!railOn(kRailRearAfvdd, kStepRails)) return false;
+    ops.msleep(10);
+    if (!railOn(kRailRearVddio, kStepRails)) return false;
+    ops.msleep(2);
+    focusPower_ = focusRailReady(kRailRearAfvdd, r_.rails[kRailRearAfvdd - railFirst()].on) &&
+                  focusRailReady(kRailRearVddio, r_.rails[kRailRearVddio - railFirst()].on);
+    return true;
+  }
 
   // ------------------------------------------------------------------------------------------------------------- MCLK
   // The MCLK PLL (Rivian ELU): configured only when it is not running (CONFIG_CTL words, L 0x32, standby, RESET_N | BYPASSNL), then
@@ -782,7 +850,7 @@ class Session {
       ops.udelay(kFixedStartupUs);
       if (stopHere(kStepAvdd)) return false;
       ops.step(kStepRails, "vddio: L6B 1800 mV, afvdd: L7B 2800 mV (RPMh), read back");
-      if (!railOn(kRailRearVddio, kStepRails) || !railOn(kRailRearAfvdd, kStepRails)) return false;
+      if (!rearIoRails()) return false;
       if (stopHere(kStepRails)) return false;
     } else {
       ops.step(kStepRails, "vddio: L10B 1800 mV, dvdd: L2G 1200 mV (RPMh), read back; avdd: gpio176 high");
@@ -854,8 +922,9 @@ class Session {
     busDown();
     mclkOff();
     if (rear_) {
-      railOff(kRailRearAfvdd);
-      railOff(kRailRearVddio);
+      if (focusPowerOrder_) railOff(kRailRearVddio);
+      if (!focusPowerOrder_ || !u_.rail[kRailRearVddio]) railOff(kRailRearAfvdd);
+      if (!focusPowerOrder_) railOff(kRailRearVddio);
       if (u_.pin[avdd]) pinLevel(avdd, false, "rear vdda enable: low");
       ops.udelay(kRearOffVdddUs);
       railOff(kRailRearVddd);
@@ -888,6 +957,7 @@ class Session {
   bool quietBus_ = false;
   const SensorFacts *f_ = &kSensors[0];
   CciMaster cci_{CciIo{}};
+  bool focusPower_ = false, focusPowerOrder_ = false;
   BitI2c bit_;
 };
 

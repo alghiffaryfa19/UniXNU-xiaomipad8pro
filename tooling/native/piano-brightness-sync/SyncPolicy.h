@@ -53,19 +53,11 @@ static inline int pbs_matches(uint32_t a, uint32_t b)
 static inline enum pbs_action pbs_decide(struct pbs_state *s, uint64_t now, uint32_t panel, int owned, int active, int lit,
                                          int64_t corebrightness)
 {
-  if (corebrightness < 0 || corebrightness > PBS_MAX_MILLINITS) {
-    s->expected = -1;
-    s->level = 0;
-    s->awaiting_echo = 0;
+  if (corebrightness < 0 || corebrightness > PBS_MAX_MILLINITS || !owned || !lit || !panel || panel > PBS_MAX_MILLINITS) {
+    pbs_init(s);   // A wake, restore or new ownership starts with a fresh baseline and settle interval.
     return PBS_IDLE;
   }
-  if (s->expected < 0) s->expected = corebrightness;   // its restore (or a restart's): what it had before we looked
-  if (!owned || !lit || !panel || panel > PBS_MAX_MILLINITS) {
-    s->expected = corebrightness;
-    s->level = 0;
-    s->awaiting_echo = 0;
-    return PBS_IDLE;
-  }
+  if (s->expected < 0) s->expected = corebrightness;
   if (s->awaiting_echo) {
     if (now - s->last_sync >= PBS_GAP_MS) {
       s->awaiting_echo = 0;
@@ -74,7 +66,7 @@ static inline enum pbs_action pbs_decide(struct pbs_state *s, uint64_t now, uint
       s->awaiting_echo = 0;
     }
   }
-  if (!pbs_matches((uint32_t)corebrightness, (uint32_t)s->expected)) {   // automatic owns the panel, and the user moved the slider
+  if (corebrightness != s->expected) {   // compare observations of the same key, even for a small slider move
     s->expected = corebrightness;
     s->level = 0;
     s->awaiting_echo = 0;
@@ -112,12 +104,13 @@ static inline enum pbs_action pbs_decide(struct pbs_state *s, uint64_t now, uint
   return PBS_SYNC;
 }
 
-// Keep the pre-sync baseline until readback succeeds. A successful set can take effect after the first readback.
+// An immediate reply can be the old level or a slider move. Only accept an echo of the level we set.
 static inline void pbs_synced(struct pbs_state *s, int set, int64_t corebrightness_after)
 {
-  if (corebrightness_after >= 0 && corebrightness_after <= PBS_MAX_MILLINITS) s->expected = corebrightness_after;
-  s->awaiting_echo = set && (corebrightness_after < 0 || corebrightness_after > PBS_MAX_MILLINITS
-                             || !pbs_matches((uint32_t)corebrightness_after, s->synced_level));
+  const int echoed = set && corebrightness_after >= 0 && corebrightness_after <= PBS_MAX_MILLINITS &&
+                     pbs_matches((uint32_t)corebrightness_after, s->synced_level);
+  if (echoed) s->expected = corebrightness_after;
+  s->awaiting_echo = set && !echoed;
 }
 
 // millinits as PianoBacklight's signed 16.16 nits (piano-backlight-sync, piano-backlight-moved)

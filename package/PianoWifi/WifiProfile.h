@@ -41,7 +41,7 @@ struct piano_wifi_profile {
 #ifdef __cplusplus
 extern "C" {
 #endif
-int piano_wifi_net_menu_join_profile(const struct piano_wifi_profile *profile);
+int piano_wifi_net_menu_join_profile_v2(const struct piano_wifi_profile *profile, uint32_t *generation);
 #ifdef __cplusplus
 }
 #endif

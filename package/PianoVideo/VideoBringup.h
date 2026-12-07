@@ -27,6 +27,7 @@
 #include "VideoPower.h"
 #include "VideoSmmu.h"
 #include "VideoArena.h"
+#include "VideoMixedArena.h"
 #include "VideoSession.h"
 #include "VideoEncode.h"
 
@@ -53,7 +54,9 @@ struct Dma {
   uint64_t tablesPa = 0;
   void *owner = nullptr;   // the Hw's bookkeeping
   bool session = false;
+  bool mixedArena = false;
   uint32_t arenaBytes = session::kAvcArenaBytes;
+  uint32_t extraArenaBytes = 0;
   volatile uint8_t *arena = nullptr;
   uint64_t *arenaPages = nullptr; // CPU metadata owned with the prepared buffers, not KC static __DATA
 };
@@ -437,6 +440,9 @@ class Bringup {
       hw.note("V9c quarantine reason %d watchdog %u fault %08x dma-held %u power-held %u no-cleanup-MMIO 1 reboot-required 1",
               teardownRc,unsigned(watchdogSeen != 0),rep.fsr,unsigned(dmaHeld),unsigned(pst.on));
       phase("native-quarantine",teardownRc);
+      if (dma.mixedArena)
+        hw.note("RAM16G HEVC mixed quarantine: region0 %u MiB XNU %u MiB CPU-view-and-tables-held %u",
+                dma.extraArenaBytes >> 20, (dma.arenaBytes - dma.extraArenaBytes) >> 20, unsigned(dmaHeld));
       return teardownRc;
     }
     phase("release-begin", kOk);
@@ -497,17 +503,22 @@ class Bringup {
   }
   int v3fail(int stepNo, int rc)
   {
-    failureRaw(stepNo, rc);
-    coreTrace("failure");
-    queueTrace("failure");
-    bankTrace("failure");
-    sfrTrace("failure");
-    if (routed.bank) checkFault();   // a fault on the video bank says why the firmware did not answer
-    hw.note("V3: %s at step %d: powering everything down", errorName(rc), stepNo);
+    if (opt.level == 6) {
+      quarantineReason = rc;
+      hw.note("V3: %s at step %d: retaining native backing, watchdog %u fault-bits %08x",
+              errorName(rc), stepNo, unsigned(watchdogSeen != 0), rep.fsr);
+    } else {
+      failureRaw(stepNo, rc);
+      coreTrace("failure");
+      queueTrace("failure");
+      bankTrace("failure");
+      sfrTrace("failure");
+      if (routed.bank) checkFault();   // a fault on the video bank says why the firmware did not answer
+      hw.note("V3: %s at step %d: powering everything down", errorName(rc), stepNo);
+    }
     hw.note("V3 evidence: first-HFI %s version %u teardown pending; error %d step %d", firstHfi ? "passed" : "not passed",
             unsigned(rep.version), rc, stepNo);
     hw.note("V3 version error %d stage %d received %u (see CTRL/RX/SFR evidence)", rc, stepNo, unsigned(rep.version));
-    if (opt.level == 6) quarantineReason = rc;
     teardown();
     hw.note("V3 outcome first-HFI %s first-error %d stage %d teardown %d dma-held %u", firstHfi ? "PASS" : "FAIL", rc, stepNo,
             teardownRc, unsigned(dmaHeld));
@@ -545,6 +556,9 @@ class Bringup {
               b.type,b.index,b.port,b.capacity,b.iova(),b.iova()+b.capacity,
               (unsigned long long)dma.arenaPages[b.off/4096],
               (unsigned long long)dma.arenaPages[(b.off+b.capacity-1)/4096]);
+      if (dma.mixedArena && session::crossesArenaBoundary(b, dma.extraArenaBytes))
+        hw.note("RAM16G HEVC mixed boundary: type %u index %u IOVA %08x bytes %u seam %08x",
+                b.type, b.index, b.iova(), b.size, session::kArenaBase + dma.extraArenaBytes);
     }
     return true;
   }
@@ -776,6 +790,7 @@ class Bringup {
   {
     hw.stage(kStepBoot, "the boot words: UC region, queue table, SFR, SPARE_0, CTRL_INIT");
     coreTrace("before-CTRL_INIT");
+    if (opt.level == 6 && watchdogSeen) return kErrWatchdog;
     uint32_t status = 0;
     const int rc = hfi::boot(ops, kIovaBase, &status);
     hw.stage(kStepCtrlStatus, "CTRL_STATUS");
@@ -785,6 +800,7 @@ class Bringup {
             : (status & kCtrlStatusErrorMask) == kCtrlStatusErrorUcRegion ? "error 0x4: the UC region is refused"
             : status ? "nonzero status failed the init/error rule" : "no answer in the bounded 100 ms poll");
     coreTrace("after-CTRL_STATUS");
+    if (opt.level == 6 && watchdogSeen) return kErrWatchdog;
     if (rc) return rc;
     hw.stage(kStepHwMode, "MVS0 GDSC to hardware mode");
     power.hardwareMode();
@@ -885,11 +901,13 @@ class Bringup {
     powerTrace();
     if (rc) return v3fail(pst.failedStep, rc);
     coreTrace("after-power");
+    if (opt.level == 6 && watchdogSeen) return v3fail(kStepBoot, kErrWatchdog);
     rc = smmuApply();
     phase("S1-apply", rc);
     if (rc) return v3fail(rep.failedStep, rc);
     if ((rc = firmware.load())) return v3fail(fst.failedStep, rc);
     coreTrace("after-PAS");
+    if (opt.level == 6 && watchdogSeen) return v3fail(kStepBoot, kErrWatchdog);
     if ((rc = bootCore())) return v3fail(kStepCtrlStatus, rc);
     if (opt.stop == kStepHwMode) return v3fail(kStepHwMode, kErrStopped);
     hw.stage(kStepHfiSend, "SYS_INIT, IMAGE_VERSION, INTRA_FRAME_POWER_COLLAPSE");

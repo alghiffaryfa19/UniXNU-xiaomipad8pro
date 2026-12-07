@@ -39,8 +39,36 @@ struct Thread {
   }
 };
 
+static void testReleaseCancellation()
+{
+  uint32_t pending = kAskRelease, state = kHoDevice;
+  // Cancellation wins before the worker claims the request.
+  CHECK(handoffReplaceAsk(pending, kAskRelease, kAskState));
+  CHECK(!handoffReplaceAsk(pending, kAskRelease, kReleaseInFlight));
+  CHECK(handoffReportedState(pending, state) == kHoDevice);
+
+  // The worker wins. The caller sees a transition and can wait for reclaim.
+  pending = kAskRelease;
+  CHECK(handoffReplaceAsk(pending, kAskRelease, kReleaseInFlight));
+  CHECK(!handoffReplaceAsk(pending, kAskRelease, kAskState));
+  CHECK(handoffReportedState(pending, state) == kHoReleasing);
+  CHECK(!handoffCoreFree(true, handoffReportedState(pending, state)));
+  state = kHoReleased;
+  CHECK(handoffReportedState(pending, state) == kHoReleased);
+  // A reclaim posted immediately after release publication survives worker cleanup.
+  pending = kAskReclaim;
+  CHECK(!handoffReplaceAsk(pending, kReleaseInFlight, kAskState));
+  CHECK(pending == kAskReclaim);
+  CHECK(handoffClaimReclaim(state, kHoReleased, kAskReclaim));
+  CHECK(state == kHoReclaiming && !handoffClaimReclaim(state, kHoReclaiming, kAskReclaim));
+  state = kHoDevice;
+  CHECK(!handoffClaimReclaim(state, kHoReleased, kAskReclaim));
+  CHECK(state == kHoDevice);
+}
+
 int main()
 {
+  testReleaseCancellation();
   // The table.
   CHECK(handoffDecide(kHoDevice, kAskRelease) == HandoffDo::release);
   CHECK(handoffDecide(kHoStarting, kAskRelease) == HandoffDo::nothing);   // the takeover is not through: ask again later

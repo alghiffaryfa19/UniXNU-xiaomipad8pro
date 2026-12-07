@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "../piano-torch-args.h"
 #include <assert.h>
+#include <limits.h>
 
 int main(void)
 {
@@ -28,6 +29,9 @@ int main(void)
   assert(parse_arguments(4, (char *[]){"piano-torch", "on", "401", "1801"}, &args) &&
          args.ma == 400 && args.seconds == 1800);
   char oversized[] = "184467440737095516160";
+  long long number = 0;
+  assert(decimal(oversized, LLONG_MAX, &number) && number == LLONG_MAX);
+  assert(!decimal(NULL, LLONG_MAX, &number) && !decimal("1", -1, &number) && !decimal("1", 1, NULL));
   assert(parse_arguments(4, (char *[]){"piano-torch", "on", oversized, oversized}, &args) &&
          args.ma == 400 && args.seconds == 1800);
   char digits[4097];

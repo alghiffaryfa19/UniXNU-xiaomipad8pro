@@ -49,26 +49,15 @@ introduced. Protocol state and short `buck-*` lines are published alongside the
 `Generation` changes on actual invalidation/connection changes; `HealthGeneration`
 and `ConfigRevision` advance with complete admin transactions.
 
-Administrators can use the staged `piano-charge-config` command:
-
-```
-sudo piano-charge-config 1 80 75 1
-piano-charge-config --show
-sudo piano-charge-config --save 1 80 75 1
-```
-
-The four values are enabled, stop, resume and mode (0=5 V, 1=fixed, 2=PPS).
-The kernel validates the entire revision-checked transaction and applies it on its
-worker. Stop is 50–100 and resume is 40–stop−1. Disabling health clears only the SOC
-vote; thermal and firmware stops remain. Missing gauges retain an established
-hold and repeated failures stop controlled charging. Optional saved daily values
-are reapplied by a local launchd job; test thresholds are never saved.
-
-For an actuator test when real SOC is below the legal threshold range, a fifth
-argument requests an explicit admin inhibit for at most 180 seconds. It uses the
-same real stop/resume actuator, keeps SOC genuine and expires automatically. It
-proves the actuator/UI chain; it does not prove a natural 80→75 battery cycle.
-Restore with `sudo piano-charge-config 1 80 75 1 0` in unconditional cleanup.
+The kernel keeps its revision-checked admin transaction (enabled, stop, resume, mode 0=5 V,
+1=fixed, 2=PPS, optional inhibit of at most 180 s), validated as a whole and applied on its
+worker: stop 50–100, resume 40–stop−1. No userspace helper ships for it: the
+`piano-charge-config` command and its LaunchDaemon that reapplied saved thresholds were removed
+from the userland layer (owner decision 2026-11-29), so nothing re-installs a 80/75 cap after
+OWNER-1720. Charge mode selection (fixed voltage, PPS) stays in the driver and policy layer
+(boot arguments such as `piano-power-hv=1`). Disabling health clears only the SOC vote;
+thermal and firmware stops remain. Missing gauges retain an established hold and repeated
+failures stop controlled charging.
 The portable regressions include exact 79/80/76/75 hysteresis, leak detection,
 firmware disable, atomic rejection, RDO units, generation and transition barriers:
 `bash package/PianoPower/tests/run-charge-host.sh`.

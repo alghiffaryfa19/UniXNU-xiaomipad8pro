@@ -635,6 +635,7 @@ static void testChgEn()
         {"type", 0x04, 0x07, 0x87, 0, 0x05, ChgEnMode::restore, nullptr, "TYPE"},
         {"off", 0x04, 0x07, 0x87, 0, kSchgType, ChgEnMode::off, nullptr, "read only"},
         {"dsp", 0x04, 0x07, 0x87, 0, kSchgType, ChgEnMode::restore, [](ChgEnInputs &i) { i.dspOwns = true; }, "DSP"},
+        {"charge inhibit", 0x04, 0x07, 0x87, 0, kSchgType, ChgEnMode::restore, [](ChgEnInputs &i) { i.policyInhibit = true; }, "inhibited"},
         {"no source", 0x04, 0x07, 0x87, 0, kSchgType, ChgEnMode::restore, [](ChgEnInputs &i) { i.sourcePresent = false; }, "source"},
         {"one pack", 0x04, 0x07, 0x87, 0, kSchgType, ChgEnMode::restore, [](ChgEnInputs &i) { i.packsOk = false; }, "both"},
         {"full bit", 0x04, 0x07, 0x87, 0, kSchgType, ChgEnMode::restore, [](ChgEnInputs &i) { i.anyFull = true; }, "full"},
@@ -3176,28 +3177,28 @@ static void testLinkSleepShutdown()
   r.period();
   r.period();
   CHECK(r.relinks == 1 && r.d.last(PIANO_MCA_CHARGE_ENABLE) == 1 && r.link.hold);
-  // Nothing is attached and there is no SOC hold: the handover is ready at once.
+  // A protected sleep also inhibits charging on inserts while the host is suspended.
   LinkRig n(o);
   n.soc(60);
   n.d.props[PIANO_MCA_BUS_VOLTAGE] = 0;
   n.period();
   n.sleep = true;
   n.settle();
-  CHECK(n.handoverReady >= 1 && !n.d.count(PIANO_MCA_CHARGE_ENABLE));
-  // charger_pd not up: nothing can be sent, ready at once
+  CHECK(n.handoverReady >= 1 && n.d.count(PIANO_MCA_CHARGE_ENABLE) && n.d.last(PIANO_MCA_CHARGE_ENABLE) == 0);
+  // Charger service down: the protected stop is unverified.
   LinkRig p(o);
   p.pdUp = false;
   p.sleep = true;
   p.settle();
-  CHECK(p.handoverReady >= 1);
-  // shutdown with our stop in force: lifted
+  CHECK(!p.handoverReady);
+  // Shutdown keeps the existing SOC stop.
   LinkRig s(o);
   s.soc(90);
   s.period();
   CHECK(s.d.last(PIANO_MCA_CHARGE_ENABLE) == 0);
   s.shutdown = true;
   s.settle();
-  CHECK(s.d.last(PIANO_MCA_CHARGE_ENABLE) == 1 && s.handoverReady >= 1 && !s.link.hold);
+  CHECK(s.d.last(PIANO_MCA_CHARGE_ENABLE) == 0 && s.handoverReady >= 1 && !s.link.hold);
   CHECK(r.allAllowed() && s.allAllowed());
 }
 
@@ -3210,11 +3211,101 @@ static void testSleepReports()
   CHECK(q.update(true, true, false) == 0 && !q.quiet);            // handing over: the reports still run (the handover reads)
   CHECK(q.update(true, true, true) == 1 && q.quiet);              // acknowledged: paused
   CHECK(q.update(true, true, true) == 0 && q.quiet);
-  CHECK(q.update(true, false, true) == -1 && !q.quiet);           // the wake (fHandover cleared, the ack flag kept): again
-  CHECK(q.update(true, false, true) == 0);
+  CHECK(q.update(true, false, false) == -1 && !q.quiet);          // the wake clears both handover and ACK
+  CHECK(q.update(true, false, false) == 0);
   CHECK(q.update(true, true, false) == 0 && q.update(true, true, true) == 1 && q.update(true, false, false) == -1);   // a second sleep
   SleepReports off;
   CHECK(off.update(false, true, true) == 0 && !off.quiet);        // without the policy PianoPower is not in the power tree
+}
+
+static void testSleepChargerWatchDeadline()
+{
+  SleepReports reports;
+  SleepHandover handover;
+  ChargerWatch watch;
+  watch.extend(1000, 10000);
+  constexpr uint64_t recoveryDue = 1500;
+  CHECK(reports.chargerWatchDeadline(true, watch.nextDue(), recoveryDue) == 1000);
+  CHECK(reports.chargerWatchDeadline(true, 2000, recoveryDue) == recoveryDue);
+  CHECK(reports.chargerWatchDeadline(true, 0, recoveryDue) == recoveryDue);
+  CHECK(reports.chargerWatchDeadline(true, watch.nextDue(), 0) == 1000);
+  CHECK(reports.chargerWatchDeadline(true, 0, 0) == 0);
+  CHECK(!reports.chargerWatchRuns(false) && reports.chargerWatchDeadline(false, watch.nextDue(), recoveryDue) == 0);
+
+  // Both an orderly ACK and the bounded handover timeout pause the same work.
+  for (bool ready : {true, false}) {
+    CHECK(handover.request(true) && handover.update(handover.snapshot(), 1100));
+    CHECK(!handover.takeAck(false, 1100));
+    CHECK(reports.update(true, handover.active(), handover.acked()) == 0);
+    CHECK(reports.chargerWatchDeadline(true, watch.nextDue(), recoveryDue) == 1000);
+    CHECK(handover.takeAck(ready, ready ? 1400 : handover.deadline()));
+    CHECK(reports.update(true, handover.active(), handover.acked()) == 1);
+    CHECK(!reports.chargerWatchRuns(true));
+    CHECK(reports.chargerWatchDeadline(true, watch.nextDue(), recoveryDue) == 0);
+    CHECK(reports.chargerWatchDeadline(true, 0, recoveryDue) == 0);
+    CHECK(watch.nextDue() == 1000);
+
+    CHECK(handover.request(false) && handover.pending());
+    CHECK(handover.update(handover.snapshot(), 4000));
+    CHECK(reports.update(true, handover.active(), handover.acked()) == -1);
+    CHECK(reports.chargerWatchRuns(true));
+    CHECK(reports.chargerWatchDeadline(true, watch.nextDue(), recoveryDue) == 1000);
+  }
+}
+
+static void testSleepHandoverCycles()
+{
+  LinkOptions options;
+  options.health = true;
+  LinkRig r(options);
+  r.soc(60);
+  r.period();
+  r.period();
+  SleepHandover handover;
+  SleepReports reports;
+  const auto sync = [&] {
+    const uint32_t request = handover.snapshot();
+    CHECK(handover.update(request, r.now));
+    r.sleep = handover.active();
+    r.wakes = request >> 1;
+  };
+
+  for (unsigned cycle = 0; cycle < 2; ++cycle) {
+    CHECK(handover.request(true) && !handover.request(true) && handover.pending());
+    sync();
+    CHECK(handover.active() && !handover.acked() && !handover.pending());
+    CHECK(handover.deadline() == r.now + 2000 && !handover.takeAck(false, r.now));
+    CHECK(reports.update(true, handover.active(), handover.acked()) == 0);
+    r.handoverReady = 0;
+    r.settle();
+    CHECK((r.take() & PIANO_CHG_EV_SLEEP) && r.handoverReady && r.d.last(PIANO_MCA_CHARGE_ENABLE) == 0);
+    CHECK(handover.takeAck(r.handoverReady != 0, r.now) && !handover.takeAck(true, r.now));
+    CHECK(reports.update(true, handover.active(), handover.acked()) == 1);
+
+    CHECK(handover.request(false) && !handover.request(false) && handover.pending());
+    sync();
+    CHECK(!handover.active() && !handover.acked() && handover.deadline() == 0);
+    CHECK(!handover.takeAck(true, r.now) && reports.update(true, handover.active(), handover.acked()) == -1);
+    r.period();
+    r.period();
+    CHECK((r.take() & PIANO_CHG_EV_WAKE) && r.relinks == cycle + 1 && r.d.last(PIANO_MCA_CHARGE_ENABLE) == 1);
+  }
+
+  // A wake and the next OFF can both arrive before the worker reads the request again.
+  CHECK(handover.request(true));
+  sync();
+  r.now = handover.deadline();
+  CHECK(handover.takeAck(false, r.now));
+  CHECK(handover.request(false) && handover.request(true));
+  ++r.now;
+  sync();
+  CHECK(handover.active() && !handover.acked() && handover.deadline() == r.now + 2000);
+  CHECK(!handover.takeAck(false, r.now) && handover.takeAck(true, r.now));
+
+  // A queued ON invalidates an unfinished handover before the worker consumes it.
+  CHECK(handover.request(false) && handover.request(true));
+  sync();
+  CHECK(handover.request(false) && !handover.takeAck(true, r.now));
 }
 
 static void testLinkThermal()
@@ -3322,12 +3413,12 @@ static void testLinkRandom()
 struct TickingRtc {
   std::vector<uint32_t> perByte;   // the counter's value when byte k of all reads so far is read
   unsigned bytesRead = 0, reads = 0;
-  bool fail = false;
+  unsigned failAtRead = 0;
   static int rd(void *ctx, uint8_t reg, uint8_t *value, unsigned n)
   {
     TickingRtc *t = static_cast<TickingRtc *>(ctx);
     t->reads++;
-    if (t->fail || reg != PIANO_RTC_RDATA || n == 0 || n > 4) return -1;
+    if (t->reads == t->failAtRead || reg != PIANO_RTC_RDATA || n == 0 || n > 4) return -1;
     for (unsigned b = 0; b < n; ++b) {
       const uint32_t v = t->perByte[std::min<size_t>(t->bytesRead++, t->perByte.size() - 1)];
       value[b] = uint8_t(v >> (8 * b));
@@ -3370,21 +3461,30 @@ static void testRtc()
   CHECK(piano_rtc_le32(le) == 0x12345678u);
 
   // The read: no carry, two register reads; a carry between the bytes (0x1ff -> 0x200 after byte 0), the low byte read again is
-  // smaller, the third read gives the settled count; a failing channel.
+  // smaller, so the second full sample must pass its own low-byte verification.
   TickingRtc still;
   still.perByte = {0x01020304u};
   uint32_t count = 0;
   CHECK(piano_rtc_read_count(TickingRtc::rd, &still, &count) == 0 && count == 0x01020304u && still.reads == 2);
   TickingRtc torn;
   torn.perByte = {0x1ffu, 0x200u};   // byte 0 of the first read sees 0x1ff, everything after sees 0x200
-  CHECK(piano_rtc_read_count(TickingRtc::rd, &torn, &count) == 0 && count == 0x200u && torn.reads == 3);
+  CHECK(piano_rtc_read_count(TickingRtc::rd, &torn, &count) == 0 && count == 0x200u && torn.reads == 4);
   TickingRtc fullCarry;
   fullCarry.perByte = {0x00ffffffu, 0x01000000u};
-  CHECK(piano_rtc_read_count(TickingRtc::rd, &fullCarry, &count) == 0 && count == 0x01000000u && fullCarry.reads == 3);
-  TickingRtc broken;
-  broken.perByte = {1u};
-  broken.fail = true;
-  CHECK(piano_rtc_read_count(TickingRtc::rd, &broken, &count) != 0);
+  CHECK(piano_rtc_read_count(TickingRtc::rd, &fullCarry, &count) == 0 && count == 0x01000000u && fullCarry.reads == 4);
+  TickingRtc wrap{{UINT32_MAX, 0}};
+  CHECK(piano_rtc_read_count(TickingRtc::rd, &wrap, &count) == 0 && count == 0 && wrap.reads == 4);
+  TickingRtc twice{{0x1ff, 0x200, 0x200, 0x200, 0x200, 0x2ff, 0x300, 0x300, 0x300, 0x300}};
+  CHECK(piano_rtc_read_count(TickingRtc::rd, &twice, &count) == 0 && count == 0x300 && twice.reads == 6);
+  TickingRtc unstable{{0x1ff, 0x200, 0x200, 0x200, 0x200, 0x2ff, 0x300, 0x300, 0x300, 0x300, 0x3ff, 0x400}};
+  count = 0x12345678;
+  CHECK(piano_rtc_read_count(TickingRtc::rd, &unstable, &count) != 0 && count == 0x12345678 && unstable.reads == 6);
+  for (unsigned failure = 1; failure <= 4; ++failure) {
+    TickingRtc broken{{0x1ff, 0x200}, 0, 0, failure};
+    CHECK(piano_rtc_read_count(TickingRtc::rd, &broken, &count) != 0 && count == 0x12345678 && broken.reads == failure);
+  }
+  CHECK(piano_rtc_read_count(nullptr, nullptr, &count) != 0 && count == 0x12345678);
+  CHECK(piano_rtc_read_count(TickingRtc::rd, &still, nullptr) != 0 && still.reads == 2);
 
   // The readout over the arbiter model: RTC_RW at SID 0 0x6100 (an APID owned elsewhere first, EE 0's wins), the SDAM at 0x7100.
   Arb a;
@@ -3554,6 +3654,8 @@ int main()
   testLinkHealth();
   testLinkSleepShutdown();
   testSleepReports();
+  testSleepChargerWatchDeadline();
+  testSleepHandoverCycles();
   testLinkThermal();
   testLinkRandom();
   if (gFailures) {

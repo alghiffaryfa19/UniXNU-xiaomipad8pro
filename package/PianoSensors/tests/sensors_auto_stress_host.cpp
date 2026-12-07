@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026, UniXNU contributors. All rights reserved.
-// Build: clang -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -working-directory "${stress_objects:=$(mktemp -d "${TMPDIR:-/tmp}/sensors-auto-stress.XXXXXXXX")}" -I"$PWD/.." -I"$PWD/../../include" -I"$PWD/../../PianoAuto" -c "$PWD"/../Sensors{Pb,Ssc,Fixed,Orient,Policy,Stream}.c "$PWD"/../../PianoAuto/Auto{Stream,Light,Rotate}.c && trap 'rm -r "$stress_objects"' EXIT && clang++ -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -I.. -I../../include -I../../PianoAuto sensors_auto_stress_host.cpp "$stress_objects"/*.o -o /tmp/sensors-auto-stress-host && /tmp/sensors-auto-stress-host
+// Build: clang -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -working-directory "${stress_objects:=$(mktemp -d "${TMPDIR:-/tmp}/sensors-auto-stress.XXXXXXXX")}" -I"$PWD/.." -I"$PWD/../../include" -I"$PWD/../../PianoAuto" -c "$PWD"/../Sensors{Pb,Ssc,Fixed,Orient,Policy,Stream,Extra}.c "$PWD"/../../PianoAuto/Auto{Stream,Light,Rotate}.c && trap 'rm -r "$stress_objects"' EXIT && clang++ -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -I.. -I../../include -I../../PianoAuto sensors_auto_stress_host.cpp "$stress_objects"/*.o -o /tmp/sensors-auto-stress-host && /tmp/sensors-auto-stress-host
 
 #include <array>
 #include <cmath>
@@ -76,6 +76,7 @@ struct Hub {
         },
         .leave = [](void *ctx) {++static_cast<Hub *>(ctx)->leaves;},
         .close_port = nullptr,
+        .may_extra = nullptr,
     };
 
     explicit Hub(bool sampleTime = false, uint16_t floor = PA_SDR_MIN_CODE)

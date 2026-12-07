@@ -25,7 +25,7 @@ constexpr unsigned kMillisecondScale = 1000;
 static UfsRootDiagnostics gRootDiagnostic;
 struct Host { uint8_t *virt; uint64_t phys; UfsAtomicField<bool, true> ready, poisoned; uintptr_t hc; void *lock; };
 static Host gHost;
-alignas(4096) static uint8_t memory[kDmaBytes];
+alignas(16384) static uint8_t memory[kDmaBytes];
 using Callback = uint64_t (*) (unsigned operation, uint64_t address, uint64_t value, void *bytes);
 static Callback callback;
 // 0: MMIO read; 1: ordered MMIO write; 2: release DMA; 3: acquire DMA; 4: monotonic microseconds (advances on every read);
@@ -102,8 +102,10 @@ static void hostWaitEnd (uint32_t, uint64_t, uint64_t) {}
 #endif
 // Map a test stage when requested. The default tests still use the slot bounce area.
 static const void *gTestDmaStage;
+static uint64_t (*gTestDmaMap) (const uint8_t *);
 static uint64_t hostDmaAddress (const void *p)
 {
+  if (gTestDmaMap) return gTestDmaMap (static_cast<const uint8_t *> (p));
   return p == gTestDmaStage ? gHost.phys + (static_cast<const uint8_t *> (p) - memory) : 0;
 }
 // native-ufs-perf's accounting off (the kext's default): the command path's spans and depth hooks do nothing.
@@ -171,13 +173,16 @@ static void ufs_test_reset (Callback cb, uint64_t physical)
   memset (memory, 0, sizeof (memory));
   gHost = { memory, physical, true, false, 0x1000, nullptr };
   gRootDiagnostic = UfsRootDiagnostics {};
-  gStoreOpen = gLogOpen = false;
+  gStoreOpen = gLogOpen = gSharedOpen = false;
   gStoreFirst = gStoreBlocks = gLogFirst = gLogBlocks = 0;
   hostSlotGeometryRegionA (kRegionSlots);
   hostSlotsInit (kRegionSlots, nullptr);
   gHostPanic = false;
+  gPanicSlotBusy = gPanicSingleReserved = false;
   gOutstanding = 0;
   gTestDmaStage = nullptr;
+  gTestDmaMap = nullptr;
+  gZeroCopy = true;
   gSlotWaitHead = gSlotWaitTail = nullptr;
   gSlotsBusy = 0;
   gHostHeld = false;

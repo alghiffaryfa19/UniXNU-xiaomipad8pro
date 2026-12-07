@@ -1,0 +1,268 @@
+diff --git a/uefi/pianoPkg/Library/DeviceBootManagerLib/PianoFastboot.c b/uefi/pianoPkg/Library/DeviceBootManagerLib/PianoFastboot.c
+index 90e49669..41baf033 100644
+--- a/uefi/pianoPkg/Library/DeviceBootManagerLib/PianoFastboot.c
++++ b/uefi/pianoPkg/Library/DeviceBootManagerLib/PianoFastboot.c
+@@ -228,6 +228,147 @@ STATIC CHAR8                    *mTx;
+ STATIC EFI_EVENT                mPollEvent;
+ STATIC EFI_EVENT                mExitEvent;
+ STATIC FB_NEXT                  mNext;
++STATIC BOOLEAN                  mSuspended;
++STATIC BOOLEAN                  mTransitioning;
++STATIC BOOLEAN                  mPollEnabled;
++STATIC BOOLEAN                  mUsbNeedsStop;
++STATIC BOOLEAN                  mBooting;
++STATIC EFI_HANDLE               mYieldHandle;
++
++typedef struct {
++  UINT32               Revision;
++  EFI_STATUS (EFIAPI   *Suspend)(VOID);
++  EFI_STATUS (EFIAPI   *Resume)(VOID);
++} PIANO_FASTBOOT_YIELD_PROTOCOL;
++
++STATIC EFI_GUID  mPianoFastbootYieldGuid = {
++  0x7A4E9C21, 0x3D8F, 0x4B62, { 0x91, 0x0E, 0x52, 0xC4, 0x8F, 0xA1, 0x63, 0xD7 }
++};
++
++STATIC
++EFI_STATUS
++EFIAPI
++FbYieldSuspend (
++  VOID
++  )
++{
++  EFI_STATUS  Status;
++  EFI_TPL     Tpl;
++
++  // FbPoll runs at TPL_CALLBACK, including notifications already queued.
++  Tpl = gBS->RaiseTPL (TPL_CALLBACK);
++  if (mTransitioning) {
++    Status = EFI_NOT_READY;
++  } else if (mSuspended && !mUsbNeedsStop) {
++    Status = EFI_ALREADY_STARTED;
++  } else {
++    mTransitioning = TRUE;
++    Status = gBS->SetTimer (mPollEvent, TimerCancel, 0);
++    if (Status == EFI_SUCCESS) {
++      mPollEnabled = FALSE;
++      Status = mUsb->Stop ();
++      if (Status == EFI_SUCCESS) {
++        mUsbNeedsStop = FALSE;
++        mSuspended   = TRUE;
++      }
++    }
++    mTransitioning = FALSE;
++  }
++  gBS->RestoreTPL (Tpl);
++  DEBUG ((DEBUG_INFO, "fastboot: USB suspend %r\n", Status));
++  return Status;
++}
++
++STATIC
++EFI_STATUS
++EFIAPI
++FbYieldResume (
++  VOID
++  )
++{
++  EFI_STATUS  Status;
++  EFI_TPL     Tpl;
++
++  Tpl = gBS->RaiseTPL (TPL_CALLBACK);
++  if (mTransitioning || mUsbNeedsStop) {
++    Status = EFI_NOT_READY;
++  } else if (!mSuspended) {
++    Status = mPollEnabled ? EFI_SUCCESS : EFI_NOT_READY;
++  } else {
++    mTransitioning = TRUE;
++    // Arm first so a timer error leaves the controller stopped.
++    Status = gBS->SetTimer (mPollEvent, TimerPeriodic, EFI_TIMER_PERIOD_MILLISECONDS (FB_POLL_MS));
++    if (Status == EFI_SUCCESS) {
++      Status = mUsb->StartEx (&mDescSet);
++      if (Status == EFI_SUCCESS) {
++        mNext        = FbNextCommand;
++        mSuspended   = FALSE;
++        mPollEnabled = TRUE;
++      } else {
++        EFI_STATUS  Cancel;
++
++        // StartEx can fail after touching the controller. Require another Stop before yielding.
++        mUsbNeedsStop = TRUE;
++        Cancel = gBS->SetTimer (mPollEvent, TimerCancel, 0);
++        if (Cancel != EFI_SUCCESS) {
++          DEBUG ((DEBUG_ERROR, "fastboot: cancel poll timer after failed StartEx: %r\n", Cancel));
++        }
++      }
++    }
++    mTransitioning = FALSE;
++  }
++  gBS->RestoreTPL (Tpl);
++  DEBUG ((DEBUG_INFO, "fastboot: USB resume %r\n", Status));
++  return Status;
++}
++
++STATIC PIANO_FASTBOOT_YIELD_PROTOCOL  mFastbootYield = {
++  1,
++  FbYieldSuspend,
++  FbYieldResume
++};
++
++// UniXNU installs this protocol for the lifetime of its Pogo session.
++typedef struct {
++  EFI_STATUS (EFIAPI *Quiesce)(VOID);
++} PIANO_POGO_QUIESCE_PROTOCOL;
++
++STATIC EFI_GUID  mPogoQuiesceGuid = {
++  0x9E4F9F32, 0x4698, 0x47B1, { 0xA9, 0x4E, 0x1B, 0x37, 0xEA, 0x59, 0x22, 0x58 }
++};
++
++STATIC
++EFI_STATUS
++FbQuiescePogo (
++  VOID
++  )
++{
++  EFI_HANDLE                  *Handles;
++  UINTN                       Count;
++  UINTN                       Index;
++  EFI_STATUS                  Status;
++  PIANO_POGO_QUIESCE_PROTOCOL *Pogo;
++
++  Status = gBS->LocateHandleBuffer (ByProtocol, &mPogoQuiesceGuid, NULL, &Count, &Handles);
++  if (Status == EFI_NOT_FOUND) {
++    return EFI_SUCCESS;
++  }
++  if (Status != EFI_SUCCESS) {
++    return Status;
++  }
++
++  for (Index = 0; Index < Count; Index++) {
++    Status = gBS->HandleProtocol (Handles[Index], &mPogoQuiesceGuid, (VOID **)&Pogo);
++    if (Status == EFI_SUCCESS) {
++      Status = Pogo->Quiesce ();
++    }
++    if (Status != EFI_SUCCESS) {
++      break;
++    }
++  }
++  FreePool (Handles);
++  return Status;
++}
+ 
+ // Downloaded data ("fastboot stage" / "boot") and data for "get_staged".
+ STATIC UINT8  *mData;
+@@ -509,7 +650,13 @@ BootDownloaded (
+     }
+   }
+
+-  gBS->SetTimer (mPollEvent, TimerCancel, 0);
++  Status = gBS->SetTimer (mPollEvent, TimerCancel, 0);
++  if (Status != EFI_SUCCESS) {
++    DEBUG ((DEBUG_ERROR, "fastboot: boot cancelled, poll timer: %r\n", Status));
++    mUsb->Send (FB_EP_RX, FB_RX_SIZE, mRx);
++    return;
++  }
++  mBooting = TRUE;
+   Status = gBS->LoadImage (FALSE, gImageHandle, NULL, App, AppSize, &Image);
+   if (!EFI_ERROR (Status)) {
+     Tpl = gBS->RaiseTPL (TPL_HIGH_LEVEL);
+@@ -519,8 +666,16 @@ BootDownloaded (
+   }
+
+   Print (L"fastboot: boot returned %r\n", Status);
+-  gBS->SetTimer (mPollEvent, TimerPeriodic, EFI_TIMER_PERIOD_MILLISECONDS (FB_POLL_MS));
+-  mUsb->Send (FB_EP_RX, FB_RX_SIZE, mRx);
++  mBooting = FALSE;
++  if (mPollEnabled) {
++    Status = gBS->SetTimer (mPollEvent, TimerPeriodic, EFI_TIMER_PERIOD_MILLISECONDS (FB_POLL_MS));
++    mPollEnabled = (Status == EFI_SUCCESS);
++    if (mPollEnabled) {
++      mUsb->Send (FB_EP_RX, FB_RX_SIZE, mRx);
++    } else {
++      DEBUG ((DEBUG_ERROR, "fastboot: restart poll timer: %r\n", Status));
++    }
++  }
+ }
+
+ STATIC
+@@ -576,8 +731,16 @@ FbCommand (
+       return;
+     }
+
++    if (FbQuiescePogo () != EFI_SUCCESS) {
++      FbFail ("Pogo quiesce failed");
++      return;
++    }
+     FbReply ("OKAY", "", FbNextBoot);
+   } else if ((AsciiStrCmp (Cmd, "reboot") == 0) || (AsciiStrCmp (Cmd, "continue") == 0)) {
++    if (FbQuiescePogo () != EFI_SUCCESS) {
++      FbFail ("Pogo quiesce failed");
++      return;
++    }
+     FbReply ("OKAY", "", FbNextReboot);
+   } else {
+     FbFail ("not supported by piano-uefi");
+@@ -610,12 +773,23 @@ TxDone (
+
+       break;
+     case FbNextReboot:
+-      gRT->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
+-      break;
+     case FbNextBoot:
++    {
++      FB_NEXT  Next = mNext;
++
+       mNext = FbNextCommand;
+-      BootDownloaded ();
++      // The menu may have reopened Pogo while the acknowledgement was in flight.
++      if (FbQuiescePogo () != EFI_SUCCESS) {
++        DEBUG ((DEBUG_ERROR, "fastboot: handoff cancelled, Pogo quiesce failed\n"));
++        mUsb->Send (FB_EP_RX, FB_RX_SIZE, mRx);
++      } else if (Next == FbNextBoot) {
++        BootDownloaded ();
++      } else {
++        gRT->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
++        mUsb->Send (FB_EP_RX, FB_RX_SIZE, mRx);
++      }
+       break;
++    }
+     default:
+       mUsb->Send (FB_EP_RX, FB_RX_SIZE, mRx);
+       break;
+@@ -658,6 +832,10 @@ FbPoll (
+   USB_DEVICE_EVENT_DATA  Payload;
+   UINTN                  Size;
+
++  if (mSuspended || mTransitioning || mBooting || !mPollEnabled) {
++    return;
++  }
++
+   Size = sizeof (Payload);
+   if (EFI_ERROR (mUsb->HandleEvent (&Msg, &Size, &Payload))) {
+     return;
+@@ -705,7 +883,13 @@ FbExitBootServices (
+   IN VOID       *Context
+   )
+ {
+-  gBS->SetTimer (mPollEvent, TimerCancel, 0);
++  EFI_STATUS  Status;
++
++  mPollEnabled = FALSE;
++  Status = gBS->SetTimer (mPollEvent, TimerCancel, 0);
++  if (Status != EFI_SUCCESS) {
++    DEBUG ((DEBUG_ERROR, "fastboot: cancel poll at ExitBootServices: %r\n", Status));
++  }
+ }
+
+ VOID
+@@ -750,6 +934,11 @@ PianoFastbootStart (
+     return;
+   }
+ 
++  mPollEnabled = TRUE;
+   gBS->CreateEventEx (EVT_NOTIFY_SIGNAL, TPL_NOTIFY, FbExitBootServices, NULL, &gEfiEventExitBootServicesGuid, &mExitEvent);
++  Status = gBS->InstallProtocolInterface (&mYieldHandle, &mPianoFastbootYieldGuid, EFI_NATIVE_INTERFACE, &mFastbootYield);
++  if (Status != EFI_SUCCESS) {
++    DEBUG ((DEBUG_ERROR, "fastboot: USB yield protocol unavailable: %r\n", Status));
++  }
+   DEBUG ((DEBUG_INFO, "fastboot: ready as piano-uefi\n"));
+ }

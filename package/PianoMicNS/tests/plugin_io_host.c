@@ -122,7 +122,19 @@ int main(void)
     }
     CHECK(resumed > 350 && bad <= 1);   // one discontinuity where the core re-anchored at the newest frame
     // stopped: silence
+    CHECK((*drv)->StartIO(drv, 2, 2) == 0);
+    CHECK((*drv)->StartIO(drv, 2, 2) == 0);
+    const AudioServerPlugInClientInfo removed = {.mClientID = 1};
+    CHECK((*drv)->RemoveDeviceClient(drv, 2, &removed) == 0);
     CHECK((*drv)->StopIO(drv, 2, 1) == 0);
+    UInt64 sameSeed;
+    CHECK((*drv)->GetZeroTimeStamp(drv, 2, 2, &st, &ht, &sameSeed) == 0 && sameSeed == seed);
+    const AudioServerPlugInClientInfo last = {.mClientID = 2};
+    CHECK((*drv)->RemoveDeviceClient(drv, 2, &last) == 0);
+    CHECK((*drv)->StopIO(drv, 2, 2) == 0);
+    CHECK((*drv)->StartIO(drv, 2, 3) == 0);
+    CHECK((*drv)->GetZeroTimeStamp(drv, 2, 3, &st, &ht, &sameSeed) == 0 && sameSeed == seed + 1);
+    CHECK((*drv)->StopIO(drv, 2, 3) == 0);
     for (int i = 0; i < 512; ++i) a[i] = 1;
     readAt(S, a, 512);
     for (int i = 0; i < 512; ++i) CHECK(a[i] == 0.0f);

@@ -35,6 +35,12 @@ static int mount_volume(FatVolume *v, uint64_t size, FatRead read, void *context
     if (v->fat32 ? root != 0 : root == 0) return FatNotFat;
     /* the table must hold an entry for every cluster */
     if ((uint64_t)fat_sectors * bps / (v->fat32 ? 4 : 2) < clusters + 2 || clusters > 0x0ffffff0) return FatNotFat;
+    uint32_t active_fat = 0;
+    if (v->fat32) {
+        const uint16_t flags = le16(b + 40);
+        if (flags & 0x80) active_fat = flags & 0xf;
+        if (active_fat >= fats || le16(b + 42)) return FatNotFat;
+    }
     /* Some read-only firmware partitions contain the populated prefix of a
      * larger FAT image. Keep its declared FAT type/table geometry, but never
      * make the absent tail addressable. Metadata must fit before subtraction. */
@@ -48,7 +54,7 @@ static int mount_volume(FatVolume *v, uint64_t size, FatRead read, void *context
     v->sector_bytes = bps;
     v->cluster_bytes = bps * spc;
     v->clusters = (uint32_t)reachable;
-    v->fat_offset = (uint64_t)reserved * bps;
+    v->fat_offset = (reserved + (uint64_t)active_fat * fat_sectors) * bps;
     v->root_offset = (reserved + (uint64_t)fats * fat_sectors) * bps;
     v->data_offset = data_sector * bps;
     v->root_entries = root;
@@ -88,6 +94,37 @@ static int next_cluster(FatVolume *v, uint32_t cluster, uint32_t *next)
     return FatOk;
 }
 
+static int end_of_chain(const FatVolume *v, uint32_t next)
+{
+    return next >= (v->fat32 ? 0x0ffffff8u : 0xfff8u);
+}
+
+/* Brent's cycle detection needs one next_cluster per step and constant space. */
+static int validate_chain(FatVolume *v, uint32_t cluster, uint32_t expected)
+{
+    uint32_t checkpoint = cluster, span = 1, distance = 0;
+    const uint32_t limit = expected ? expected : v->clusters;
+    for (uint32_t walked = 1; walked <= limit; ++walked) {
+        if (!valid(v, cluster)) return FatDamaged;
+        int rc = next_cluster(v, cluster, &cluster);
+        if (rc) return rc;
+        if (end_of_chain(v, cluster)) return !expected || walked == expected ? FatOk : FatDamaged;
+        if (cluster == checkpoint) return FatDamaged;
+        if (++distance == span) { checkpoint = cluster; span *= 2; distance = 0; }
+    }
+    return FatDamaged;
+}
+
+int fat_validate_file(FatVolume *v, const FatFile *file)
+{
+    if (!v || !file || !v->cluster_bytes) return FatReadError;
+    if (file->directory) return FatIsDirectory;
+    if (!file->size) return file->first_cluster ? FatDamaged : FatOk;
+    const uint32_t expected = (file->size - 1) / v->cluster_bytes + 1;
+    if (expected > v->clusters) return FatDamaged;
+    return validate_chain(v, file->first_cluster, expected);
+}
+
 static uint8_t upper(char c) {return (uint8_t)(c >= 'a' && c <= 'z' ? c - 32 : c);}
 
 /* The 11-byte directory form of one path component; 0 when it is no 8.3 name. */
@@ -118,6 +155,7 @@ static uint8_t short_sum(const uint8_t *d)
 static void long_part(LongName *l, const uint8_t *d)
 {
     const unsigned seq = d[0] & 0x1f;
+    if ((d[0] & 0xa0) || d[12] || le16(d + 26)) {l->valid = 0; return;}
     if (d[0] & 0x40) {  /* the last part comes first */
         l->valid = seq >= 1 && seq <= LFN_ENTRIES;
         l->count = (uint8_t)seq;
@@ -141,12 +179,13 @@ static int long_matches(const LongName *l, const uint8_t *d, const char *name, s
 }
 
 /* Looks for a name in a directory (the FAT16 fixed root for cluster 0, else a cluster chain): its long name, or its short name. */
-static int find(FatVolume *v, uint32_t cluster, const char *name, size_t length, FatFile *file)
+static int find(FatVolume *v, uint32_t cluster, const char *name, size_t length, FatFile *file, int check)
 {
     uint8_t chunk[512], want[11];
     LongName l;
     l.valid = 0;
     const int has_short = short_name(name, length, want);
+    int matched = 0;
     const int fixed = cluster == 0;
     if (fixed && v->fat32) cluster = v->root_cluster;
     uint64_t at = fixed && !v->fat32 ? v->root_offset : 0;
@@ -163,7 +202,7 @@ static int find(FatVolume *v, uint32_t cluster, const char *name, size_t length,
             if (rc) return rc;
             for (size_t e = 0; e + 32 <= n; e += 32) {
                 const uint8_t *d = chunk + e;
-                if (!d[0]) return FatNotFound;
+                if (!d[0]) return matched ? FatOk : FatNotFound;
                 if (d[0] == 0xe5) {l.valid = 0; continue;}
                 if ((d[11] & 0x3f) == 0x0f) {long_part(&l, d); continue;}
                 int same = long_matches(&l, d, name, length);
@@ -174,24 +213,27 @@ static int find(FatVolume *v, uint32_t cluster, const char *name, size_t length,
                     if (i == 10) same = 1;
                 }
                 if (!same) continue;
+                if (matched) return FatDamaged;
                 file->first_cluster = (uint32_t)le16(d + 26) | (v->fat32 ? (uint32_t)(le16(d + 20) & 0x0fff) << 16 : 0);
                 file->size = le32(d + 28);
                 file->directory = (d[11] & 0x10) != 0;
-                return FatOk;
+                if (!check) return FatOk;
+                matched = 1;
             }
             at += n;
             left -= n;
         }
-        if (fixed && !v->fat32) return FatNotFound;
+        if (fixed && !v->fat32) break;
         uint32_t next;
         const int rc = next_cluster(v, cluster, &next);
         if (rc) return rc;
-        if (next >= (v->fat32 ? 0x0ffffff8u : 0xfff8u)) return FatNotFound;
+        if (end_of_chain(v, next)) break;
         cluster = next;
     }
+    return matched ? FatOk : FatNotFound;
 }
 
-int fat_open(FatVolume *v, const char *path, FatFile *file)
+static int open_path(FatVolume *v, const char *path, FatFile *file, int check)
 {
     FatFile at = {0, 0, 1};  /* the root */
     if (!v || !path || !file) return FatNotFound;
@@ -201,7 +243,11 @@ int fat_open(FatVolume *v, const char *path, FatFile *file)
         while (path[n] && path[n] != '/') ++n;
         if (!n) break;
         if (!at.directory) return FatNotDirectory;
-        const int rc = find(v, at.first_cluster, path, n, &at);
+        if (check && (v->fat32 || at.first_cluster)) {
+            const int rc = validate_chain(v, at.first_cluster ? at.first_cluster : v->root_cluster, 0);
+            if (rc) return rc;
+        }
+        const int rc = find(v, at.first_cluster, path, n, &at, check);
         if (rc) return rc;
         if (at.directory && !valid(v, at.first_cluster)) return FatDamaged;
         path += n;
@@ -210,10 +256,20 @@ int fat_open(FatVolume *v, const char *path, FatFile *file)
     return FatOk;
 }
 
+int fat_open(FatVolume *v, const char *path, FatFile *file)
+{
+    return open_path(v, path, file, 0);
+}
+
+int fat_open_checked(FatVolume *v, const char *path, FatFile *file)
+{
+    return open_path(v, path, file, 1);
+}
+
 int fat_read(FatVolume *v, const FatFile *file, uint64_t offset, void *to, size_t length)
 {
     uint8_t *out = to;
-    if (!v || !file || !to) return FatReadError;
+    if (!v || !file || !to || !v->cluster_bytes) return FatReadError;
     if (file->directory) return FatIsDirectory;
     if (!fits(offset, length, file->size)) return FatRange;
     if (!length) return FatOk;

@@ -128,6 +128,7 @@ void readArgs()
   if (!spk_miplay_valid(int(l.miplay))) l.miplay = 0;   // inside the protection plan only (machdep.piano_audio_miplay at run time)
   l.duplexHold = bootArg("piano-audio-duplex-hold", 0);   // duplex-hold1 A/B: 0 off, 1 the two LPASS votes, 3 also the VA mclk
   if (!ar_hold_valid(int(l.duplexHold))) l.duplexHold = 0;   // level 10 (machdep.piano_audio_duplex_hold at run time)
+  l.asyncAmps = piano_audio_boot_enabled(PE_boot_args(), "piano-audio-async-amps");
   l.spkProbe = l.level >= 9 && piano_audio_spk_probe_enabled(PE_boot_args());
   l.micLateRecovery = piano_audio_boot_enabled(PE_boot_args(), "piano-audio-mic-late-recovery", true);   // mic-late1 (governed default on; =0/bare token off)
   l.micGainRt = piano_audio_boot_enabled(PE_boot_args(), "piano-audio-mic-gain-rt", true);   // mic-gain1 (governed default on: sysctl; =0/bare token off)
@@ -463,7 +464,7 @@ void PianoAudio::devices()
   matched->release();
   const PianoPcmTransport *dsp = gArgs.level >= 8 ? piano_pcm_dsp() : nullptr;
   const PianoPcmTransport *transport = dsp ? dsp : piano_pcm_null();
-  const int r = piano_audio_devices_attach(transport);
+  const int r = piano_audio_devices_attach(transport, dsp ? gArgs.volume : 100);
   char line[200];
   if (r < 0)
     snprintf(line, sizeof line, "none (stage %d: %s)", piano_audio_devices_stage(),

@@ -342,7 +342,7 @@ struct TxModel {
     if (gate.needsReset()) {
       pending.clear();
       stalled = false;
-      gate.resetDone();
+      gate.resetDone(gate.resetEpoch());
     } else if (gate.takeRestart()) {
       ++restarts;
       stalled = false;

@@ -41,7 +41,7 @@ int main(void)
   assert(A(e, 4000, 2293, 182304) == PBS_MOVED && e.expected == 182304);
   // The kernel leaves automatic mode: the user's level is followed, never synced (the slider owns the panel).
   assert(pbs_decide(&e, 4100, 182300, 0, 0, 1, 182304) == PBS_IDLE);
-  assert(pbs_decide(&e, 9000, 182300, 0, 0, 1, 431949) == PBS_IDLE && e.expected == 431949);
+  assert(pbs_decide(&e, 9000, 182300, 0, 0, 1, 431949) == PBS_IDLE && e.expected == -1);
   // A wake gives automatic mode back: the level is seen afresh, then synced; the user's old level is no move.
   assert(pbs_decide(&e, 10000, 2293, 1, 0, 1, 431949) == PBS_IDLE);         // requested, no target yet
   assert(A(e, 10500, 2293, 431949) == PBS_WAIT);
@@ -59,12 +59,15 @@ int main(void)
   pbs_synced(&o, 1, 30080);
   assert(A(o, 7000, 30100, 30080) == PBS_IDLE);
   assert(A(o, 8000, 30100, 43000) == PBS_MOVED);                                        // eco off: CoreBrightness / 0.7
-  // A dark panel is never touched, and the level CoreBrightness has meanwhile is the new baseline.
+  // A dark panel is never touched. The first lit sample establishes the baseline after a wake-time restore.
   struct pbs_state u;
   pbs_init(&u);
   assert(pbs_decide(&u, 1000, 2293, 1, 1, 0, 600000) == PBS_IDLE);
-  assert(pbs_decide(&u, 9000, 2293, 1, 1, 0, 500000) == PBS_IDLE && u.expected == 500000);
-  assert(pbs_decide(&u, 9000, 0, 1, 1, 1, 400000) == PBS_IDLE && u.expected == 400000);
+  assert(pbs_decide(&u, 9000, 2293, 1, 1, 0, 500000) == PBS_IDLE && u.expected == -1);
+  assert(pbs_decide(&u, 9000, 0, 1, 1, 1, 400000) == PBS_IDLE && u.expected == -1);
+  assert(A(u, 9200, 2293, 420000) == PBS_WAIT && u.expected == 420000);
+  assert(A(u, 9201, PBS_MAX_MILLINITS + 1u, 22000) == PBS_IDLE && u.expected == -1);
+  assert(A(u, 9202, 2293, PBS_MAX_MILLINITS + 1LL) == PBS_IDLE && u.expected == -1);
   // corebrightnessd not answering, then restarting with its (synced) preference: a new baseline, never a move.
   struct pbs_state k;
   pbs_init(&k);
@@ -101,6 +104,12 @@ int main(void)
   assert(A(delayed, 2100, 26160, 600000) == PBS_WAIT);
   assert(A(delayed, 3500, 26160, 26159) == PBS_IDLE && delayed.expected == 26159);
   assert(A(delayed, 4000, 26160, 55000) == PBS_MOVED);
+  assert(A(delayed, 4100, 26160, 55000) == PBS_WAIT);
+  assert(A(delayed, 5100, 26160, 55000) == PBS_SYNC);
+  pbs_synced(&delayed, 1, 78000);   // a slider move arrived during read-back
+  assert(A(delayed, 5200, 26160, 78000) == PBS_MOVED);
+  for (uint64_t t = 5201; t <= 5400; ++t)
+    assert(A(delayed, t, 26160, (t % 2) ? PBS_MAX_MILLINITS : 0) == PBS_MOVED);
   puts("sync policy: restore baseline, settle, automatic ramp, tolerance, EDR, the user's move, automatic kept after a move, manual, "
        "wake, dark, restart, back-off and 16.16 passed");
   return 0;

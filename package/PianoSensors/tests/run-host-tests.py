@@ -6,7 +6,8 @@
   wire     PaganiSensors' protobuf and SNS vectors (unchanged test), vector 4 framed by PianoPower's own QcomQrtr.c
   fixed    the integer float conversions and axis maps (PaganiSensors' test)
   orient   the orientation state machine (PaganiSensors' test)
-  persist  read-only ext4 extraction and registry equivalence against synthetic partition images and sensor packs
+  extra    opt-in gyro/mag/proximity: strict payloads, accuracy, units, axes, request vectors and QMI reports (C++ host)
+  persist  read-only ext4 extraction and byte equivalence to production-tool packs made from synthetic registries
   rpc      the FastRPC file service against PaganiSensors' simulated DSP, then a pack made by tools/make-sensor-pack.py
   bringup  the file service's bring-up after the tablet's first S2 (2026-11-14): Linux's metadata page with every invoke, the init2
            framing ladder, the release after the attach (withheld from a dying DSP), the deadline, the guard's file-service strike; and
@@ -44,7 +45,7 @@ REPO_OUT = PKG.parents[1] / 'out' / 'host-tests'   # ignored; the pack tool writ
 POWER = PKG.parent / 'PianoPower'
 AUTO = PKG.parent / 'PianoAuto'   # AutoStream.c, AutoLight.c: the streams' off/on lifecycle and the light chain (level 4)
 PORTABLE = ('SensorsGuard.c', 'SensorsPolicy.c', 'SensorsPb.c', 'SensorsSsc.c', 'SensorsRpc.c', 'SensorsArena.c', 'SensorsPack.c', 'SensorsFixed.c',
-            'SensorsOrient.c', 'SensorsClient.c', 'SensorsLoad.c', 'FatVolume.c', 'SensorsStream.c', 'SensorsAddon.c')
+            'SensorsOrient.c', 'SensorsClient.c', 'SensorsLoad.c', 'FatVolume.c', 'SensorsStream.c', 'SensorsAddon.c', 'SensorsExtra.c')
 INCLUDE = PKG.parent / 'include'   # PianoAdspContract.h
 CFLAGS = ['-std=c11', '-Wall', '-Wextra', '-Werror', '-O1', '-g', '-fsanitize=address,undefined', '-fno-sanitize-recover=all']
 
@@ -63,12 +64,51 @@ def run(exe, *args):
         sys.exit(f'FAIL: {exe.name}')
 
 
-def persist_tests(out):
+def persist_tests(out, scratch):
     pack = out / 'SensorsPack.o'
     subprocess.run([os.environ.get('CC', 'cc'), *CFLAGS, '-c', str(PKG / 'SensorsPack.c'), '-o', str(pack)], check=True)
     exe = out / 'persist_ext4_ro_host'
     subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++17', *CFLAGS[1:], str(HERE / 'persist_ext4_ro_host.cpp'),
                     str(pack), '-o', str(exe)], check=True)
+    run(exe)
+
+    # Feed the existing pack producer the synthetic inputs used to build the ext4 fixture.
+    tree = out / 'ext4-tree'
+    archive = out / 'ext4-registry.tar'
+    run(exe, '--fixture-tree', tree)
+    with tarfile.open(archive, 'w') as tar:
+        tar.add(tree / 'sensors/registry', arcname='synthetic/registry')
+    pack = scratch / 'ext4.pack'
+    base = scratch / 'ext4-base.pack'
+    rom = rom_config(out / 'ext4-rom')
+    for dest, extra in [(base, ()), (pack, ('--registry-tar', archive))]:
+        result = tool('--rom-config', rom, '--out', dest, *extra)
+        if result.returncode:
+            sys.exit(f'FAIL: make-sensor-pack for S6 fixture: {result.stdout}{result.stderr}')
+    run(exe, '--verify-pack', pack, base)
+
+    mke2fs = shutil.which('mke2fs')
+    if mke2fs:
+        image = out / 'ext4-inline.img'
+        subprocess.run([mke2fs, '-q', '-t', 'ext4', '-O', 'inline_data', '-b', '4096', '-d', str(tree), str(image), '4096'],
+                       check=True, capture_output=True)
+        run(exe, '--verify-pack', pack, base, image)
+    else:
+        print('SKIP mke2fs synthetic fixture: mke2fs unavailable')
+
+
+def extra_tests(out):
+    sources = [PKG / f'Sensors{name}.c' for name in ('Extra', 'Pb', 'Ssc', 'Fixed', 'Stream', 'Policy', 'Orient')]
+    sources += [AUTO / 'AutoStream.c', AUTO / 'AutoLight.c']
+    includes = ['-I', str(PKG), '-I', str(INCLUDE), '-I', str(AUTO)]
+    objects = []
+    for source in sources:
+        obj = out / (source.stem + '-extra.o')
+        subprocess.run([os.environ.get('CC', 'cc'), *CFLAGS, *includes, '-c', str(source), '-o', str(obj)], check=True)
+        objects.append(obj)
+    exe = out / 'sensors_extra_host'
+    subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++17', *CFLAGS[1:], *includes,
+                    str(HERE / 'sensors_extra_host.cpp'), *map(str, objects), '-o', str(exe)], check=True)
     run(exe)
 
 
@@ -239,7 +279,7 @@ def addon_checks(pack, scratch):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    suites = ('wire', 'fixed', 'orient', 'persist', 'rpc', 'bringup', 'pack', 'piano', 'streams', 'load', 'addon', 'kernel')
+    suites = ('wire', 'fixed', 'orient', 'extra', 'persist', 'rpc', 'bringup', 'pack', 'piano', 'streams', 'load', 'addon', 'kernel')
     parser.add_argument('--only', action='append', default=[], choices=suites)
     args = parser.parse_args()
     want = set(args.only) or set(suites)
@@ -252,12 +292,14 @@ def main():
             run(build(out, 'fixed', [HERE / 'fixed.c', *src('SensorsFixed.c')], ['-lm']))
         if 'orient' in want:
             run(build(out, 'orient', [HERE / 'orient.c', *src('SensorsOrient.c')], ['-lm']))
-        if 'persist' in want:
-            persist_tests(out)
+        if 'extra' in want:
+            extra_tests(out)
         pack = None
         REPO_OUT.mkdir(parents=True, exist_ok=True)
         scratch = Path(tempfile.mkdtemp(prefix='sensor-pack-', dir=REPO_OUT))   # the only place a pack may be written
         atexit.register(shutil.rmtree, scratch, True)                            # made-up packs only, gone also after a FAIL
+        if 'persist' in want:
+            persist_tests(out, scratch)
         if 'pack' in want or 'rpc' in want or 'load' in want or 'addon' in want:
             (out / 'dump').mkdir()
             pack = pack_checks(out / 'dump', scratch)
@@ -275,7 +317,8 @@ def main():
                                      POWER / 'QcomQrtr.c'], ['-lm', '-I', str(INCLUDE)]))
         if 'streams' in want:
             run(build(out, 'streams', [HERE / 'streams.c', *src('SensorsStream.c', 'SensorsSsc.c', 'SensorsPb.c', 'SensorsPolicy.c',
-                                                               'SensorsFixed.c', 'SensorsOrient.c', 'SensorsGuard.c', 'SensorsClient.c'),
+                                                               'SensorsFixed.c', 'SensorsOrient.c', 'SensorsGuard.c', 'SensorsClient.c',
+                                                               'SensorsExtra.c'),
                                        AUTO / 'AutoStream.c', AUTO / 'AutoLight.c'],
                       ['-lm', '-I', str(PKG), '-I', str(INCLUDE), '-I', str(AUTO)]))
         if 'load' in want:

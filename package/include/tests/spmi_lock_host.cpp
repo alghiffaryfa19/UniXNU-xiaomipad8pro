@@ -103,28 +103,31 @@ static void testProtocol()
   CHECK(none.kind == PianoSpmiTokenNone && tMaskDepth == 0);
   piano_spmi_give(nullptr, none);
 
-  // contention: another thread holds it for a while; we wait (unmasked), then get it and count the wait
+  // contention: another thread holds it until we have spun unmasked; we wait, then get it and count the wait
   {
     std::atomic<bool> held{false}, release{false};
     std::thread other([&] {
       PianoSpmiToken x = piano_spmi_take(&b);
-      held = true;
-      while (!release) std::this_thread::yield();
+      held.store(true, std::memory_order_release);
+      while (!release.load(std::memory_order_acquire)) std::this_thread::yield();
       piano_spmi_give(&b, x);
     });
-    while (!held) std::this_thread::yield();
-    std::thread releaser([&] {
-      for (int i = 0; i < 2000; ++i) std::this_thread::yield();
-      release = true;
-    });
+    while (!held.load(std::memory_order_acquire)) std::this_thread::yield();
+    // No take-over here (a contended host scheduler may park the holder past PianoSpmiDefaultBoundUs; the bound is tested below).
+    a.bound_us = 0xffffffffu;
+    unsigned waits = 0;
+    gSpinHook = [&] {
+      if (++waits == 16) release.store(true, std::memory_order_release);
+    };
     gMaskedSpins = 0;
     PianoSpmiToken y = piano_spmi_take(&a);
+    gSpinHook = nullptr;
+    a.bound_us = 0;
     CHECK(y.kind == PianoSpmiTokenOuter && w.owner == a.tag);
     CHECK(a.contended == 1 && a.last_other == b.tag && w.contended == 1 && w.last_waiter == a.tag && w.last_holder == b.tag);
-    CHECK(gMaskedSpins == 0);
+    CHECK(gMaskedSpins == 0 && waits >= 16);
     piano_spmi_give(&a, y);
     other.join();
-    releaser.join();
     CHECK(w.owner == 0 && a.taken_over == 0 && b.lost == 0);
   }
 

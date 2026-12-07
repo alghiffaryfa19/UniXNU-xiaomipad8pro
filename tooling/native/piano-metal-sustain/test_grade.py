@@ -9,6 +9,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from grade import cadence_windows, interval_metrics
+
 
 GRADER = Path(__file__).with_name('grade.py')
 BEGIN = 'PIANO_METAL_SUSTAIN Fixture BEGIN\n'
@@ -111,8 +113,45 @@ class GradeTests(unittest.TestCase):
         self.assertIn('touch_contacts=0 browser_accelerator_opens=0', result.stdout)
         self.assertIn('undisturbed_windows=60/60', result.stdout)
         self.assertIn('min_10s_fps=30.00', result.stdout)
-        self.assertIn('WINDOW index=3 fps=30.00 p99_ms=34.00 gpu_work_max_ms=5.000', result.stdout)
+        self.assertIn('WINDOW index=3 fps=30.00 p50_ms=33.00 p95_ms=34.00 p99_ms=34.00 max_ms=34.00', result.stdout)
+        self.assertIn('COMPLETION_CADENCE duplicates=0 outside=0 p50_ms=33.00 p95_ms=34.00 p99_ms=34.00', result.stdout)
+        self.assertIn('PRESENT_CADENCE missing=18000 duplicates=0 outside=0 p50_ms=na', result.stdout)
         self.assertEqual(result.stdout.count('gpu_work_max_ms='), 60)
+
+    def test_cadence_uses_event_window_and_keeps_cross_window_gap(self):
+        counts, intervals, duplicates, outside = cadence_windows(
+            [110.020, 99.9, 109.990, 110.000, 110.000, 120.000], 100, 2)
+        self.assertEqual(counts, [1, 2])
+        self.assertEqual(intervals, [[], [10_000_000, 20_000_000]])
+        self.assertEqual((duplicates, outside), (1, 2))
+
+    def test_nearest_rank_histogram_and_nominal_slots(self):
+        intervals = [16_666_667] * 95 + [20_000_000] * 3 + [50_000_000, 100_000_001]
+        quantiles, histogram, missed, stutters, stalls = interval_metrics(intervals)
+        self.assertEqual(quantiles, (16.666667, 16.666667, 50.0, 100.000001))
+        self.assertEqual((sum(histogram), histogram[7:9], histogram[-3:]), (100, [95, 3], [1, 0, 1]))
+        self.assertEqual((missed, stutters, stalls), (7, 2, 1))
+        self.assertEqual(interval_metrics([8_333_333, 16_666_667], hz=120)[2:], (1, 1, 0))
+        self.assertIsNone(interval_metrics([])[0])
+
+    def test_gpubench_csv_keeps_completion_and_presentation_distinct(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'frames.csv'
+            path.write_text('idx,measured,status,completed_ms,presented_ms\n'
+                            '0,0,1,101,110\n1,1,1,1020,1024\n2,1,1,1036,1024\n'
+                            '3,1,1,1054,0\n4,1,4,0,0\n5,1,1,2000,2011\n')
+            command = [sys.executable, str(GRADER), '--gpubench-csv', str(path),
+                       '--warmup', '1', '--seconds', '1', '--fps', '60']
+            result = subprocess.run(command, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('completed=4 pending=0 errors=0 no_drawable=0 skipped=1', result.stdout)
+            self.assertIn('COMPLETION_CADENCE fps=3.00 missing=0 duplicates=0 outside=1 p50_ms=16.00', result.stdout)
+            self.assertIn('PRESENT_CADENCE fps=1.00 missing=1 duplicates=1 outside=1 p50_ms=na', result.stdout)
+            with path.open('a') as stream:
+                stream.write('6,1,2,1120,0\n')
+            result = subprocess.run(command, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn('errors=1', result.stdout)
 
     def test_undisturbed_high_p99_fails(self):
         result = self.grade(slow_p99=True)

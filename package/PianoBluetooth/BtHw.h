@@ -107,6 +107,7 @@ constexpr Pin kPins[] = {{"CTS", 24, 1, -1, false}, {"RTS", 25, 1, -1, false}, {
                          {"RX", 27, 1, 1, false},   {"WLAN_EN", 16, 0, -1, true}, {"SW_CTRL", 18, 0, 0, false}};
 constexpr unsigned kPinCount = sizeof kPins / sizeof kPins[0];
 enum : unsigned { kPinCts = 0, kPinRts, kPinTx, kPinRx, kPinWlanEn, kPinSwCtrl };
+constexpr unsigned kWlanPerstGpio = 102;   // PCIe0 reset, read only by Bluetooth
 constexpr uint64_t tlmmCfg(unsigned gpio) { return kTlmm + uint64_t(gpio) * kTlmmStride; }
 constexpr uint64_t tlmmIo(unsigned gpio) { return tlmmCfg(gpio) + 4; }
 // Level 3's window: gpio0 .. gpio28 (WLAN_EN 16, SW_CTRL 18, the UART 24..27), never written but for the four UART pins.
@@ -132,7 +133,7 @@ inline bool pgLvMv(uint8_t subtype) { return subtype >= 0x10 && subtype <= 0x15;
 // EN), each read back, and only these five registers of this one peripheral (DIG_IN_CTL, DIG_OUT_CTL and the analog pass-through
 // are kept as they read: the DT names no strength). When the four configuration registers already read as the DT's state (the
 // stock "bt_uwb_en" state level 1 expects), only DIG_OUT_SOURCE_CTL is written.
-constexpr uint8_t kPgModeOutput = 1, kPgVin1 = 1;
+constexpr uint8_t kPgModeOutput = 1, kPgModeInputOutput = 2, kPgVin1 = 1;
 // The SPMI arbiter v7's owner channels (DT spmi@c400000 chnls 0xc500000): 0x1000 per APID, command +0x00 (opcode 0 = extended
 // write, register << 4, bytes - 1), status +0x08 (bit 0 done, bits 1..3 failure, denied, dropped), write data +0x10. The arbiter
 // takes a write only from the APID's owner EE (the cnfg table, SpmiObserver.h), so level 2 maps the channel only for an APID that

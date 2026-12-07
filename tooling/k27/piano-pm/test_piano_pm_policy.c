@@ -122,53 +122,61 @@ test_wake(void)
 {
 	struct piano_pm_wake b;
 	/* power key up at entry: a press wakes */
-	piano_pm_wake_arm(&b, PIANO_SRC_POWER, true, 0x00, true, 1, true, 0, 0, false, 0);
+	piano_pm_wake_arm(&b, PIANO_SRC_POWER, true, true, 0x00, true, 1, true, 0, false, 0);
 	CHECK(b.src == PIANO_SRC_POWER, "power key armed, got %#x", b.src);
 	CHECK(piano_pm_wake_check(&b, true, 0x00, 0, 0, false, 0) == 0, "nothing pressed");
 	CHECK(piano_pm_wake_check(&b, false, 0x80, 0, 0, false, 0) == 0, "an unreadable sample is no press");
 	CHECK(piano_pm_wake_check(&b, true, 0x80, 0, 0, false, 0) == PIANO_PM_WAKE_POWER_KEY, "press");
 	/* held at entry (the press that asked for sleep): only a new press wakes */
-	piano_pm_wake_arm(&b, PIANO_SRC_POWER, true, 0x80, true, 1, true, 0, 0, false, 0);
+	piano_pm_wake_arm(&b, PIANO_SRC_POWER, true, true, 0x80, true, 1, true, 0, false, 0);
 	CHECK(piano_pm_wake_check(&b, true, 0x80, 0, 0, false, 0) == 0, "still held");
 	CHECK(piano_pm_wake_check(&b, true, 0x00, 0, 0, false, 0) == 0, "released");
 	CHECK(piano_pm_wake_check(&b, true, 0x80, 0, 0, false, 0) == PIANO_PM_WAKE_POWER_KEY, "pressed again");
-	/* no PON reading: power and volume-down disarmed */
-	piano_pm_wake_arm(&b, PIANO_SRC_POWER | PIANO_SRC_VOLUME_DOWN, false, 0, true, 1, true, 0, 0, false, 0);
+	/* no PON APID: power and volume-down disarmed */
+	piano_pm_wake_arm(&b, PIANO_SRC_POWER | PIANO_SRC_VOLUME_DOWN, false, false, 0, true, 1, true, 0, false, 0);
 	CHECK(b.src == 0, "no PON: nothing armed, got %#x", b.src);
+	/* A mapped observer with a transient baseline read failure stays eligible. */
+	piano_pm_wake_arm(&b, PIANO_SRC_POWER | PIANO_SRC_VOLUME_DOWN, true, false, 0, true, 1, true, 0, false, 0);
+	CHECK(!b.pon_known && b.src == (PIANO_SRC_POWER | PIANO_SRC_VOLUME_DOWN), "PON retries");
+	CHECK(piano_pm_wake_check(&b, false, 0, 0, 0, false, 0) == 0 && !b.pon_known, "failure cannot prime PON");
+	CHECK(piano_pm_wake_check(&b, true, 0xc0, 0, 0, false, 0) == 0 && b.pon_known, "first good sample is baseline");
+	CHECK(piano_pm_wake_check(&b, true, 0xc0, 0, 0, false, 0) == 0, "both still held");
+	CHECK(piano_pm_wake_check(&b, true, 0, 0, 0, false, 0) == 0, "release");
+	CHECK(piano_pm_wake_check(&b, true, 0x80, 0, 0, false, 0) == PIANO_PM_WAKE_POWER_KEY, "fresh press wakes");
 	/* volume-down only when asked for */
-	piano_pm_wake_arm(&b, PIANO_SRC_POWER, true, 0, true, 1, true, 0, 0, false, 0);
+	piano_pm_wake_arm(&b, PIANO_SRC_POWER, true, true, 0, true, 1, true, 0, false, 0);
 	CHECK(piano_pm_wake_check(&b, true, 0x40, 0, 0, false, 0) == 0, "volume-down not armed");
-	piano_pm_wake_arm(&b, PIANO_SRC_POWER | PIANO_SRC_VOLUME_DOWN, true, 0, true, 1, true, 0, 0, false, 0);
+	piano_pm_wake_arm(&b, PIANO_SRC_POWER | PIANO_SRC_VOLUME_DOWN, true, true, 0, true, 1, true, 0, false, 0);
 	CHECK(piano_pm_wake_check(&b, true, 0x40, 0, 0, false, 0) == PIANO_PM_WAKE_VOLUME_DOWN, "volume-down");
 	/* the cover: armed only when closed at entry (hall low), wakes after two open readings */
-	piano_pm_wake_arm(&b, PIANO_SRC_LID, true, 0, true, 1, true, 0, 0, false, 0);
+	piano_pm_wake_arm(&b, PIANO_SRC_LID, true, true, 0, true, 1, true, 0, false, 0);
 	CHECK(!(b.src & PIANO_SRC_LID), "cover open at entry: no cover wake");
-	piano_pm_wake_arm(&b, PIANO_SRC_LID, true, 0, true, 0, true, 0, 0, false, 0);
+	piano_pm_wake_arm(&b, PIANO_SRC_LID, true, true, 0, true, 0, true, 0, false, 0);
 	CHECK(b.src & PIANO_SRC_LID, "cover closed at entry: armed");
 	CHECK(piano_pm_wake_check(&b, true, 0, 1, 0, false, 0) == 0, "one open reading");
 	CHECK(piano_pm_wake_check(&b, true, 0, 0, 0, false, 0) == 0, "closed again (a glitch)");
 	CHECK(piano_pm_wake_check(&b, true, 0, 1, 0, false, 0) == 0, "open once more");
 	CHECK(piano_pm_wake_check(&b, true, 0, 1, 0, false, 0) == PIANO_PM_WAKE_LID, "open twice in a row: wake");
-	piano_pm_wake_arm(&b, PIANO_SRC_LID, true, 0, false, 0, true, 0, 0, false, 0);
+	piano_pm_wake_arm(&b, PIANO_SRC_LID, true, true, 0, false, 0, true, 0, false, 0);
 	CHECK(!(b.src & PIANO_SRC_LID), "no hall reading: no cover wake");
-	/* the keyboard's status line: cover open, raw status latched by its owner, nothing latched yet */
-	piano_pm_wake_arm(&b, PIANO_SRC_KEYBOARD, true, 0, true, 1, true, PIANO_TLMM_RAW_STATUS | 0x8, 0, false, 0);
+	/* the keyboard's status line: cover open, raw status armed by its owner */
+	piano_pm_wake_arm(&b, PIANO_SRC_KEYBOARD, true, true, 0, true, 1, true, PIANO_TLMM_RAW_STATUS | 0x8, false, 0);
 	CHECK(b.src & PIANO_SRC_KEYBOARD, "keyboard armed");
 	CHECK(piano_pm_wake_check(&b, true, 0, 0, 0, false, 0) == 0, "no edge");
 	CHECK(piano_pm_wake_check(&b, true, 0, 0, 1, false, 0) == PIANO_PM_WAKE_KEYBOARD, "a latched rising edge");
-	piano_pm_wake_arm(&b, PIANO_SRC_KEYBOARD, true, 0, true, 0, true, PIANO_TLMM_RAW_STATUS, 0, false, 0);
+	piano_pm_wake_arm(&b, PIANO_SRC_KEYBOARD, true, true, 0, true, 0, true, PIANO_TLMM_RAW_STATUS, false, 0);
 	CHECK(!(b.src & PIANO_SRC_KEYBOARD), "cover closed: no keyboard wake");
-	piano_pm_wake_arm(&b, PIANO_SRC_KEYBOARD, true, 0, true, 1, true, 0, 0, false, 0);
+	piano_pm_wake_arm(&b, PIANO_SRC_KEYBOARD, true, true, 0, true, 1, true, 0, false, 0);
 	CHECK(!(b.src & PIANO_SRC_KEYBOARD), "no raw status configured: no keyboard wake");
-	piano_pm_wake_arm(&b, PIANO_SRC_KEYBOARD, true, 0, true, 1, true, PIANO_TLMM_RAW_STATUS, 1, false, 0);
-	CHECK(!(b.src & PIANO_SRC_KEYBOARD), "an edge already latched: not armed");
+	piano_pm_wake_arm(&b, PIANO_SRC_KEYBOARD, true, true, 0, true, 1, true, PIANO_TLMM_RAW_STATUS, false, 0);
+	CHECK(piano_pm_wake_check(&b, true, 0, 0, 1, false, 0) == PIANO_PM_WAKE_KEYBOARD, "an edge between arm and freeze wakes");
 	/* USB-C: any change of the attach bit */
-	piano_pm_wake_arm(&b, PIANO_SRC_USB, true, 0, true, 1, true, 0, 0, true, 0x01);
+	piano_pm_wake_arm(&b, PIANO_SRC_USB, true, true, 0, true, 1, true, 0, true, 0x01);
 	CHECK(b.src & PIANO_SRC_USB, "usb armed");
 	CHECK(piano_pm_wake_check(&b, true, 0, 0, 0, true, 0x03) == 0, "still attached (CC bit changes nothing)");
 	CHECK(piano_pm_wake_check(&b, true, 0, 0, 0, false, 0x00) == 0, "an unreadable sample is no change");
 	CHECK(piano_pm_wake_check(&b, true, 0, 0, 0, true, 0x00) == PIANO_PM_WAKE_USB, "detached");
-	piano_pm_wake_arm(&b, PIANO_SRC_USB, true, 0, true, 1, true, 0, 0, false, 0);
+	piano_pm_wake_arm(&b, PIANO_SRC_USB, true, true, 0, true, 1, true, 0, false, 0);
 	CHECK(!(b.src & PIANO_SRC_USB), "no Type-C reading: not armed");
 }
 

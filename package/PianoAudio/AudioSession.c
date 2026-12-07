@@ -135,11 +135,25 @@ static void plan_send(AudioSession *s, uint32_t now)
         s->in_flight = 0;
         ar_seq_timeout(&s->seq);
     }
-    if (s->in_flight || s->held) return;
+    if (s->unsent && now - s->queued_at >= s->cfg.answer_ms) {
+        s->unsent = 0;
+        LOG(s, "dsp: enqueue expired for %s%s", s->pending_undo ? "undo: " : "", ar_seq_step_name(&s->seq, s->pending_step));
+        ar_seq_unsent(&s->seq);
+    }
+    if (s->in_flight) return;
+    if (s->phase == PhAbort && (s->seq.state == ArSeqIdle || s->seq.state == ArSeqUp || (s->unsent && !s->pending_undo))) {
+        if (s->unsent) {
+            s->unsent = 0;
+            s->seq.state = ArSeqIdle;
+        }
+        ar_seq_abort(&s->seq, ArSeqErrAbort, 0);
+    }
+    if (s->held) return;
     if (!s->unsent) {
         const uint32_t n = ar_seq_next(&s->seq, s->pkt, sizeof s->pkt);
         if (!n) return;
         s->unsent = n;
+        s->queued_at = now;
         s->pending_undo = s->seq.pending_undo;
         s->pending_step = s->pending_undo ? (int)s->seq.undo_next : (int)s->seq.done;
         LOG(s, "dsp: -> %s%s (%s, %u bytes, token %#x, from port %#x)", s->pending_undo ? "undo: " : "",
@@ -460,7 +474,7 @@ static int speaker_prepare(AudioSession *s)
 static void finish(AudioSession *s, uint32_t now)
 {
     /* levels 8-10 take over what levels 5 and 6 set up, when everything below them passed and nothing went off */
-    s->kept = s->cfg.keep && !s->off && s->cfg.dsp && s->amps_ready && s->speaker_ok && s->result[4] == AudioLevelPassed &&
+    s->kept = s->cfg.keep && !s->off && !s->seq.mapping_uncertain && s->cfg.dsp && s->amps_ready && s->speaker_ok && s->result[4] == AudioLevelPassed &&
               s->result[5] == AudioLevelPassed && s->result[6] == AudioLevelPassed && s->result[7] != AudioLevelFailed &&
               s->amps.configured == (1u << AUDIO_AMPS) - 1u && !s->amps.started;
     if (s->kept) {
@@ -469,7 +483,7 @@ static void finish(AudioSession *s, uint32_t now)
         audio_amps_hold(&s->amps);
         LOG(s, "the amplifiers muted, powered down and held in reset");
     }
-    if (s->smmu_done) dma_zero(s, 0, AUDIO_DMA_BYTES);
+    if (s->smmu_done && !s->seq.mapping_uncertain) dma_zero(s, 0, AUDIO_DMA_BYTES);
     if (s->pins_on && s->ops.tdm_pins && !s->kept) {
         (void)s->ops.tdm_pins(s->ops.ctx, 0);
         s->pins_on = 0;
@@ -646,7 +660,8 @@ static void go_off(AudioSession *s, uint32_t now)
     LOG(s, "dsp: guard OFF: %s: no DSP command goes out any more in this boot; the amplifiers muted, powered down and held in reset",
         adg_reason(s->guard ? s->guard->reason : AdgReasonOwner));
     if (s->amps.io.bus && (s->amps.present || s->amps.released)) audio_amps_hold(&s->amps);
-    if (s->smmu_done) dma_zero(s, 0, AUDIO_DMA_BYTES);
+    if (s->in_flight && s->seq.pending_opcode == AR_OP_MEM_MAP) s->seq.mapping_uncertain = 1;
+    if (s->smmu_done && !s->seq.mapping_uncertain) dma_zero(s, 0, AUDIO_DMA_BYTES);
     if (s->seq_active) {
         ar_seq_abort(&s->seq, ArSeqErrDspDown, 1);
         (void)ar_seq_next(&s->seq, s->pkt, sizeof s->pkt);   /* without the DSP: only the local undos run */
@@ -747,13 +762,15 @@ void audio_session_abort(AudioSession *s, int hard, uint32_t now_ms)
     if (s->finished) return;
     LOG(s, "stopped by the owner%s: the amplifiers muted and powered down, the plan undone", hard ? " (without DSP commands)" : "");
     if (s->amps.io.bus && s->amps.present) (void)audio_amps_off(&s->amps);
-    if (s->smmu_done) dma_zero(s, 0, AUDIO_DMA_BYTES);
+    if (s->smmu_done && !s->seq.mapping_uncertain && !(s->in_flight && s->seq.pending_opcode == AR_OP_MEM_MAP))
+        dma_zero(s, 0, AUDIO_DMA_BYTES);
     const unsigned level = level_of(s->phase);
     if (level) result(s, level, AudioLevelFailed, "stopped by the owner");
     skip_from(s, level ? level + 1 : 4, "stopped by the owner");
     s->streaming = 0;
     if (hard || s->off || !s->seq_active || s->phase == PhBegin) {
         if (s->seq_active) {
+            if (s->unsent) ar_seq_unsent(&s->seq);
             ar_seq_abort(&s->seq, ArSeqErrDspDown, 1);
             (void)ar_seq_next(&s->seq, s->pkt, sizeof s->pkt);
         }
@@ -763,6 +780,5 @@ void audio_session_abort(AudioSession *s, int hard, uint32_t now_ms)
         return;
     }
     s->stopping = 1;
-    ar_seq_abort(&s->seq, ArSeqErrAbort, 0);
     enter(s, PhAbort, now_ms);
 }

@@ -285,9 +285,88 @@ static void test_light(void)
     printf("PASS light: first sample at once, smoothing only while moving, off with the display and the lid, a fresh start at wake\n");
 }
 
+static void test_light_after_idle(void)
+{
+    for (PsAlsCurve curve = PS_ALS_LEGACY; curve <= PS_ALS_REFERENCE; ++curve) {
+        PasConfig c;
+        pas_defaults(&c);
+        pal_init(&light, &c);
+        pal_select_curve(&light, curve, 1, PA_SDR_MIN_CODE);
+        pal_conditions(&light, 1, 1, 1, 0);
+        light_enable(0);
+        const int32_t dark = ps_als_target_permille(curve, PA_SDR_MIN_CODE, 0);
+        const int32_t bright = ps_als_target_permille(curve, PA_SDR_MIN_CODE, 12000);
+        CHECK(pal_event(&light, float_bits(0), 100) == dark && pal_deadline(&light, 100) == 0);
+
+        const uint64_t lamp_on = 300000;
+        int32_t last = pal_event(&light, float_bits(12000), lamp_on);
+        CHECK(last > dark && last <= dark + (bright - dark) / 4);
+        CHECK(pal_deadline(&light, lamp_on) == lamp_on + PS_ALS_PUBLISH_MS);
+        while (light.tick_at && light.tick_at <= lamp_on + 10000) {
+            const int32_t next = pal_tick(&light, light.tick_at);
+            if (next < 0) continue;
+            CHECK(next > last && next <= bright);
+            last = next;
+        }
+        CHECK(last == bright && pal_settled(&light) && pal_deadline(&light, lamp_on + 10000) == 0);
+
+        const uint64_t lamp_off = lamp_on + 300000;
+        last = pal_event(&light, float_bits(0), lamp_off);
+        CHECK(last < bright && last >= bright - (bright - dark) / 10);
+        CHECK(pal_deadline(&light, lamp_off) == lamp_off + PS_ALS_PUBLISH_MS);
+        while (light.tick_at && light.tick_at <= lamp_off + 30000) {
+            const int32_t next = pal_tick(&light, light.tick_at);
+            if (next < 0) continue;
+            CHECK(next < last && next >= dark);
+            last = next;
+        }
+        CHECK(last == dark && pal_settled(&light) && pal_deadline(&light, lamp_off + 30000) == 0);
+    }
+
+    PsAls a;
+    ps_als_init(&a);
+    CHECK(ps_als_step(&a, 1, 0, 0) == 40);
+    CHECK(ps_als_step(&a, 1, 10000000, 250) > 40);
+    CHECK(ps_als_step(&a, 0, 0, UINT64_C(1) << 48) == 1000);
+    puts("PASS light after idle: both curves ramp monotonically in both directions and park at the endpoints");
+}
+
+static void test_light_clock(void)
+{
+    PasConfig c;
+    pas_defaults(&c);
+    pal_init(&light, &c);
+    const uint64_t on = UINT64_MAX - 499;
+    pal_conditions(&light, 1, 1, 1, on);
+    light_enable(on);
+    CHECK(pal_event(&light, float_bits(0), on) == 40);
+    const int32_t up = pal_event(&light, float_bits(12000), on + 250);
+    CHECK(up > 40 && up < 1000 && pal_deadline(&light, on + 250) == 1);
+    CHECK(pal_tick(&light, UINT64_MAX) == -1 && pal_tick(&light, 0) == -1);
+    const int32_t wrapped = pal_tick(&light, 1);
+    CHECK(wrapped > up && wrapped < 1000);
+
+    /* Reverse the goal before a publish, then roll back. The unpublished value stays held. */
+    CHECK(pal_event(&light, float_bits(0), 30) == -1);
+    const uint32_t before = light.als.smooth_q16;
+    CHECK(pal_deadline(&light, 20) == 20);
+    CHECK(pal_tick(&light, 20) == -1 && light.als.smooth_q16 == before);
+    CHECK(pal_tick(&light, 269) == -1);
+    const int32_t down = pal_tick(&light, 270);
+    CHECK(down < wrapped && down >= 40);
+
+    /* An event published just before a reversal can leave an unpublished intermediate value. */
+    CHECK(pal_event(&light, float_bits(12000), 300) == -1);
+    CHECK(pal_event(&light, float_bits(0), 290) == -1 && light.target == down);
+    CHECK(pal_deadline(&light, 290) == 540);
+    puts("PASS light clock: wrapping timers, rollback during a ramp, and rapid reversals");
+}
+
 static void stream_tests(void)
 {
     test_stream();
     test_light();
+    test_light_after_idle();
+    test_light_clock();
 }
 #endif

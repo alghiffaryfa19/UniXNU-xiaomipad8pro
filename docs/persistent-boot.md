@@ -4,9 +4,14 @@
 
 - Never write Android `userdata`, `super`, `metadata`, any `_b` partition, or firmware partitions such as `xbl`, `abl`,
   `tz`, `hyp`, `vbmeta`, `dtbo` and `persist`. `boot_b` is backed up only. Confirm the target against the live partition map.
-- Before each authorized write, verify the backup of the affected region against the pre-write SHA-256 and independently
-  read back the saved bytes. After the write, read back the target from the medium and compare its SHA-256 with the expected
-  result. Stop on any mismatch and keep the verified rollback set.
+- **Standing install policy (2026-11-27, `OWNER-2017`):**
+  1. Keep the one-time stock backups of the original Xiaomi partitions permanently; routine installs no longer take repeated
+     full partition backups of `boot_a`, `vendor_boot_a`, `init_boot_a`, ESP or `linux_data` stores before each write.
+  2. Before each authorized write: record the SHA-256 of the new image and of the rollback image, confirm the rollback image
+     exists on disk and is flashable, then write directly, read back the target from the medium and compare its SHA-256 with
+     the expected result, and run cold-boot verification as before. Stop on any mismatch and keep the verified rollback set.
+  3. **Hard exception:** any partition holding device-unique non-regenerable data (`persist`, modem/EFS calibration) must
+     still be backed up and SHA-256 verified before any write; the normal install flow does not touch those partitions.
 - Use `data-persist=0` for routine RAM tests and check the effective arguments after the ADT merge. The M5 durability and
   throughput tests have a separately confirmed, disposable scratch window. The owner's Data store stays protected.
   M5 `data-store-write-back=1` remains opt-in. Both write-back and queue mode default to `0`.
@@ -65,14 +70,22 @@ APFS pool. The FD and ADT pair provides the 13 GiB XNU memory window.
 [Support status](STATUS.md) · [November 26 results](results-2026-11-26.md) ·
 [Concurrent Data mode](data-store.md#concurrent-mode-at-boot-piano-data-concurrent-2026-11-26)
 
-For a daily update, qualify the exact payload on RAM, back up affected regions, write only changed parts and verify them by
-read-back. A disk-boot check confirms the expected profile and resumed Data. See the ESP guide for the rollback order when
+For a daily update, qualify the exact payload on RAM, record the new and rollback image SHA-256 hashes, confirm the
+flashable rollback image and permanent stock Xiaomi backups on disk (`OWNER-2017`; no repeated per-install full partition
+backup of `boot_a`/`vendor_boot_a`/`init_boot_a`/ESP/`linux_data`), write only changed parts and verify them by
+read-back. A cold disk-boot check confirms the expected profile and resumed Data. See the ESP guide for the rollback order when
 an update also changes the Data-side layer. The second-unit guide records the remaining reproduction gaps.
 [Daily updates and rollback](install-esp-v3.md#daily-update-and-rollback) · [Second-unit install guide](../skills/install-piano-macos/SKILL.md) ·
 [Troubleshooting](troubleshooting.md)
 
 ## Current maintenance and verification gates
 
+- **ESP preflight and daily rollback.** `esp`, `esp-final` and `esp-delta` check the image's SHA-256, FAT32 geometry and every
+  kernel collection's Mach-O XML `__PRELINK_INFO` before the session contacts the tablet. For a routine update, keep the
+  image and build record named by `installed.json` in `PIANO_PERSIST_OUT`. The installer verifies that image against the live
+  ESP, saves its SHA-256 in the session's rollback receipt and publishes the new `installed.json` after full read-back through
+  both the ESP partition and LUN 0. Use the same session for `rollback esp-final`. Cold-boot verification follows separately.
+  [Maintenance session](../tooling/persist/maint-session.py)
 - **Verified backup and restore.** `maint-session.py` matches the region hash to the backup receipt where the operation
   requires the original bytes. It also reopens the NAS file and verifies its size and uncached SHA-256 before trusting it.
   Restore checks the saved offset and length against the destination geometry, verifies the local copy if used, and hashes

@@ -112,6 +112,7 @@ static void testInbox(void)
     uint8_t p[600], out[600];
     for (int i = 0; i < 600; ++i) p[i] = (uint8_t)i;
     CHECK(audio_inbox_get(&b, out, sizeof out) == 0);
+    CHECK(audio_inbox_put(&b, p, 0) == -1);  // zero means empty to the owner
     CHECK(audio_inbox_put(&b, p, 513) == -1 && b.too_long == 1);
     for (unsigned i = 0; i < AUDIO_INBOX_SLOTS; ++i) CHECK(audio_inbox_put(&b, p + i, 24 + i) == 0);
     CHECK(audio_inbox_put(&b, p, 24) == -1 && b.dropped == 1);   // full: the newest is dropped, never waited for

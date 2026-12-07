@@ -1,0 +1,26 @@
+diff -ruN orig/uefi/pianoPkg/Library/DeviceBootManagerLib/DeviceBootManager.c mod/uefi/pianoPkg/Library/DeviceBootManagerLib/DeviceBootManager.c
+--- a/uefi/pianoPkg/Library/DeviceBootManagerLib/DeviceBootManager.c	2026-11-28 12:32:46
++++ b/uefi/pianoPkg/Library/DeviceBootManagerLib/DeviceBootManager.c	2026-11-28 12:32:46
+@@ -68,11 +68,6 @@
+ }
+ 
+ 
+-// AndroidBoot.efi in the firmware volume (FILE_GUID in AndroidBoot.inf).
+-STATIC EFI_GUID  mAndroidBootFileGuid = {
+-  0x2F6C1A4E, 0x8B3D, 0x4C57, { 0xA1, 0xE9, 0x6D, 0x0B, 0x7F, 0x3C, 0x5A, 0x21 }
+-};
+-
+ // Start an application from our own firmware volume by its file GUID.
+ STATIC
+ VOID
+@@ -150,8 +145,8 @@
+   PianoDtbInstall ();
+   PianoFastbootStart ();
+   StartEspLoader ();
+-
+-  StartFvApp (&mAndroidBootFileGuid, L"Android");
++  // UniXNU-piano: BDS boots UniXNU.efi directly; skip legacy AndroidBoot fallback
++  // (which otherwise prints "No Android to start: this boot did not come through the selector.").
+ 
+   return NULL;
+ }

@@ -29,6 +29,7 @@
     "base": "IOAESAccelerator",
     "base_kext": "com.apple.iokit.IOCryptoAcceleratorFamily",
     "slots": 285,
+    "check_pac": true,
     "ignore_slots": [
       16
     ]

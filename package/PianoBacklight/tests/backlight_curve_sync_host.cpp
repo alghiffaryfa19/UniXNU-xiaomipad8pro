@@ -256,6 +256,52 @@ class Pair final : public Ics {
   uint8_t nackValue_ = 0;
 };
 
+void testDarkLoginAndWake()
+{
+  for (const bool defaultFloor : {true, false}) {
+    Pair bus;
+    Controller ctl{bus};
+    Config cfg;
+    cfg.floor = PA_SDR_MIN_CODE;
+    cfg.autoFloor = defaultFloor ? pa_sdr_code(kDefaultAutoFloorNits << 16) : 0;
+    cfg.bootPercent = 0;
+    cfg.android = cfg.autoAllowed = true;
+    ctl.configure(cfg);
+    CHECK(ctl.survey() && ctl.start());
+    ctl.display(true, 1, 1);
+
+    PalLight light;
+    PasConfig stream;
+    pas_defaults(&stream);
+    pal_init(&light, &stream);
+    const uint16_t dark = defaultFloor ? 989 : 250;
+    const NativeBrightness native(ctl.floor(), ctl.ceiling(), true);
+    for (const uint32_t revision : {1u, 2u}) {
+      const uint64_t at = revision * 1000;
+      CHECK(pal_select_curve(&light, PS_ALS_REFERENCE, revision, ctl.floor()));
+      pal_conditions(&light, 1, 1, 1, at);
+      CHECK(pas_action(&light.stream, at) == PAS_ACT_ENABLE);
+      pas_sent(&light.stream, PAS_ACT_ENABLE, at);
+      pas_response(&light.stream, 1, at);
+      const int32_t target = pal_event(&light, 0, at);
+      CHECK(target >= 0 && pal_settled(&light));
+      CHECK(ctl.ambient(target, 0, kSource) && ctl.autoActive());
+      CHECK(bus.code(0) == dark && bus.code(1) == dark);
+      CHECK(native.milliNits(ctl.code()) == (defaultFloor ? 32127u : 3319u));
+      if (revision == 2) break;
+
+      const int32_t bright = pal_event(&light, std::bit_cast<uint32_t>(12000.0f), at + 500);
+      CHECK(bright > target && ctl.ambient(bright, light.lux, kSource) && ctl.code() > dark);
+      ctl.sleep(true);
+      pal_conditions(&light, 1, 0, 1, at + 501);
+      CHECK(pas_action(&light.stream, at + 501) == PAS_ACT_DISABLE);
+      pas_sent(&light.stream, PAS_ACT_DISABLE, at + 501);
+      pas_response(&light.stream, 1, at + 501);
+      ctl.sleep(false);
+    }
+  }
+}
+
 struct Rig {
   Pair bus;
   Controller ctl{bus};
@@ -603,6 +649,7 @@ int main()
   testMap();
   testLuxCurve();
   testLuxSamples();
+  testDarkLoginAndWake();
   testControlsAndInvalidInput();
   testPairRecovery();
   testDisplayCycle();

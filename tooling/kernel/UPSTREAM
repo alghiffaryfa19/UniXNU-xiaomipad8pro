@@ -1,0 +1,24 @@
+UniXNU-piano standalone native XNU build
+SPDX-License-Identifier for the tooling: BSD-2-Clause-Patent
+Copyright (c) 2026, Leo Zhang. All rights reserved.
+License text: ../repro/K27-INPUTS-LICENSE
+
+The native flags and fixed vma2 segment addresses come from the maintainer's
+build-k27-piano.sh and k27/segaddrs.sh changes in patches/k27-tree/0001 and
+0002. That recipe followed the make invocation in Droid-VM/UniXNU's iPadOS
+27 bootstrap and the parameters of Droid-VM/macOS-DroidVM's
+k27/build-kernel27.sh. See ../../patches/k27-tree/README.md for the commits
+and the status of the original tree scripts.
+
+The fakeroot recipe comes from tooling/ci/k27-kernel.sh. Its arm64e
+libfirehose_kernel build follows Droid-VM/UniXNU's scripts/build-firehose.sh
+and builds Apple's libdispatch target from the unixnu.lock source pin.
+The XNU and libdispatch checkouts retain Apple's APSL 2.0 notices and
+license files. AvailabilityVersions and libplatform retain their upstream
+notices. ArmDTPlatform and ArmCpu retain their BSD-2-Clause-Patent notices
+in the pinned checkouts.
+
+The upstream 0001–0049 patch files are fetched by pinned commit and digest.
+Their mail headers and source notices are retained. The local baseline
+0050–0052 are byte-for-byte extractions from the tracked tree overlay. See
+../../patches/k27-baseline/README.md for the patch attribution.

@@ -3,10 +3,8 @@
 #
 # Apple content on the runner, and what happens to it:
 #   - Xcode (the runner's): used, never copied out;
-#   - the IPSW's kernelcache member ONLY (31 MiB): fetched by tooling/ci/with-kernelcache.sh into $RUNNER_TEMP, used to relink the
-#     kernel and build the kexts, deleted when that command ends; never in a cache or an artifact;
-#   - the Kernel Debug Kit's headers: from vars.PIANO_KDK_URL (owner decision pending, docs/ci.md), into $RUNNER_TEMP, deleted at
-#     the end of the job; never in a cache or an artifact.
+#   - the two pinned Apple kernelcache members and the KDK header subset
+#     stay under RUNNER_TEMP and are removed at the end of the job.
 # The artifacts hold our binaries and SHA-256 manifests only; the FD job uploads only the FD's hash (it bundles third-party DXEs).
 name: build
 
@@ -18,6 +16,11 @@ on:
         description: the commit or tag to build (default the caller's)
         type: string
         default: ''
+    secrets:
+      PIANO_KDK_AUTH:
+        required: false
+      PIANO_BUILD_INPUTS_AUTH:
+        required: false
     outputs:
       commit:
         description: the commit built
@@ -68,6 +71,18 @@ jobs:
       commit: ${{ steps.commit.outputs.commit }}
     env:
       KDK_URL: ${{ vars.PIANO_KDK_URL }}
+      KDK_DMG_SHA256: ${{ vars.PIANO_KDK_DMG_SHA256 }}
+      K27_KDK_HEADERS_SHA256: ${{ vars.PIANO_KDK_HEADERS_SHA256 }}
+      KEXT_HEADERS_URL: ${{ vars.PIANO_KEXT_HEADERS_URL }}
+      KEXT_HEADERS_ARCHIVE_SHA256: ${{ vars.PIANO_KEXT_HEADERS_ARCHIVE_SHA256 }}
+      K27_KEXT_HEADERS_SHA256: ${{ vars.PIANO_KEXT_HEADERS_SHA256 }}
+      LD_CLASSIC_URL: ${{ vars.PIANO_LD_CLASSIC_URL }}
+      LD_CLASSIC_SHA256: ${{ vars.PIANO_LD_CLASSIC_SHA256 }}
+      PIANO_GPU_NO_FIRMWARE: '1'
+      PIANO_KEYBOARD_NO_FIRMWARE: '1'
+      PIANO_TOUCH_NO_FIRMWARE: '1'
+      PIANO_POWER_MIPPS: '0'
+      PIANO_A830_HOST_TESTS: '0'
     steps:
       - uses: actions/checkout@v7
         with:
@@ -76,25 +91,61 @@ jobs:
         run: |
           echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           # work and outputs outside the workspace (and outside every cache and artifact path but the explicit uploads below)
-          { echo "WORK=$RUNNER_TEMP/ci"; echo "OUT=$RUNNER_TEMP/ci/out"; } >> "$GITHUB_ENV"
-      - name: Host tools
-        run: brew install gnu-sed 2>&1 | tail -1
-      - name: k27 tree, xnu source, ld-classic
-        run: bash tooling/ci/k27-kernel.sh tree xnu ld
-      - name: KDK headers
+          {
+            echo "WORK=$RUNNER_TEMP/ci"
+            echo "OUT=$RUNNER_TEMP/ci/out"
+            echo "K27_BUILD_ROOT=$RUNNER_TEMP/ci/kernel-build"
+            echo "UNIXNU_RESEARCH=$RUNNER_TEMP/ci/sources"
+          } >> "$GITHUB_ENV"
+      - name: Host tools and SoC headers
+        run: |
+          brew install gnu-sed llvm dtc mtools ffmpeg
+          python3 scripts/fetch-pins.py --only UniXNU-sm8750-common
+      - name: Pinned Piano boot DTB
+        run: |
+          mkdir -p "$WORK/inputs"
+          asset=$(python3 -c 'import json; p=json.load(open("tooling/repro/pins.json"))["maintenance_image"]; print(p["release"].replace("/tag/", "/download/") + "/" + p["asset"])')
+          curl -fL --retry 3 -o "$WORK/inputs/boot.zip" "$asset"
+          member=$(python3 -c 'import json; print(json.load(open("tooling/repro/pins.json"))["maintenance_image"]["member"])')
+          unzip -p "$WORK/inputs/boot.zip" "$member" > "$WORK/inputs/maintenance.img"
+          python3 -B tooling/repro/boot-dtb.py "$WORK/inputs/maintenance.img" "$WORK/inputs/piano-boot.dtb"
+          rm -f "$WORK/inputs/boot.zip" "$WORK/inputs/maintenance.img"
+          echo "PIANO_DTB=$WORK/inputs/piano-boot.dtb" >> "$GITHUB_ENV"
+      - name: Verified KDK and kext headers and linker
         env:
           KDK_AUTH: ${{ secrets.PIANO_KDK_AUTH }}
+          BUILD_INPUTS_AUTH: ${{ secrets.PIANO_BUILD_INPUTS_AUTH }}
         run: |
-          [ -n "$KDK_URL" ] || { echo "::error::vars.PIANO_KDK_URL is not set: the kernel needs a Kernel Debug Kit's headers (docs/ci.md, owner decision)"; exit 1; }
-          curl -fL --retry 3 ${KDK_AUTH:+-H "$KDK_AUTH"} -o "$RUNNER_TEMP/kdk.dmg" "$KDK_URL"
-          KDK_DMG="$RUNNER_TEMP/kdk.dmg" bash tooling/ci/k27-kernel.sh kdk
-          rm -f "$RUNNER_TEMP/kdk.dmg"
-      - name: Fakeroot (Apple OSS, libfirehose_kernel from source)
-        run: bash tooling/ci/k27-kernel.sh fakeroot
-      - name: Platform libraries and the kernel
-        run: bash tooling/ci/k27-kernel.sh platform kernel
-      - name: Kexts (the kernelcache member only, deleted afterwards)
-        run: bash tooling/ci/build-kexts.sh
+          : "${KDK_URL:?set PIANO_KDK_URL}" "${KDK_DMG_SHA256:?set PIANO_KDK_DMG_SHA256}" \
+            "${K27_KDK_HEADERS_SHA256:?set PIANO_KDK_HEADERS_SHA256}" "${KEXT_HEADERS_URL:?set PIANO_KEXT_HEADERS_URL}" \
+            "${KEXT_HEADERS_ARCHIVE_SHA256:?set PIANO_KEXT_HEADERS_ARCHIVE_SHA256}" \
+            "${K27_KEXT_HEADERS_SHA256:?set PIANO_KEXT_HEADERS_SHA256}" "${LD_CLASSIC_SHA256:?set PIANO_LD_CLASSIC_SHA256}"
+          mkdir -p "$WORK/inputs/kext-headers"
+          curl -fL --retry 3 ${KDK_AUTH:+-H "$KDK_AUTH"} -o "$WORK/inputs/kdk.dmg" "$KDK_URL"
+          bash tooling/ci/stage-kdk-headers.sh "$WORK/inputs/kdk.dmg" "$KDK_DMG_SHA256" "$WORK/inputs/kdk-headers"
+          rm -f "$WORK/inputs/kdk.dmg"
+          curl -fL --retry 3 ${BUILD_INPUTS_AUTH:+-H "$BUILD_INPUTS_AUTH"} -o "$WORK/inputs/kext-headers.tar.gz" "$KEXT_HEADERS_URL"
+          [ "$(shasum -a 256 "$WORK/inputs/kext-headers.tar.gz" | cut -d' ' -f1)" = "$KEXT_HEADERS_ARCHIVE_SHA256" ]
+          tar -xzf "$WORK/inputs/kext-headers.tar.gz" -C "$WORK/inputs/kext-headers"
+          rm -f "$WORK/inputs/kext-headers.tar.gz"
+          export K27_KEXT_HEADERS=$WORK/inputs/kext-headers
+          python3 -B tooling/kernel/build-kernel.py --check-kext-headers
+          if [ -n "$LD_CLASSIC_URL" ]; then
+            ld=$WORK/inputs/ld-classic
+            curl -fL --retry 3 ${BUILD_INPUTS_AUTH:+-H "$BUILD_INPUTS_AUTH"} -o "$ld" "$LD_CLASSIC_URL"
+            chmod +x "$ld"
+          else
+            ld=$(xcrun -f ld-classic 2>/dev/null || true)
+            ld=${ld:-/Library/Developer/CommandLineTools/usr/bin/ld-classic}
+          fi
+          [ -x "$ld" ] && [ "$(shasum -a 256 "$ld" | cut -d' ' -f1)" = "$LD_CLASSIC_SHA256" ]
+          {
+            echo "K27_KDK_HEADERS=$WORK/inputs/kdk-headers"
+            echo "K27_KEXT_HEADERS=$K27_KEXT_HEADERS"
+            echo "LD_CLASSIC=$ld"
+          } >> "$GITHUB_ENV"
+      - name: Both native kernels and kext matrices
+        run: bash tooling/ci/with-kernelcache.sh --both bash tooling/ci/build-kexts.sh
       - name: Nothing of Apple's in the outputs
         run: |
           cd "$OUT"
@@ -109,8 +160,13 @@ jobs:
         run: |
           cd "$OUT"
           shasum -a 256 kernel-k27-native.macho kernel-k273-native.macho piano-kexts.tar.gz > SHA256SUMS
-          { echo "commit $(git -C "$GITHUB_WORKSPACE" rev-parse HEAD)"; echo "k27 tree $(git -C "$WORK/k27-tree" rev-parse 'HEAD^{tree}')"
-            echo "xnu source $(git -C "$WORK/k27-tree/out/k27/xnu" rev-parse 'HEAD^{tree}')"; xcodebuild -version | tr '\n' ' '; echo; } > BUILD-INFO.txt
+          {
+            echo "commit $(git -C "$GITHUB_WORKSPACE" rev-parse HEAD)"
+            for record in "$K27_BUILD_ROOT"/*/kernel.build-record.json; do
+              python3 -c 'import json,sys; r=json.load(open(sys.argv[1])); print(r["config"]["source"]["line"], "xnu", r["source"]["tree"], "kernel", r["kernel"]["sha256"])' "$record"
+            done
+            xcodebuild -version
+          } > BUILD-INFO.txt
           cat SHA256SUMS BUILD-INFO.txt
       - uses: actions/upload-artifact@v7
         with:
@@ -124,4 +180,4 @@ jobs:
           retention-days: 14
       - name: Remove the KDK copy and every leftover input
         if: always()
-        run: rm -rf "$RUNNER_TEMP/kdk.dmg" "$WORK/k27-tree/out/k27/kdk-notb" "$RUNNER_TEMP"/piano-kc.* "$WORK/kdk-mnt" "$WORK/kdk-pkg"
+        run: rm -rf "$WORK/inputs" "$K27_BUILD_ROOT" "$RUNNER_TEMP"/piano-kc.*

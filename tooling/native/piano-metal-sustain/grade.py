@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Grade one installed-system capture offline."""
+"""Grade an installed-system capture or report cadence from a PianoGpuBench CSV."""
+import argparse
 import csv
 import math
 import re
 import sys
+from bisect import bisect_left
 from pathlib import Path
 
 SECONDS = 600
 WINDOW = 10
 FPS_MIN = 30.0
 P99_MAX_MS = 40.0
+HISTOGRAM_UPPER_MS = (5, 7, 8, 9, 10, 12, 14, 17, 20, 25, 34, 50, 100)
 RECOVERY_KEYS = ('recoveries', 'failures', 'reports', 'watchdog', 'jobs_failed', 'lost_cause')
 BOOT_UUID = re.compile(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', re.I)
 FAULT = re.compile(
@@ -59,13 +62,94 @@ def snapshot(path):
 
 
 def percentile(samples, p):
-    return samples[math.ceil(len(samples) * p) - 1]
+    return samples[(len(samples) * p + 99) // 100 - 1]
+
+
+def cadence_windows(timestamps, start, windows, window_seconds=WINDOW):
+    """Assign each interval to the window of its later distinct in-range event."""
+    ns = 1_000_000_000
+    start = round(start * ns)
+    width = round(window_seconds * ns)
+    counts = [0] * windows
+    intervals = [[] for _ in counts]
+    duplicates = outside = 0
+    previous = None
+    for stamp in sorted(round(t * ns) for t in timestamps):
+        i = (stamp - start) // width
+        if not 0 <= i < windows:
+            outside += 1
+        elif stamp == previous:
+            duplicates += 1
+        else:
+            counts[i] += 1
+            if previous is not None:
+                intervals[i].append(stamp - previous)
+            previous = stamp
+    return counts, intervals, duplicates, outside
+
+
+def interval_metrics(intervals, hz=60):
+    ordered = sorted(intervals)
+    histogram = [0] * (len(HISTOGRAM_UPPER_MS) + 1)
+    for duration in ordered:
+        histogram[bisect_left(HISTOGRAM_UPPER_MS, duration / 1_000_000)] += 1
+    quantiles = tuple(percentile(ordered, p) / 1_000_000 for p in (50, 95, 99, 100)) if ordered else None
+    # At the nominal cadence, round each gap to the nearest slot (ties upward).
+    # This estimates missed cadence slots between events, including off-grid gaps.
+    missed = sum(max(0, (duration * hz + 500_000_000) // 1_000_000_000 - 1) for duration in ordered)
+    stutters = sum(duration * hz > 1_200_000_000 for duration in ordered)
+    stalls = sum(duration > 50_000_000 for duration in ordered)
+    return quantiles, histogram, missed, stutters, stalls
+
+
+def cadence_report(intervals, hz=60):
+    quantiles, histogram, missed, stutters, stalls = interval_metrics(intervals, hz)
+    values = [f'{v:.2f}' for v in quantiles] if quantiles else ['na'] * 4
+    return (' '.join(f'{name}_ms={value}' for name, value in zip(('p50', 'p95', 'p99', 'max'), values))
+            + f' interval_n={len(intervals)} est_missed_{hz}hz={missed} stutters_gt_{1200 / hz:g}_ms={stutters}'
+            + f' stalls_gt_50_ms={stalls}'
+            + ' histogram=' + ','.join(f'{edge}:{count}' for edge, count in
+                                      zip((*HISTOGRAM_UPPER_MS, '>100'), histogram)))
 
 
 def number(cell):
     value = float(cell)
     require(math.isfinite(value) and value > 0, 'invalid frame timestamp')
     return value
+
+
+def report_gpubench(path, warmup, seconds, hz):
+    require(0 <= warmup <= 86400 and 1e-6 <= seconds <= 86400,
+            'invalid measurement window')
+    completions, presents = [], []
+    status_counts = [0] * 5  # Pending, done, error, no drawable, skipped.
+    with path.open(newline='') as stream:
+        rows = csv.DictReader(stream)
+        require({'idx', 'measured', 'status', 'completed_ms', 'presented_ms'}.issubset(rows.fieldnames or []),
+                'PianoGpuBench CSV columns missing')
+        for index, row in enumerate(rows):
+            measured, status = int(row['measured']), int(row['status'])
+            require(int(row['idx']) == index and measured in (0, 1) and 0 <= status < len(status_counts),
+                    'invalid PianoGpuBench frame row')
+            if not measured:
+                continue
+            status_counts[status] += 1
+            if status == 1:
+                completions.append(number(row['completed_ms']) / 1000)
+                shown = float(row['presented_ms'])
+                require(math.isfinite(shown) and shown >= 0, 'invalid PianoGpuBench presentation timestamp')
+                if shown:
+                    presents.append(shown / 1000)
+    pending, done, errors, no_drawable, skipped = status_counts
+    print(f'GPUBENCH_FRAMES completed={done} pending={pending} errors={errors} no_drawable={no_drawable} skipped={skipped}')
+    completion_count = 0
+    for label, stamps in (('COMPLETION', completions), ('PRESENT', presents)):
+        (count,), (intervals,), duplicates, outside = cadence_windows(stamps, warmup, 1, seconds)
+        if label == 'COMPLETION':
+            completion_count = count
+        print(f'{label}_CADENCE fps={count / seconds:.2f} missing={done - len(stamps)} duplicates={duplicates} outside={outside} '
+              + cadence_report(intervals, hz))
+    return 1 if pending or errors or completion_count < 2 else 0
 
 
 def console_confounds(console):
@@ -163,10 +247,11 @@ def grade(root):
             sequence, last_begin = seq, cpu
             cohorts[i].append(row)
 
-    last_completion = 0.0
-    worst_p99, lowest_fps, stalls, total, presented = 0.0, math.inf, 0, 0, 0
+    last_completion = last_present = 0.0
+    all_completions, all_presents = [], []
+    gpu_max = []
+    missing_presents = 0
     stall_windows, slow_windows, low_fps_windows = [], [], []
-    window_metrics = []
     for i, (summary, frames, samples) in enumerate(zip(summaries, cohorts, readings)):
         require(int(summary['index']) == i and int(summary['start_s']) == i * WINDOW and
                 float(summary['seconds']) == WINDOW and int(summary['submitted']) == len(frames) and
@@ -183,7 +268,9 @@ def grade(root):
                 if duration > 0:
                     gpu_work.append(duration * 1000)
         require(gpu_work and len(gpu_work) == int(summary['gpu_timed']), f'window {i}: GPU timing missing or invalid')
+        gpu_max.append(max(gpu_work))
         completions = sorted(number(f['completion_callback_s']) for f in frames)
+        all_completions.extend(completions)
         distinct = []
         for stamp in completions:
             if stamp <= last_completion:
@@ -194,14 +281,32 @@ def grade(root):
         fps = len(distinct) / WINDOW
         require(intervals and int(summary['render_frame_n']) == len(intervals) and
                 abs(float(summary['render_fps']) - fps) < 1e-5, f'window {i}: incomplete completion cadence')
-        for key, value in (('p50', percentile(intervals, .50)), ('p95', percentile(intervals, .95)),
-                           ('p99', percentile(intervals, .99)), ('max', intervals[-1])):
+        for key, p in (('p50', 50), ('p95', 95), ('p99', 99), ('max', 100)):
+            value = percentile(intervals, p)
             require(abs(float(summary[f'render_frame_{key}_ms']) - value) < .01,
                     f'window {i}: completion {key} does not match CSV')
-        p99 = percentile(intervals, .99)
         window_stalls = sum(t > 50 for t in intervals)
         require(abs(int(summary['render_frame_stalls']) - window_stalls) <= sum(abs(t - 50) <= .002 for t in intervals),
                 f'window {i}: completion stall count does not match CSV')
+        presents = sorted(number(f['presented_s']) for f in frames if f.get('presented_s'))
+        all_presents.extend(presents)
+        missing_presents += len(frames) - len(presents)
+        cohort_presents = 0
+        for stamp in presents:
+            if stamp > last_present:
+                last_present = stamp
+                cohort_presents += 1
+        require(int(summary['presented']) == cohort_presents, f'window {i}: presentation count does not match CSV')
+
+    counts, completion_windows, completion_duplicates, completion_outside = cadence_windows(
+        all_completions, start, len(summaries))
+    present_counts, presentation_windows, present_duplicates, present_outside = cadence_windows(
+        all_presents, start, len(summaries))
+    worst_p99, lowest_fps, stalls = 0.0, math.inf, 0
+    for i, (count, intervals, gpu_work_max) in enumerate(zip(counts, completion_windows, gpu_max)):
+        fps = count / WINDOW
+        quantiles, _, _, _, window_stalls = interval_metrics(intervals)
+        p99 = quantiles[2] if quantiles else math.inf
         if window_stalls:
             stall_windows.append(i)
         if fps < FPS_MIN:
@@ -209,17 +314,21 @@ def grade(root):
         # The CSV rounds absolute stamps to nanoseconds before subtraction.
         if p99 > P99_MAX_MS + .000002:
             slow_windows.append(i)
-        window_metrics.append((fps, p99, max(gpu_work)))
         worst_p99, lowest_fps = max(worst_p99, p99), min(lowest_fps, fps)
         stalls += window_stalls
-        total += len(distinct)
-        presented += int(summary['presented'])
+        print(f'WINDOW index={i} fps={fps:.2f} {cadence_report(intervals)} gpu_work_max_ms={gpu_work_max:.3f}')
+        if present_counts[i]:
+            print(f'PRESENT_WINDOW index={i} fps={present_counts[i] / WINDOW:.2f} '
+                  + cadence_report(presentation_windows[i]))
 
     # Untimestamped events may fall anywhere between their surrounding console heartbeats.
     confound_windows = [i for i in range(len(summaries)) if any(
         first < start + (i + 1) * WINDOW and last >= start + i * WINDOW for first, last in confound_ranges)]
-    for i, (fps, p99, gpu_work_max) in enumerate(window_metrics):
-        print(f'WINDOW index={i} fps={fps:.2f} p99_ms={p99:.2f} gpu_work_max_ms={gpu_work_max:.3f}')
+    total, presented = sum(counts), sum(present_counts)
+    print(f'COMPLETION_CADENCE duplicates={completion_duplicates} outside={completion_outside} '
+          + cadence_report([t for window in completion_windows for t in window]))
+    print(f'PRESENT_CADENCE missing={missing_presents} duplicates={present_duplicates} outside={present_outside} '
+          + cadence_report([t for window in presentation_windows for t in window]))
     peak_level = max(level for samples in readings for _, level, _ in samples)
     print(f'Adreno 3D completed={total} fps={total / SECONDS:.2f} min_10s_fps={lowest_fps:.2f} '
           f'worst_10s_p99_ms={worst_p99:.2f} stalls_gt_50_ms={stalls} stall_windows={stall_windows} '
@@ -227,7 +336,7 @@ def grade(root):
           f'undisturbed_windows={len(summaries) - len(confound_windows)}/{len(summaries)} '
           f'confound_windows={confound_windows}')
     if not presented:
-        print('Drawable presentation timestamps unavailable. FPS and frame intervals use successful Metal completions.')
+        print('Drawable presentation timestamps unavailable in the measurement window.')
     floor_failure = low_fps_windows or slow_windows
     floor_details = f'fps < {FPS_MIN:g} in {low_fps_windows}, p99 > {P99_MAX_MS:g} ms in {slow_windows}'
     if touches or browser_opens:
@@ -241,9 +350,20 @@ def grade(root):
 
 
 if __name__ == '__main__':
-    if len(sys.argv) != 2:
-        sys.exit('usage: grade.py RESULT_DIRECTORY')
+    parser = argparse.ArgumentParser(description=__doc__)
+    inputs = parser.add_mutually_exclusive_group(required=True)
+    inputs.add_argument('result_directory', type=Path, nargs='?')
+    inputs.add_argument('--gpubench-csv', type=Path)
+    parser.add_argument('--warmup', type=float, help='PianoGpuBench warmup in seconds')
+    parser.add_argument('--seconds', type=float, help='PianoGpuBench measurement duration')
+    parser.add_argument('--fps', type=int, choices=(60, 120), default=60, help='PianoGpuBench nominal cadence')
+    args = parser.parse_args()
     try:
-        sys.exit(grade(Path(sys.argv[1])))
-    except (KeyError, OSError, StopIteration, TypeError, ValueError, csv.Error) as error:
-        sys.exit(f'FAIL installed Metal sustain: {error or "missing capture record"}')
+        if args.gpubench_csv:
+            if args.warmup is None or args.seconds is None:
+                parser.error('--gpubench-csv requires --warmup and --seconds')
+            sys.exit(report_gpubench(args.gpubench_csv, args.warmup, args.seconds, args.fps))
+        sys.exit(grade(args.result_directory))
+    except (KeyError, OSError, OverflowError, StopIteration, TypeError, ValueError, csv.Error) as error:
+        label = 'PianoGpuBench CSV' if args.gpubench_csv else 'installed Metal sustain'
+        sys.exit(f'FAIL {label}: {error or "missing capture record"}')

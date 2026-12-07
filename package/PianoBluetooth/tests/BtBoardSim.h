@@ -41,7 +41,7 @@ struct Board {
   uint64_t us = 0;
   // GCC
   std::map<uint32_t, uint32_t> gcc;
-  bool stuckBranch = false, rcgStuck = false, rcgPending = false;
+  bool stuckBranch = false, rcgStuck = false, rcgPending = false, gccVoteBusy = false;
   unsigned rcgWrites = 0;
   // TLMM
   std::map<uint32_t, uint32_t> tlmm;
@@ -52,18 +52,23 @@ struct Board {
   uint32_t txRemaining = 0, mIrq = 0, sIrq = 0;
   std::deque<uint32_t> txFifo;
   std::deque<uint8_t> rxFifo, chipTx;
+  size_t rxSnapshotBytes = 0;
   static constexpr size_t kRxBytes = 64;
   // the controller and the wire
   Sim chip;
   bool powered = false, rtsStuck = false, loopCorrupt = false;
+  bool holdCtsUntilRxDrained = false;
+  std::vector<uint8_t> *runtimeTx = nullptr;
   uint64_t poweredAt = 0;
   unsigned toChip = 0, garbage = 0, lostBeforeReady = 0, lostEvents = 0, unclocked = 0, loopBytes = 0;
   // BT_EN
   uint8_t bten[0x50] = {};
   BtEnInfo btenInfo;
   bool pmicDenied = false;
+  bool btPadStuckHigh = false, btPadUnreadable = false, btParkModeIgnored = false;
   std::vector<std::pair<uint8_t, uint8_t>> pmicWrites;
   unsigned pmicBadRegs = 0;
+  unsigned sleepRailPuts = 0;
   // the rails and the two radios
   Rails rails;
   volatile uint32_t railState = 0, pmuOwner = 0;
@@ -71,6 +76,7 @@ struct Board {
   PianoWcnRails bt{}, wifi{};
   // the rest
   uint64_t cancelAtToChip = 0;
+  bool sleepPending = false, sleepOnBtPadRead = false;
   std::vector<int> steps;
   std::set<std::string> kinds;
 
@@ -169,7 +175,8 @@ struct Board {
   {
     if (reg(kUartTxTransCfg) & kUartCtsMask) return true;
     if (loopback()) return rfrReady();
-    return chipReady() && !rtsStuck && pinIsEngine(24);
+    return chipReady() && !rtsStuck && pinIsEngine(24) &&
+           (!holdCtsUntilRxDrained || (chipTx.empty() && rxFifo.empty()));
   }
 
   // ---- the controller's power: rails up and BT_EN an enabled output driven high
@@ -209,7 +216,8 @@ struct Board {
     }
     chip.flow = !(reg(kUartTxTransCfg) & kUartCtsMask);
     ++toChip;
-    chip.rxByte(b);
+    if (runtimeTx) runtimeTx->push_back(b);
+    else chip.rxByte(b);
   }
   void tick()
   {
@@ -277,12 +285,16 @@ struct Board {
     case kSIrqStatus: return sIrq | (rxFifo.empty() ? 0u : kSRxFifoLast);
     case kTxFifoStatus: return uint32_t(txFifo.size());
     case kRxFifoStatus: {
-      const size_t n = rxFifo.size();
+      const size_t n = rxSnapshotBytes = rxFifo.size();
       return uint32_t((n + 3) / 4) | (n % 4 ? kRxLast | uint32_t(n % 4) << kRxLastValidShift : 0u);
     }
     case kRxFifo: {
       uint32_t w = 0;
-      for (unsigned i = 0; i < 4 && !rxFifo.empty(); ++i) {
+      // Once RX_LAST has committed a partial word, newly arrived bytes
+      // belong to the next word, even if the reader has not popped it yet.
+      const size_t n = rxSnapshotBytes && rxSnapshotBytes < 4 ? rxSnapshotBytes : 4;
+      if (rxSnapshotBytes) rxSnapshotBytes -= n;
+      for (unsigned i = 0; i < n && !rxFifo.empty(); ++i) {
         w |= uint32_t(rxFifo.front()) << (8 * i);
         rxFifo.pop_front();
       }
@@ -368,11 +380,12 @@ inline Hw hwFor(Board &b)
     static_cast<Board *>(c)->tick();
   };
   hw.nowUs = [](void *c) { return static_cast<Board *>(c)->us; };
-  hw.voteLock = [](void *, int) { return 0; };
+  hw.voteLock = [](void *c, int take) { return take && static_cast<Board *>(c)->gccVoteBusy ? -1 : 0; };
   hw.pmuLock = [](void *c, int take) { return piano_wcn_pmu_lock(&static_cast<Board *>(c)->bt, take); };
   hw.railsGet = [](void *c) { return piano_wcn_rails_get(&static_cast<Board *>(c)->bt, PIANO_WCN_BT); };
-  hw.railsPut = [](void *c, bool release) {
+  hw.railsPut = [](void *c, bool release, bool systemSleep) {
     Board *b = static_cast<Board *>(c);
+    if (systemSleep) ++b->sleepRailPuts;
     const unsigned left = piano_wcn_rails_put(&b->bt, PIANO_WCN_BT | (release ? unsigned(PIANO_WCN_RELEASE) : 0u));
     b->tick();
     return left;
@@ -383,6 +396,13 @@ inline Hw hwFor(Board &b)
   };
   hw.pmicRead = [](void *c, uint8_t reg, uint8_t *v, unsigned n) {
     Board *b = static_cast<Board *>(c);
+    if (reg == kPgRtSts && n == 1) {
+      if (b->sleepOnBtPadRead) b->sleepPending = true;
+      if (b->btPadUnreadable) return -5;
+      *v = (b->bten[kPgMode] & 3u) == kPgModeInputOutput &&
+           (b->btPadStuckHigh || (b->bten[kPgOutSrc] & kPgOutLevel));
+      return 0;
+    }
     if (unsigned(reg) + n > sizeof b->bten) return -5;
     std::memcpy(v, b->bten + reg, n);
     return 0;
@@ -392,13 +412,14 @@ inline Hw hwFor(Board &b)
     if (reg != kPgMode && reg != kPgVin && reg != kPgPull && reg != kPgOutSrc && reg != kPgEn) ++b->pmicBadRegs;
     b->pmicWrites.push_back({reg, v});
     if (b->pmicDenied || b->btenInfo.owner) return -13;
+    if (reg == kPgMode && (v & 3u) == kPgModeInputOutput && b->btParkModeIgnored) return 0;
     b->bten[reg] = v;
     b->tick();
     return 0;
   };
   hw.cancelled = [](void *c) {
     Board *b = static_cast<Board *>(c);
-    return b->cancelAtToChip && b->toChip >= b->cancelAtToChip;
+    return b->sleepPending || (b->cancelAtToChip && b->toChip >= b->cancelAtToChip);
   };
   hw.step = [](void *c, int step, const char *) { static_cast<Board *>(c)->steps.push_back(step); };
   return hw;

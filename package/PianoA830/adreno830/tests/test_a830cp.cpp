@@ -37,6 +37,7 @@ struct Model {
     uint32_t aperture=0,rptr=0,wptr=0,sqeStatAddr[8]={};
     bool sqeRunning=false,consume=true,secure=true,p2s=true,gxAck=true,cxAck=true,meInit=false,sqeEcho=false;
     unsigned locks=0,unlocks=0,depth=0,barriers=0,sleeps=0,delays=0,failWrite=0,failRead=0;
+    uint32_t failReadReg=0xffffffffu;
     uint64_t clock=0;
     uint32_t meInitWords[8]={};
 } m;
@@ -93,7 +94,7 @@ int read32(void *cookie,uint32_t reg,uint32_t *value)
     const uint32_t pipe=pipeOf(m.aperture);
     m.reads.push_back({reg,pipe});
     m.log.push_back({'r',reg,m.depth==1});
-    if(m.failRead && m.reads.size()==m.failRead)return 1;
+    if(reg==m.failReadReg || (m.failRead && m.reads.size()==m.failRead))return 1;
     if(auto f=m.forced.find(reg);f!=m.forced.end()) {*value=f->second;return 0;}
     if(m.pipeRegs.count(reg)) {
         /* Reads of a pipe register with the aperture at 0 happen where both drivers do them (the static power-up lists
@@ -287,6 +288,45 @@ int main()
         /* the design has no status check: a GPU error bit or a stale halt does not stop it */
         m.regs[A8XX_RBBM_INT_0_STATUS]=A8XX_RBBM_INT_0_CP_HW_ERROR;m.forced[A8XX_GBIF_HALT]=0x8;
         CHECK(cp.hwInit(config)==kIOReturnSuccess && cp.record().gbif_halt==0x8 && cp.record().hw_inits==2);
+        ++cases;
+    }
+    /* Both 9a words are read after both writes, in the same MMIO critical section. */
+    for(uint32_t profile:{A830ProfileDesign,A830ProfileAnnibale}) {
+        for(uint32_t bad:{0u,0x3c01u,0x3c02u}) {
+            reset(profile);NativeAdrenoRing r;A830Cp cp;
+            CHECK(attachRing(r)==kIOReturnSuccess && cp.attach(&cpio,&r,&smmuCheck)==kIOReturnSuccess);
+            A830HwInitConfig config=A830HwInitDefaults();config.llcc_scid=9;
+            if(bad)m.forced[bad]=0x10;
+            CHECK(cp.hwInit(config)==(bad?kIOReturnIOError:kIOReturnSuccess));
+            CHECK(cp.record().scache_valid==3 && cp.record().scache_cntl1==(bad==0x3c02?0x10u:0x09249249u) &&
+                  cp.record().scache_cntl0==(bad==0x3c01?0x10u:0x02492500u));
+            size_t step=0;
+            while(step<m.log.size() && m.log[step].reg!=0x3c02)++step;
+            CHECK(step+4<m.log.size() && m.log[step].kind=='w' &&
+                  m.log[step+1].kind=='w' && m.log[step+1].reg==0x3c01 &&
+                  m.log[step+2].kind=='b' && m.log[step+3].kind=='r' && m.log[step+3].reg==0x3c02 &&
+                  m.log[step+4].kind=='r' && m.log[step+4].reg==0x3c01);
+            for(size_t i=step;i<=step+4;++i)CHECK(m.log[i].locked);
+            if(bad) {
+                const auto &f=cp.failure();
+                CHECK(f.step==0x9a && f.reason==A830ReasonReadback && f.reg==A830_GPU_REG_PHYS(bad) &&
+                      f.value==0x10 && f.expect==(bad==0x3c02?0x09249249u:0x02492500u) &&
+                      !cp.record().hw_inits && !m.sqeRunning);
+            }
+            m.log.clear();
+            CHECK(cp.hwInit(A830HwInitDefaults())==kIOReturnSuccess && !cp.record().scache_valid);
+            for(const auto &e:m.log)CHECK(e.reg!=0x3c01 && e.reg!=0x3c02);
+            ++cases;
+        }
+    }
+    {
+        reset();NativeAdrenoRing r;A830Cp cp;
+        CHECK(attachRing(r)==kIOReturnSuccess && cp.attach(&cpio,&r,&smmuCheck)==kIOReturnSuccess);
+        A830HwInitConfig config=A830HwInitDefaults();config.llcc_scid=9;
+        m.failReadReg=0x3c02;
+        CHECK(cp.hwInit(config)==kIOReturnIOError && cp.failure().step==0x9a &&
+              cp.failure().reg==A830_GPU_REG_PHYS(0x3c02) && cp.record().scache_valid==1 &&
+              cp.record().scache_cntl0==0x02492500);
         ++cases;
     }
     /* SQE/AQE bases, the ring registers in KGSL order (0x808 only ever holds the BV RPTR shadow address), the CP start. */

@@ -36,6 +36,19 @@ def main():
                         "-I", TURNIP / "frontend", TESTS / "air_signature_host.cpp", "-o", binary], check=True)
         subprocess.run([binary, bitcode], check=True, timeout=30)
         subprocess.run([sys.executable, TESTS / "frontend_pressure_host.py", "--mock-iosurface", "--out", tmp], check=True)
+        trace = out / "render_trace_host"
+        frameworks = ("Foundation", "Metal", "IOSurface", "CoreGraphics", "ImageIO", "QuartzCore", "CoreVideo")
+        subprocess.run(["xcrun", "clang++", "-std=c++17", "-mmacosx-version-min=14.0", "-fobjc-arc", "-O1", "-g",
+                        "-Wall", "-Wextra", "-Werror",
+                        "-fsanitize=address,undefined", "-fno-sanitize-recover=all", TURNIP / "render_trace_host.mm",
+                        "-o", trace, *(arg for name in frameworks for arg in ("-framework", name))], check=True)
+        for args, expected in ((("plugin", "64", "64", "only-plugin"), 2),
+                               (("system", "-1", "64", "out.png"), 2),
+                               (("plugin", "64", "64", "/usr/lib/libSystem.B.dylib", "turnip", "cache"), 1)):
+            result = subprocess.run([trace, *args], capture_output=True, text=True, timeout=10)
+            if result.returncode != expected:
+                raise SystemExit(f"render trace: expected exit {expected}, got {result.returncode}\n{result.stderr}")
+        print("PASS render trace rejects incomplete arguments, invalid dimensions and a missing plugin entry point")
 
 
 if __name__ == "__main__":

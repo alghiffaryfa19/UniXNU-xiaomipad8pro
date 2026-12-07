@@ -2,8 +2,7 @@
 #ifndef PERSIST_EXT4_VERIFY_H
 #define PERSIST_EXT4_VERIFY_H
 
-#include "PersistExt4Ro.h"
-#include "SensorsLoad.h"
+#include "PersistExt4Pack.h"
 
 namespace persist_ext4 {
 
@@ -13,11 +12,8 @@ enum class Equivalence { Match, Mismatch, InvalidPack, ImageError, Limit };
 // packBytes readable bytes. The result carries no path or calibration data.
 inline Equivalence verifyRegistry(Reader &image, const uint8_t *packBytes, uint32_t packSize)
 {
-    SspHeader header;
     SspPack pack;
-    if (packSize > SL_MAX_BYTES || ssp_header(packBytes, packSize, &header) ||
-        header.total != packSize || ssp_open(&pack, &header, packBytes + SSP_HEADER))
-        return Equivalence::InvalidPack;
+    if (!openPack(packBytes, packSize, pack)) return Equivalence::InvalidPack;
 
     constexpr char imageRoot[] = "/sensors/registry";
     constexpr char packRoot[] = "/mnt/vendor/persist/sensors/registry";

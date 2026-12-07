@@ -4,7 +4,7 @@
 
 namespace gopshot {
 
-enum class BusyReason : unsigned { oddEpoch, initialLock, finalLock, scanoutChanged, finalEpoch, dpuBusy, count };
+enum class BusyReason : unsigned { oddEpoch, initialLock, finalLock, scanoutChanged, finalEpoch, dpuBusy, copyLock, count };
 
 inline BusyReason dpuBusyReason(PianoDpuScanoutBusy busy)
 {
@@ -20,7 +20,7 @@ inline BusyReason dpuBusyReason(PianoDpuScanoutBusy busy)
 inline const char *busyReasonName(BusyReason reason)
 {
     static constexpr const char *names[] = {
-        "odd-epoch", "initial-flip-lock", "final-flip-lock", "scanout-changed", "final-epoch", "dpu-busy"
+        "odd-epoch", "initial-flip-lock", "final-flip-lock", "scanout-changed", "final-epoch", "dpu-busy", "copy-lock"
     };
     static_assert(sizeof names / sizeof names[0] == unsigned(BusyReason::count));
     return names[unsigned(reason)];

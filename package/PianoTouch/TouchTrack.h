@@ -21,7 +21,7 @@
 
 namespace pianotouch {
 
-constexpr unsigned kMaxTracks = 8, kMaxPalmZones = 4, kMaxPairs = kMaxTracks * kMaxPoints;
+constexpr unsigned kMaxTracks = 10, kMaxPalmZones = 4, kMaxPairs = kMaxTracks * kMaxPoints;
 constexpr int32_t kPalmZoneMargin = 2;   // nodes around a palm's blob that are still the palm's
 
 struct TrackConfig {
@@ -69,9 +69,10 @@ struct Tracker {
   Track t[kMaxTracks];
   PalmZone zones[kMaxPalmZones];
   uint8_t nextId = 1;
+  uint64_t lastMs = 0;
   uint32_t downs = 0, ups = 0, palms = 0, palmPoints = 0, noSlot = 0, frames = 0;
   TrackNote notes[3 * kMaxTracks];
-  // trackerUpdate's scratch (2 KiB, here and not on a 16 KiB kernel stack): the pairs within the gate, nearest first.
+  // The pairs within the gate, nearest first. Kept off the kernel stack.
   struct Pair {
     int64_t d2;
     uint8_t slot, point;
@@ -169,8 +170,12 @@ inline void trackerUpdate(Tracker &tr, const MatrixPoint *pts, unsigned n, uint6
 {
   using namespace detail;
   tr.noteCount = 0;
+  if (now < tr.lastMs) return;
+  tr.lastMs = now;
   ++tr.frames;
   if (n > kMaxPoints) n = kMaxPoints;
+  for (PalmZone &z : tr.zones)
+    if (z.live && now - z.lastMs > tr.cfg.palmLingerMs) z.live = false;
   bool palm[kMaxPoints], used[kMaxPoints];
   for (unsigned j = 0; j < n; ++j) {
     palm[j] = palmPoint(tr.cfg, pts[j]);
@@ -180,8 +185,6 @@ inline void trackerUpdate(Tracker &tr, const MatrixPoint *pts, unsigned n, uint6
       palmZone(tr, pts[j], now);
     }
   }
-  for (PalmZone &z : tr.zones)
-    if (z.live && now - z.lastMs > tr.cfg.palmLingerMs) z.live = false;
   // The pairs within the gate, nearest first.
   Tracker::Pair *pairs = tr.pairs;
   unsigned np = 0;
@@ -271,8 +274,8 @@ inline void trackerUpdate(Tracker &tr, const MatrixPoint *pts, unsigned n, uint6
   }
 }
 
-// Frames lost (a transport error, a re-download): every contact ends at once.
-inline void trackerCancel(Tracker &tr)
+// Clear glass confirmed: finish the contacts still coasting from the last decoded frame.
+inline void trackerLift(Tracker &tr)
 {
   tr.noteCount = 0;
   for (unsigned s = 0; s < kMaxTracks; ++s) {
@@ -283,6 +286,12 @@ inline void trackerCancel(Tracker &tr)
     }
     k = Track();
   }
+}
+
+// Frames lost (a transport error, a re-download): contacts and palm zones are discarded.
+inline void trackerCancel(Tracker &tr)
+{
+  trackerLift(tr);
   for (PalmZone &z : tr.zones) z.live = false;
 }
 

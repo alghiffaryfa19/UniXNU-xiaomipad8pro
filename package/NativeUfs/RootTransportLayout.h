@@ -30,5 +30,9 @@ static constexpr uint32_t ufsSlotDataOffset (unsigned slot) { return slot ? kExt
 // The request list entry of slot s with the list in region A.
 static constexpr uint32_t ufsSlotEntry (unsigned slot) { return 2 * slot; }
 static constexpr uint32_t ufsSlotUtrdOffset (unsigned slot) { return 32 * ufsSlotEntry (slot); }
+static constexpr bool ufsRangeFitsRead10 (uint64_t first, uint64_t blocks)
+{
+  return blocks && first <= UINT32_MAX && blocks - 1 <= UINT32_MAX - first;
+}
 static_assert (ufsSlotUcdOffset (kRegionSlots - 1) + kPrdtOffset + 16 <= kExtraDataOffset, "slot descriptors overlap data");
 static_assert (ufsSlotUtrdOffset (kRegionSlots - 1) + 32 <= kUcdOffset, "request list overlaps slot 0's descriptor");

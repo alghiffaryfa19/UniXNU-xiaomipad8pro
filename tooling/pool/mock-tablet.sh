@@ -25,7 +25,9 @@ case "$1 $2" in
   "info -plist")
     case "$3" in
       /System/Volumes/Data) pl "$(kv VolumeUUID "$DATA_UUID")$(kv APFSContainerReference disk3)";;
-      /) pl "$(kv VolumeUUID "$root")";;
+      /) d=disk5s1
+         [ "$root" = "$SYS_OLD" ] || d=$(lookup "$root" | awk '{print $3}')
+         pl "$(kv VolumeUUID "$root")$(kv DeviceIdentifier "$d")";;
       "$SYS_OLD"|disk5s1|/dev/disk5s1) pl "$(kv VolumeUUID $SYS_OLD)$(kv DeviceIdentifier disk5s1)$(kv VolumeName SystemOS)<key>APFSPhysicalStores</key><array><dict>$(kv APFSPhysicalStore disk5)</dict></array>";;
       "$OS_OLD"|disk4s1|/dev/disk4s1) pl "$(kv VolumeUUID $OS_OLD)$(kv DeviceIdentifier disk4s1)$(kv VolumeName 'Macintosh HD')<key>APFSPhysicalStores</key><array><dict>$(kv APFSPhysicalStore disk4)</dict></array>";;
       *) set -- $(lookup "$3"); [ $# = 3 ] || exit 1
@@ -34,15 +36,36 @@ case "$1 $2" in
   "info $SYS_OLD"|"info $OS_OLD")
     if [ "$root" = "$SYS_OLD" ]; then echo '   Mounted:                   Yes'; else echo '   Mounted:                   No'; fi;;
   "apfs list")
-    if [ "$3" = -plist ]; then pl "<key>Containers</key><array><dict><key>CapacityFree</key><integer>${MOCK_FREE:-200000000000}</integer></dict></array>"
+    container_uuid=${MOCK_CONTAINER_UUID:-C0000000-0000-4000-8000-000000000001}
+    rows() {
+      echo "Data $DATA_UUID disk3s1 Data"
+      created
+      if [ -n "${MOCK_FOREIGN:-}" ]; then echo "$MOCK_FOREIGN 11111111-2222-3333-4444-555555555555 disk3s8"; fi
+    }
+    mode=${MOCK_APFS_MODE:-plist}
+    if [ "$3" = -plist ]; then
+      case "$mode" in plist|malformed) ;; *) exit 1;; esac
+      if [ "$mode" = malformed ]; then printf 'broken plist\n'; exit 0; fi
+      echo '<?xml version="1.0"?><plist version="1.0"><dict><key>Containers</key><array><dict>'
+      kv ContainerReference disk3
+      kv APFSContainerUUID "$container_uuid"
+      printf '<key>CapacityFree</key><integer>%s</integer><key>Volumes</key><array>\n' "${MOCK_FREE:-200000000000}"
+      rows | while read -r n u d role; do
+        printf '<dict>%s<key>Roles</key><array>' "$(kv Name "$n")$(kv APFSVolumeUUID "$u")$(kv DeviceIdentifier "$d")"
+        [ -z "$role" ] || printf '<string>%s</string>' "$role"
+        printf '</array></dict>\n'
+      done
+      printf '</array></dict></array></dict></plist>\n'
     else
-      echo "+-- Container disk3"
-      echo "    +-> Volume disk3s1"; echo "        APFS Volume Disk (Role):   disk3s1 (Data)"; echo "        Name:                      Data (Case-insensitive)"
-      echo "        Volume UUID:               $DATA_UUID"
-      created | while read -r n u d; do echo "    +-> Volume $d"; echo "        APFS Volume Disk (Role):   $d (No specific role)"
-        echo "        Name:                      $n (Case-insensitive)"; echo "        Volume UUID:               $u"; done
-      if [ -n "${MOCK_FOREIGN:-}" ]; then echo "    +-> Volume disk3s8"; echo "        APFS Volume Disk (Role):   disk3s8 (No specific role)"
-        echo "        Name:                      $MOCK_FOREIGN (Case-insensitive)"; echo "        Volume UUID:               11111111-2222-3333-4444-555555555555"; fi
+      echo "+-- Container disk3 $container_uuid"
+      echo "    Capacity Not Allocated:       ${MOCK_FREE:-200000000000} B"
+      rows | while read -r n u d role; do
+        if [ "$mode" = header ]; then echo "    +-> Volume $d $u"; else echo "    +-> Volume $d"; fi
+        echo "        APFS Volume Disk (Role):   $d (${role:-No specific role})"
+        echo "        Name:                      $n (Case-insensitive)"
+        [ "$mode" = header ] || echo "        Volume UUID:               $u"
+      done
+      [ "$mode" != fail ]
     fi;;
   "apfs addVolume")
     [ "$3" = disk3 ] && [ "$6" = -nomount ] && [ $# = 6 ] || { echo "mock: unexpected addVolume $*" >&2; exit 1; }
@@ -57,9 +80,27 @@ case "$1 $2" in
   *) echo "mock diskutil: $*" >&2; exit 1;;
 esac
 EOF
+cat > "$M/bin/sysctl" <<'EOF'
+#!/bin/bash
+[ "$*" = '-n kern.bootsessionuuid' ] || exit 1
+echo "${MOCK_BOOT_UUID:-AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}"
+EOF
+cat > "$M/bin/ioreg" <<'EOF'
+#!/bin/bash
+printf '  |   "owner-systemos-uuid" = <"%s">\n' "${MOCK_CHOSEN_UPPER:-07AD53B3-7565-4004-B574-F45FAC3753FB}"
+printf '  |   "root-matching" = <"<dict><key>IOProviderClass</key><string>IOMedia</string><key>IOPropertyMatch</key><dict><key>UUID</key><string>%s</string></dict></dict>">\n' \
+    "${MOCK_CHOSEN_LOWER:-84581E99-85BE-4957-AC53-2947E887B3E4}"
+EOF
 cat > "$M/bin/mount" <<'EOF'
 #!/bin/bash
-if [ $# = 0 ]; then cat "$MOCKD/mounts.txt" 2>/dev/null || printf '/dev/disk4s1 on / (apfs, local, read-only, journaled)\n/dev/disk5s1 on / (apfs, local, read-only, union)\n'; exit 0; fi
+if [ $# = 0 ]; then
+    cat "$MOCKD/mounts.txt" 2>/dev/null || printf '/dev/disk4s1 on / (apfs, local, read-only, journaled)\n/dev/disk5s1 on / (apfs, local, read-only, union)\n'
+    if [ -s "$MOCKD/mounted" ]; then
+        read -r d mnt < "$MOCKD/mounted"
+        printf '/dev/%s on %s (apfs, local)\n' "$d" "$mnt"
+    fi
+    exit 0
+fi
 echo "mount $*" >> "$MOCKD/calls"
 dev=${*: -2:1}; mnt=${*: -1}; d=${dev#/dev/}
 [ -d "$MOCKD/vols/$d" ] || { echo "mock mount: no volume $d" >&2; exit 1; }

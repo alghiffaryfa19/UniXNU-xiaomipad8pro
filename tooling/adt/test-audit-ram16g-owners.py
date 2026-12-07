@@ -191,6 +191,7 @@ class AuditTest(unittest.TestCase):
             checks = bucket['static_checks']
             self.assertEqual(checks['dt-reserved']['status'], 'scoped-disjoint')
             self.assertEqual(checks['dt-hole']['overlap_slabs'], 0)
+            self.assertEqual(checks['smmu-reachable']['status'], 'overlap')
             self.assertEqual(checks['smmu-reachable']['overlap_slabs'], bucket['total_slabs'])
             # The never rows are fixed edges outside every bucket; no slab is firmware-denied here.
             self.assertEqual(checks['firmware-policy']['overlap_slabs'], 0)
@@ -239,8 +240,12 @@ class AuditTest(unittest.TestCase):
         self.assertEqual({(x['base'], x['end']) for x in inventory['exclusions'] if x['source'] == 'native-dts'}, expected)
         source = (SCRIPT.parents[2] / owners.SOURCES['dpu-identity'][0]).read_text()
         match = re.search(r'kIdentityBase = (0x[0-9a-f]+)ull, kIdentityEnd = (0x[0-9a-f]+)ull', source)
-        identity = next(x for x in inventory['exclusions'] if x['source'] == 'dpu-identity')
-        self.assertEqual((identity['base'], identity['end']), tuple(int(x, 16) for x in match.groups()))
+        self.assertIsNotNone(match, 'DPU identity bounds missing from the source')
+        base, end = (int(x, 16) for x in match.groups())
+        self.assertEqual((base, end), (2 << 30, 4 << 30))
+        self.assertEqual([x for x in inventory['exclusions'] if x['source'] == 'dpu-identity'], [
+            dict(kind='smmu-reachable', base=base, end=end, source='dpu-identity', record=0, owner='DPU',
+                 smmu=0x15000000, sid=0x800, mask=0x2, scope='source-recipe-only')])
         self.assertIn('l1[2] = blockDesc(t.stage, kIdentityBase, true);', source)
         self.assertIn('l1[3] = blockDesc(t.stage, kIdentityBase + 0x40000000ull, true);', source)
 

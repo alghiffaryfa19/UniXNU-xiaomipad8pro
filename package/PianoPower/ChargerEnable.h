@@ -50,6 +50,7 @@ struct ChgEnInputs {
   int maxSocPct = 0;
   bool sourcePresent = false;  // the Type-C block sees a source's Rp
   bool dspOwns = false;        // level 2 with the DSP running: its firmware owns the enable
+  bool policyInhibit = false;  // an active host charging inhibit also fences PMIC recovery
 };
 
 // The battery and port gates every charger write of ours shares (ChargerEnable's set and pulse, ChargerFix.h's steps): nullptr when
@@ -57,6 +58,7 @@ struct ChgEnInputs {
 inline const char *chgBatteryGate(const ChgEnInputs &in)
 {
   if (in.dspOwns) return "the DSP runs: its firmware owns the enable";
+  if (in.policyInhibit) return "charging inhibited by policy";
   if (!in.sourcePresent) return "no source on the port";
   if (!in.packsOk) return "the packs did not both read";
   if (in.anyFull || in.maxSocPct >= 100) return "a pack reads full";

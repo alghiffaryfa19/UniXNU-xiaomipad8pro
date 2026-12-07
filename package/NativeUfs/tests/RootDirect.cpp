@@ -66,16 +66,19 @@ int main ()
 
   // hostReadPrd: one READ(10) with the table in the command descriptor; the command path cleans only its own entry and descriptor.
   reset ();
-  UfsPrd two[2] = { { 0x880000000ULL, 16384 }, { 0x880100000ULL, 4096 } };
+  const unsigned first = ufsSlotDataOffset (2), second = ufsSlotDataOffset (3);
+  UfsPrd two[2] = { { gHost.phys + first, 16384 }, { gHost.phys + second, 4096 } };
   bool live = true;
   const unsigned before = m.releases;
   assert (hostReadPrd (0, 9, 5, two, 2, &live) == 0 && !gHost.poisoned);
   assert (m.releases - before == 2);   // the request list entry and the command descriptor, not the data
   const uint8_t *ucd = memory + ufsSlotUcdOffset (m.lastSlot), *utrd = memory + ufsSlotUtrdOffset (m.lastSlot);
   const uint32_t *table = reinterpret_cast<const uint32_t *> (ucd + kPrdtOffset);
-  assert (table[0] == 0x80000000U && table[1] == 8 && table[3] == 16383 && table[4] == 0x80100000U && table[5] == 8 && table[7] == 4095);
+  assert ((uint64_t (table[1]) << 32 | table[0]) == two[0].addr && table[3] == 16383);
+  assert ((uint64_t (table[5]) << 32 | table[4]) == two[1].addr && table[7] == 4095);
   assert ((reinterpret_cast<const uint32_t *> (utrd)[7] & 0xffff) == 2);
   assert (ucd[16] == 0x28 && ucd[21] == 9 && ucd[24] == 5 && loadBe32 (ucd + 12) == 5 * 4096);
+  assert (m.device[first] == 0x7b && m.device[second + 4095] == 0x7b && !memory[first] && !memory[second]);
   assert (gSlotFree == (1U << (kRegionSlots - 1)) - 1);
   // The same read through the slot's data area cleans the data too (the control).
   const unsigned before2 = m.releases;

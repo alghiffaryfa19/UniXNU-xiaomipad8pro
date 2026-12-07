@@ -31,6 +31,7 @@
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stddef.h>
+#include <stdlib.h>
 #include <string.h>
 #include "MicNsCore.h"
 
@@ -50,7 +51,13 @@ static atomic_uint gRefs = 1;
 static os_log_t gLog;
 static Float64 gHostTicksPerFrame;
 static atomic_uint gIoUsers;
+static pthread_mutex_t gClockLock = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t gAnchorHost, gSeed;
+typedef struct MicClient {
+    struct MicClient *next;
+    UInt32 id;
+} MicClient;
+static MicClient *gClients;              // active StartIO leases, under gLock
 #ifndef PIANO_MICNS_TEST_TAP
 static io_connect_t gConnect;
 static mach_vm_address_t gTapAddress;
@@ -63,7 +70,6 @@ static float gRing[kRingFrames + kProduceFrames - 1];  // extra space for a core
 static uint64_t gProducedStart, gProducedEnd;
 static int gProducedValid;
 static UInt64 gIoCycles, gNextTick;
-static uint64_t gStartHost;
 
 static uint64_t ticksNow(void) {return mach_absolute_time();}
 static double ticksToUs(uint64_t t) {return (double)t / (gHostTicksPerFrame * kRate) * 1e6;}   // ticks a second: per frame x rate
@@ -144,7 +150,10 @@ static OSStatus Initialize(AudioServerPlugInDriverRef d, AudioServerPlugInHostRe
 static OSStatus CreateDevice(AudioServerPlugInDriverRef d, CFDictionaryRef desc, const AudioServerPlugInClientInfo *c, AudioObjectID *o) {(void)d; (void)desc; (void)c; (void)o; return kAudioHardwareUnsupportedOperationError;}
 static OSStatus DestroyDevice(AudioServerPlugInDriverRef d, AudioObjectID o) {(void)d; (void)o; return kAudioHardwareUnsupportedOperationError;}
 static OSStatus AddDeviceClient(AudioServerPlugInDriverRef d, AudioObjectID o, const AudioServerPlugInClientInfo *c) {(void)d; (void)o; (void)c; return 0;}
-static OSStatus RemoveDeviceClient(AudioServerPlugInDriverRef d, AudioObjectID o, const AudioServerPlugInClientInfo *c) {(void)d; (void)o; (void)c; return 0;}
+static OSStatus StopIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 client);
+static OSStatus RemoveDeviceClient(AudioServerPlugInDriverRef d, AudioObjectID o, const AudioServerPlugInClientInfo *c) {
+    return c ? StopIO(d, o, c->mClientID) : kAudioHardwareIllegalOperationError;
+}
 static OSStatus PerformDeviceConfigurationChange(AudioServerPlugInDriverRef d, AudioObjectID o, UInt64 a, void *i) {(void)d; (void)o; (void)a; (void)i; return 0;}
 static OSStatus AbortDeviceConfigurationChange(AudioServerPlugInDriverRef d, AudioObjectID o, UInt64 a, void *i) {(void)d; (void)o; (void)a; (void)i; return 0;}
 
@@ -323,12 +332,28 @@ static OSStatus SetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID o, p
 }
 
 // ---- IO ----------------------------------------------------------------------------------------------------------------------------
+static MicClient **clientSlot(UInt32 id) {
+    MicClient **slot = &gClients;
+    while (*slot && (*slot)->id != id) slot = &(*slot)->next;
+    return slot;
+}
+
 static OSStatus StartIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 client) {
     (void)d;
     if (o != kDevice) return kAudioHardwareBadObjectError;
     pthread_mutex_lock(&gLock);
+    MicClient **slot = clientSlot(client);
+    if (*slot) {
+        pthread_mutex_unlock(&gLock);
+        return 0;
+    }
+    MicClient *entry = calloc(1, sizeof *entry);
+    if (!entry) {
+        pthread_mutex_unlock(&gLock);
+        return kAudioHardwareUnspecifiedError;
+    }
     OSStatus r = 0;
-    if (gIoUsers == 0) {
+    if (!gIoUsers) {
         const kern_return_t kr = tapOpen();
         if (kr != KERN_SUCCESS) r = kAudioHardwareNotRunningError;
         else {
@@ -338,11 +363,17 @@ static OSStatus StartIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 cl
             memset(gRing, 0, sizeof gRing);
             gIoCycles = 0;
             gNextTick = 0;
-            gAnchorHost = gStartHost = mach_absolute_time();
+            pthread_mutex_lock(&gClockLock);
+            gAnchorHost = mach_absolute_time();
             gSeed++;
+            pthread_mutex_unlock(&gClockLock);
         }
     }
-    if (!r) gIoUsers++;
+    if (!r) {
+        entry->id = client;
+        *slot = entry;
+        gIoUsers++;
+    } else free(entry);
     os_log_error(gLog, "PianoMicNS: start: client %u users %u result %d", client, gIoUsers, (int)r);
     pthread_mutex_unlock(&gLock);
     return r;
@@ -351,10 +382,16 @@ static OSStatus StopIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 cli
     (void)d;
     if (o != kDevice) return kAudioHardwareBadObjectError;
     pthread_mutex_lock(&gLock);
-    if (gIoUsers && --gIoUsers == 0) {
-        report("stop");
-        micns_free(&gCore);
-        tapClose();
+    MicClient **slot = clientSlot(client);
+    MicClient *entry = *slot;
+    if (entry) {
+        *slot = entry->next;
+        free(entry);
+        if (--gIoUsers == 0) {
+            report("stop");
+            micns_free(&gCore);
+            tapClose();
+        }
     }
     os_log_error(gLog, "PianoMicNS: stop: client %u users %u", client, gIoUsers);
     pthread_mutex_unlock(&gLock);
@@ -362,12 +399,15 @@ static OSStatus StopIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 cli
 }
 static OSStatus GetZeroTimeStamp(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 client, Float64 *sampleTime, UInt64 *hostTime, UInt64 *seed) {
     (void)d; (void)o; (void)client;
+    pthread_mutex_lock(&gClockLock);
+    const uint64_t anchor = gAnchorHost, epoch = gSeed;
     const uint64_t now = mach_absolute_time();
+    pthread_mutex_unlock(&gClockLock);
     const Float64 period = gHostTicksPerFrame * kZeroPeriod;
-    const uint64_t wraps = now > gAnchorHost ? (uint64_t)((Float64)(now - gAnchorHost) / period) : 0;
+    const uint64_t wraps = anchor && now > anchor ? (uint64_t)((Float64)(now - anchor) / period) : 0;
     *sampleTime = (Float64)(wraps * kZeroPeriod);
-    *hostTime = gAnchorHost + (uint64_t)((Float64)wraps * period);
-    *seed = gSeed;
+    *hostTime = anchor + (uint64_t)((Float64)wraps * period);
+    *seed = epoch;
     return 0;
 }
 static OSStatus WillDoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 client, UInt32 op, Boolean *will, Boolean *inPlace) {
@@ -398,11 +438,17 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, Aud
     if (op != kAudioServerPlugInIOOperationReadInput || stream != kInStream || !main || !frames) return 0;
     if (frames > kRingFrames) return kAudioHardwareBadPropertySizeError;
     Float32 *dst = main;
-    if (!gTap || !info) {memset(dst, 0, frames * sizeof *dst); return 0;}
+    if (!info) {memset(dst, 0, frames * sizeof *dst); return 0;}
     const Float64 t = info->mInputTime.mSampleTime;
     if (!(t >= 0 && t < 0x1p64)) {memset(dst, 0, frames * sizeof *dst); return 0;}
     const uint64_t start = (uint64_t)t;
     if (start > UINT64_MAX - frames) {memset(dst, 0, frames * sizeof *dst); return 0;}
+    if (pthread_mutex_trylock(&gLock)) {memset(dst, 0, frames * sizeof *dst); return 0;}
+    if (!gTap) {
+        pthread_mutex_unlock(&gLock);
+        memset(dst, 0, frames * sizeof *dst);
+        return 0;
+    }
     const uint64_t end = start + frames;
     // a first read, or one far from what was produced (the HAL skipped or went back): produce from here on
     if (!gProducedValid || (start > gProducedEnd && start - gProducedEnd > kRingFrames / 2) ||
@@ -423,6 +469,7 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, Aud
         report(gCore.s.reads < 400 ? "first" : "tick");
         gNextTick = now + (uint64_t)(gHostTicksPerFrame * kRate * 30.0);
     }
+    pthread_mutex_unlock(&gLock);
     return 0;
 }
 static OSStatus EndIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 client, UInt32 op, UInt32 frames, const AudioServerPlugInIOCycleInfo *info) {

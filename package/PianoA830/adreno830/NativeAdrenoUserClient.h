@@ -184,6 +184,9 @@ class NativeAdrenoUserClient final {
     Entry *free();
     void clear(Entry &);
     void publish(Entry &);
+    const uint32_t *allocation_cancel_=nullptr;
+    bool (*vm_access_begin_)()=nullptr;
+    void (*vm_access_end_)()=nullptr;
     IOReturn allocBoInner(const NativeAdrenoAbiBoAlloc *,NativeAdrenoAbiBoAllocReply *,const NativeAdrenoRingClock *);
     IOReturn zeroPooled(Entry &,const NativeAdrenoRingClock *);   /* a pooled BO's zero fill, timed for the call meter */
     void releaseEntry(Entry &);   /* a failed allocation/import: release what it left, quarantine the slot if that fails */
@@ -226,7 +229,8 @@ public:
     /* Connection teardown: waits for every outstanding job, then unmaps and frees every object, closes every queue and
      * closes the client. An object that refuses (never released objects, a release that failed) stays live and the call answers the
      * first refusal, but every other object is still freed: one refusal no longer keeps every later object of the connection for
-     * the rest of the boot. A refused wait frees nothing; nothing is forced. */
+     * the rest of the boot. A refused wait frees nothing; nothing is forced. The
+     * IOKit wrapper must close CPU view admission and detach its views first. */
     IOReturn releaseAll(const NativeAdrenoRingClock *,uint32_t timeout_us);
     uint32_t context() const {return context_;}
     bool cancelJobs() {return open_ && submit_->cancelContext(context_);}
@@ -234,8 +238,8 @@ public:
     NativeAdrenoMemory *memoryForToken(uint32_t token);
     /* CPU mappings of the BO of this token that BoCpuMap handed out and BoCpuUnmap has not given back; 0 for no such BO. */
     uint32_t mappingLeases(uint32_t token) const;
-    /* The token (clientMemoryForType selector) of a live handle, 0 for none: the IOKit wrapper drops the token's CPU view whenever
-     * its BO is freed, so no view outlives its pages. */
+    /* The token (clientMemoryForType selector) of a live handle, 0 for none.
+     * The IOKit wrapper uses it to validate the owner of a view before closing it. */
     uint32_t tokenOf(uint64_t handle) const;
     /* Bytes of the live objects: own BOs from the BO pool, own BOs outside it, imports. Any thread (relaxed reads). */
     void usage(uint64_t *pool,uint64_t *other,uint64_t *imported) const;
@@ -275,6 +279,8 @@ public:
     IOReturn query(NativeAdrenoAbiParams *);
     /* clock (dispatch's; optional): the contiguous backoff's time and the zero fill's. Without one nothing is remembered or timed. */
     IOReturn allocBo(const NativeAdrenoAbiBoAlloc *,NativeAdrenoAbiBoAllocReply *,const NativeAdrenoRingClock *clock=nullptr);
+    void setAllocationCancel(const uint32_t *cancel) {allocation_cancel_=cancel;}
+    void setVmAccess(bool (*begin)(),void (*end)()) {vm_access_begin_=begin;vm_access_end_=end;}
     IOReturn mapBo(const NativeAdrenoAbiBoMap *,NativeAdrenoAbiBoMapReply *);
     /* BoImport: pins the caller's pages. Only the IOKit wrapper can call it, with the calling task; dispatch() refuses the method
      * because it has no task (the kernel mailbox path cannot import). An address range inside the task's scanout mapping (setScanout)

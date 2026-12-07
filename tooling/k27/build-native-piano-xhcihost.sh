@@ -5,7 +5,7 @@
 #
 # The build fails closed on ABI drift, in this order:
 #   1. tooling/k27/xhci-abi.py self-test      the gates themselves still refuse a drifted vtable and a changed collection
-#   2. host test reg64_host                   the 64-bit read/write pair against a model register file (the hi-lo order)
+#   2. sanitized host tests                  split MMIO, DMA rings and controller loan teardown
 #   3. xhci-abi.py check-kc KC_BASE           the collection is the one data/usb-xhci/abi-26C5035r-mac17j.json was made from
 #                                             (sha256, all 427 slot targets and diversities, IA + address, instance size)
 #   4. xhci-abi.py header                     OriginalUsbXhciABI.h generated into out/native-kexts/PianoXhciHost (never committed)
@@ -18,15 +18,18 @@
 #                                             other slot reaching the recorded symbol - directly or through a checked thunk
 #
 #   environment: KC_BASE (the Apple collection the KC is built from; default the 27.3 mac17j input), PIANO_K27_TREE (read only:
-#                the compile recipes), K27_OBJ (default k27-native-obj), CXX (host compiler for the test, default c++)
+#                the compile recipes), K27_OBJ (default k27-native-obj), CXX (host compiler for the tests, default c++)
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
 P=$D/package/PianoXhciHost; O=$D/out/native-kexts/PianoXhciHost
 KC=${KC_BASE:-$D/out/inputs/k273/kc/kc273-mac17j.bin}
 mkdir -p "$O/host-tests"
 python3 "$D/tooling/k27/xhci-abi.py" self-test
-"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" "$P/tests/reg64_host.cpp" -o "$O/host-tests/reg64_host"
-"$O/host-tests/reg64_host" || { echo "Error: PianoXhciHost host test reg64_host failed" >&2; exit 1; }
+for t in reg64_host xhci_dma_ring_model_host; do
+  "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+    -I "$P" -I "$D/package/PianoUsbHost" -I "$D/package/PianoDwc3" "$P/tests/$t.cpp" -o "$O/host-tests/$t"
+  "$O/host-tests/$t" || { echo "Error: PianoXhciHost host test $t failed" >&2; exit 1; }
+done
 [ -f "$KC" ] || { echo "Error: no Apple collection at $KC (KC_BASE): the A2 ABI gate needs the collection it is pinned to" >&2; exit 1; }
 python3 "$D/tooling/k27/xhci-abi.py" check-kc "$KC"
 python3 "$D/tooling/k27/xhci-abi.py" header --out "$O"

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Build: clang -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -working-directory "${touch_stress_obj:=$(mktemp -d "${TMPDIR:-/tmp}/touch-stress.XXXXXXXX")}" -c "$PWD/../GeniSpi.c" && trap 'rm -r "$touch_stress_obj"' EXIT && c++ -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -I.. touch_mt_gesture_stress_host.cpp "$touch_stress_obj/GeniSpi.o" -o /tmp/touch_mt_gesture_stress_host && /tmp/touch_mt_gesture_stress_host
+// Build: clang -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -working-directory "${touch_objects:=$(mktemp -d "${TMPDIR:-/tmp}/touch-stress.XXXXXXXX")}" -c "$PWD"/../GeniSpi.c && trap 'rm -r "$touch_objects"' EXIT && clang++ -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. touch_mt_gesture_stress_host.cpp "$touch_objects/GeniSpi.o" -o /tmp/touch_mt_gesture_stress_host && /tmp/touch_mt_gesture_stress_host
 // Synthetic THP bursts through the real SE DMA transfer, matrix decoder, tracker and native HID router.
 // The pointer gesture tests drive the same engine with exact pixel positions. Native mode bypasses that engine.
 extern "C" {
@@ -8,6 +8,7 @@ extern "C" {
 #include "TouchGesture.h"
 #include "TouchNative.h"
 #include "TouchPower.h"
+#include "TouchPace.h"
 #include <algorithm>
 #include <array>
 #include <cstdio>
@@ -78,7 +79,7 @@ struct DmaPanel {
   uint32_t page = 0;
   unsigned transfers = 0, cancels = 0, aborts = 0, resets = 0;
   int result = 0;
-  bool penScanning = true;
+  bool penScanning = true, shortDone = false;
   std::array<std::pair<uint8_t, uint16_t>, 3> commands{};
   unsigned commandCount = 0;
 
@@ -175,11 +176,11 @@ struct DmaPanel {
       }
     }
     reg(SE_DMA_RX_LEN_IN) = received;
-    if (received == len) reg(SE_DMA_RX_IRQ_STAT) = GENI_DMA_DONE;
+    if (received == len || shortDone) reg(SE_DMA_RX_IRQ_STAT) = GENI_DMA_DONE;
   }
 };
 
-enum class ReadResult { parked, transportError, badChecksum, skipped, learning, otherType, decoded };
+enum class ReadResult { parked, transportError, watchdog, badChecksum, duplicate, stale, skipped, learning, otherType, decoded };
 
 struct NativeRig {
   DmaPanel panel;
@@ -191,8 +192,13 @@ struct NativeRig {
   NativeRouter native;
   NativeOut out;
   TouchPower power;
+  TouchRearm rearm;
+  FrameRecovery recovery;
+  FrameSequence sequence;
+  uint32_t gaps = 0;
   PanelPark park;
   uint64_t now = 0;
+  ContactStall stall;
 
   NativeRig()
   {
@@ -218,37 +224,44 @@ struct NativeRig {
     if (park.state() != PanelPark::released || !power.reading()) return ReadResult::parked;
     CHECK(!burst.empty());
     panel.event = burst.subspan(1);   // chip read inserts the frame's leading zero
-    const int rc = readFrame(chip, frame.data());
+    const int rc = readFrame(chip, frame.data(), frame.size());
     panel.event = {};
-    if (rc != kOk) {
-      lose();
-      return ReadResult::transportError;
+    auto fault = [&](ReadResult rr, FrameResult result = FrameResult::invalid) {
+      recovery.observed(result);
+      if (interruptsContact(result) && (trackerLive(tracker) || !nativeIdle(native))) lose();
+      return rr;
+    };
+    if (rc != kOk) return fault(ReadResult::transportError);
+    const FrameKind kind = frameKind(frame.data(), frame.size());
+    if (kind == FrameKind::watchdog) return fault(ReadResult::watchdog, FrameResult::watchdog);
+    const uint8_t *packet = frame.data() + kTransportBytes;
+    if (packetChecksum(packet, chip.payload) <= 0) return fault(ReadResult::badChecksum);
+    PacketFields fields;
+    CHECK(packetFields(packet, chip.payload, fields));
+    if (sequence.duplicate(fields.counter)) return fault(ReadResult::duplicate, FrameResult::duplicate);
+    FrameSequence candidate = sequence;
+    uint32_t missed = 0;
+    if (!candidate.accept(fields.counter, missed)) return fault(ReadResult::stale);
+    const Feed feed = matrixFeed(*matrix, packet, chip.payload);
+    if (feed == Feed::badChecksum) return fault(ReadResult::badChecksum);
+    if (feed == Feed::skipped) return fault(ReadResult::skipped);
+    sequence = candidate;
+    gaps += missed;
+    recovery.observed(FrameResult::usable);
+    if (feed == Feed::learning) return ReadResult::learning;
+    if (feed == Feed::otherType) return ReadResult::otherType;
+    if (power.reporting() && rearm.report(matrix->pointCount)) {
+      stall.decoded(now, matrix->pointCount);
+      trackerUpdate(tracker, matrix->points, matrix->pointCount, now);
+      nativeTrackFrame(native, tracker, 0, out);
     }
-    if (frameKind(frame.data()) != FrameKind::data) return ReadResult::skipped;
-    switch (matrixFeed(*matrix, frame.data() + kTransportBytes, chip.payload)) {
-    case Feed::badChecksum: return ReadResult::badChecksum;
-    case Feed::skipped: return ReadResult::skipped;
-    case Feed::learning: return ReadResult::learning;
-    case Feed::otherType: return ReadResult::otherType;
-    case Feed::decoded: break;
-    }
-    if (!power.reporting()) return ReadResult::decoded;
-
-    trackerUpdate(tracker, matrix->points, matrix->pointCount, now);
-    std::array<NativeContact, kMaxTracks> c;
-    unsigned n = 0;
-    for (const Track &t : tracker.t) {
-      if (t.state == TrackState::active) c[n++] = {t.id, t.palm, t.x, t.y, t.x, t.y};
-    }
-    nativeUpdate(native, c.data(), n, kPanelW, kPanelH, kPanelW, kPanelH, out);
     return ReadResult::decoded;
   }
 
   void learn()
   {
-    const auto quiet = scene(0);
     for (unsigned i = 0; i < kProbeFrames + kRefFrames; ++i) {
-      CHECK(poll(quiet) == ReadResult::learning);
+      CHECK(poll(scene(uint16_t(0u - kProbeFrames - kRefFrames + i))) == ReadResult::learning);
       CHECK(out.count == 0 && trackerLive(tracker) == 0);
     }
     CHECK(matrix->haveReference);
@@ -256,6 +269,7 @@ struct NativeRig {
 
   void lose()
   {
+    rearm.quiesce();
     trackerCancel(tracker);
     nativeCancel(native, out);
   }
@@ -275,10 +289,9 @@ struct NativeRig {
     if (step == PowerStep::resume || step == PowerStep::unmute) {
       bool kept = false;
       CHECK(probeState(chip, &kept) == kOk && kept);
-      const Restart plan = restartPlan(step == PowerStep::resume, kept, 0);
-      CHECK(plan == (step == PowerStep::resume ? Restart::relearn : Restart::keep));
-      if (plan == Restart::relearn) matrixReset(*matrix, {});
-      trackerReset(tracker, {});
+      CHECK(restartPlan(kept, 0) == Restart::keep);
+      sequence = {};
+      recovery.resumed(true);
     }
     return step;
   }
@@ -340,7 +353,7 @@ void checkCancelled(const NativeRig &r, const NativeOut &previous)
 
 void testContactChurn()
 {
-  static_assert(kMaxTracks == 8 && kScreenSlots == 8);
+  static_assert(kMaxTracks == kFingers && kScreenSlots == kFingers);
   NativeRig r;
   r.learn();
   SlotIds previous{};
@@ -350,7 +363,7 @@ void testContactChurn()
     const uint16_t firstFrame = uint16_t(cycle * 5 + 1);
     const unsigned full = r.tracker.noSlot;
     CHECK(r.poll(scene(firstFrame, fingers())) == ReadResult::decoded);
-    CHECK(r.matrix->pointCount == kFingers && r.tracker.noSlot == full + kFingers - kMaxTracks);
+    CHECK(r.matrix->pointCount == kFingers && r.tracker.noSlot == full);
     checkFull(r);
     const auto down = r.out;
     const auto ids = slotIds(r.native);
@@ -361,7 +374,7 @@ void testContactChurn()
     CHECK(r.poll(scene(firstFrame + 1, fingers(1))) == ReadResult::decoded);
     checkFull(r);
     CHECK(r.matrix->pointCount == kFingers && slotIds(r.native) == ids);
-    CHECK(r.tracker.noSlot == full + 2 * (kFingers - kMaxTracks));
+    CHECK(r.tracker.noSlot == full);
     for (unsigned i = 0; i < kScreenSlots; ++i) {
       const ScreenSlot a = slotAt(down, 0, i), b = slotAt(r.out, 0, i);
       CHECK(a.contact == b.contact && a.x == b.x && b.y > a.y);
@@ -404,13 +417,14 @@ void testContendedSlotReuse()
     checkFull(r);
     CHECK(slotIds(r.native) == before);
   }
-  CHECK(r.poll(scene(4, remaining)) == ReadResult::decoded && r.out.count == 1);
+  all.back() = {39, 59};
+  CHECK(r.poll(scene(4, all)) == ReadResult::decoded && r.out.count == 1);
   CHECK(trackerLive(r.tracker) == kMaxTracks && r.tracker.downs == kMaxTracks + 1 && r.tracker.ups == 1);
   CHECK(r.native.downs == kScreenSlots && r.native.ups == 1 && r.native.full == 1);
   const ScreenSlot lift = slotAt(r.out, 0, 0);
   CHECK(lift.flags == kSlotValid && lift.contact == first.contact && lift.x == first.x && lift.y == first.y);
   for (unsigned i = 1; i < kScreenSlots; ++i) CHECK(slotAt(r.out, 0, i).flags == kDownFlags);
-  CHECK(r.poll(scene(5, remaining)) == ReadResult::decoded);
+  CHECK(r.poll(scene(5, all)) == ReadResult::decoded);
   checkFull(r);
   const SlotIds after = slotIds(r.native);
   CHECK(after[0] != before[0] && std::equal(before.begin() + 1, before.end(), after.begin() + 1));
@@ -560,10 +574,159 @@ void testPinch()
   }
 }
 
+void testRotatedGestures()
+{
+  constexpr uint32_t angles[] = {0, 90, 180, 270};
+  constexpr int wheel[] = {0, -20, 0, 20}, pan[] = {20, 0, -20, 0};
+  for (unsigned i = 0; i < std::size(angles); ++i) {
+    const uint32_t angle = angles[i];
+    PatRotation rotation{};
+    CHECK(pat_request(&rotation, angle) && pat_latch(&rotation, 1) == angle);
+    Tracker tr;
+    trackerReset(tr, {});
+    MatrixPoint point{};
+    point.x = 0;
+    point.y = kPanelH - 1;
+    point.strong = true;
+    point.peak = 600;
+    trackerUpdate(tr, &point, 1, 100);
+    for (bool panelAxes : {false, true}) {
+      NativeRouter native;
+      nativeReset(native, panelAxes);
+      NativeOut out;
+      nativeTrackFrame(native, tr, rotation.shown, out);
+      const bool desktopXMax = angle == 180 || angle == 270;
+      const bool desktopYMax = angle == 0 || angle == 270;
+      CHECK(slotAt(out, 0, 0).x == (!panelAxes && desktopXMax ? kScreenMax : 0));
+      CHECK(slotAt(out, 0, 0).y == (panelAxes || desktopYMax ? kScreenMax : 0));
+      CHECK(pat_request(&rotation, (angle + 90) % 360) && pat_latch(&rotation, 0) == angle);
+      nativeTrackFrame(native, tr, rotation.shown, out);
+      CHECK(slotAt(out, 0, 0).flags == kDownFlags && slotAt(out, 0, 0).contact == 1);
+    }
+    CHECK(pat_latch(&rotation, 1) == (angle + 90) % 360);
+
+    auto run = [&](Gesture &g, int ax, int bx, unsigned count, uint64_t now, GestureOut &out) {
+      const PatPoint a = pat_rotate(angle, ax, 1000, kPanelW, kPanelH);
+      const PatPoint b = pat_rotate(angle, bx, 1000, kPanelW, kPanelH);
+      const GestureContact pair[] = {{1, false, a.x, a.y, 2}, {2, false, b.x, b.y, 2}};
+      gestureUpdate(g, pair, count, now, out);
+    };
+    Gesture g;
+    GestureConfig cfg;
+    cfg.pinch = 1;
+    gestureReset(g, cfg);
+    GestureOut out;
+    run(g, 1000, 1200, 1, 100, out);
+    run(g, 1000, 1200, 0, 110, out);
+    CHECK(out.n == 2 && out.r[0].buttons == kButtonLeft && !out.r[1].buttons);
+    const PatPoint target = pat_rotate(angle, 1000, 1000, kPanelW, kPanelH);
+    CHECK(out.r[0].x == target.x && out.r[0].y == target.y);
+    gestureReset(g, cfg);
+    run(g, 1000, 1200, 2, 120, out);
+    run(g, 1000, 1200, 2, 130, out);
+    run(g, 1080, 1280, 2, 140, out);
+    CHECK(g.mode == GestureMode::scroll && out.n == 1 && out.r[0].wheel == wheel[i] && out.r[0].pan == pan[i]);
+    run(g, 1080, 1280, 0, 150, out);
+    CHECK(gestureIdle(g));
+    run(g, 1000, 1200, 2, 160, out);
+    run(g, 1000, 1200, 2, 170, out);
+    run(g, 960, 1240, 2, 180, out);
+    CHECK(g.mode == GestureMode::pinch && out.n == 2 && out.r[1].wheel == 5 && out.r[1].modifiers == kModifierCommand);
+    run(g, 980, 1220, 2, 190, out);
+    CHECK(out.n == 1 && out.r[0].wheel == -2 && out.r[0].modifiers == kModifierCommand);
+    gestureCancel(g, out, 179);
+    CHECK(gestureIdle(g) && out.n == 1 && !out.r[0].modifiers && out.notes[0].ms == 30);
+  }
+}
+
+void testTimeAndReleaseRetry()
+{
+  Tracker tr;
+  trackerReset(tr, {});
+  MatrixPoint point{};
+  point.x = 1000;
+  point.y = 1000;
+  point.peak = 600;
+  point.strong = true;
+  trackerUpdate(tr, &point, 1, 100);
+  trackerUpdate(tr, nullptr, 0, 99);
+  CHECK(tr.frames == 1 && trackerActive(tr, true) == 1 && tr.noteCount == 0);
+  Gesture g;
+  GestureOut out;
+  const GestureContact finger{1, false, 1000, 1000, 2};
+  gestureUpdate(g, &finger, 1, 100, out);
+  gestureUpdate(g, &finger, 1, 99, out);
+  CHECK(out.n == 0 && g.mode == GestureMode::one && !g.rights);
+  gestureUpdate(g, nullptr, 0, 110, out);
+  CHECK(g.taps == 1 && g.haveTap);
+  gestureCancel(g, out, 111);
+  CHECK(!g.haveTap);
+  uint8_t bytes[kMaxReportBytes];
+  tabletReport(0, std::numeric_limits<int32_t>::max(), std::numeric_limits<int32_t>::min(), 1, -1, bytes);
+  CHECK(le16(bytes + 1) == 0 && le16(bytes + 3) == 0);
+
+  NativeRouter native;
+  NativeOut nd;
+  NativeDelivery delivery;
+  unsigned failures = 0;
+  bool touched = false;
+  auto sendNative = [&](const uint8_t *report) {
+    if (failures) { --failures; return false; }
+    CHECK(report[2] == 1);
+    touched = report[1] & kSlotTip;
+    return true;
+  };
+  nativeTrackFrame(native, tr, 0, nd);
+  delivery.submit(nd, sendNative);
+  CHECK(touched);
+  nativeCancel(native, nd);
+  failures = 2;   // both the cancel and the immediate retry fail; the wake/idle pass must still release the slot
+  delivery.submit(nd, sendNative);
+  CHECK(delivery.retry && touched);
+  CHECK(delivery.flush(sendNative) && !delivery.retry && !touched);
+
+  PointerDelivery pointer;
+  uint8_t modifiers = 0, buttons = 0;
+  auto sendPointer = [&](const uint8_t *report, unsigned length) {
+    if (failures) { --failures; return false; }
+    if (report[0] == kKeyboardReportId) { CHECK(length == 2); modifiers = report[1]; }
+    else { CHECK(length == 8); buttons = report[1]; }
+    return true;
+  };
+  pointer.submit(PointerReport{0, 1000, 1000, 1, 0, kModifierCommand}, kPanelW, kPanelH, true, sendPointer);
+  CHECK(modifiers == kModifierCommand);
+  failures = 2;
+  pointer.submit(PointerReport{0, 1000, 1000, 0, 0, 0}, kPanelW, kPanelH, true, sendPointer);
+  CHECK(pointer.releaseModifiers && modifiers == kModifierCommand);
+  CHECK(pointer.flush(sendPointer) && !modifiers);
+  pointer.submit(PointerReport{kButtonLeft, 1000, 1000, 0, 0, 0}, kPanelW, kPanelH, true, sendPointer);
+  CHECK(buttons == kButtonLeft);
+  failures = 2;
+  pointer.submit(PointerReport{0, 1000, 1000, 0, 0, 0}, kPanelW, kPanelH, true, sendPointer);
+  CHECK(pointer.releaseBytes && buttons == kButtonLeft);
+  CHECK(pointer.flush(sendPointer) && !buttons);
+
+  TrackConfig cfg;
+  cfg.palmLingerMs = 10;
+  trackerReset(tr, cfg);
+  MatrixPoint palm = point;
+  palm.area = uint16_t(cfg.palmNodes);
+  palm.r0 = palm.c0 = 2;
+  palm.r1 = palm.c1 = 4;
+  trackerUpdate(tr, &palm, 1, 120);
+  CHECK(trackerLive(tr) == 0);
+  palm.r0 = palm.c0 = 7;
+  palm.r1 = palm.c1 = 9;
+  point.row = point.col = 2;
+  const MatrixPoint fresh[] = {palm, point};
+  trackerUpdate(tr, fresh, 2, 131);  // the new palm overlaps an expired zone's margin
+  CHECK(trackerActive(tr, true) == 1);
+}
+
 void testSleep()
 {
-  enum class Sleep { panel, system, both };
-  for (const Sleep type : {Sleep::panel, Sleep::system, Sleep::both}) {
+  enum class Sleep { display, panel, system, both };
+  for (const Sleep type : {Sleep::display, Sleep::panel, Sleep::system, Sleep::both}) {
     NativeRig r;
     r.learn();
     const auto held = scene(1, fingers());
@@ -571,7 +734,9 @@ void testSleep()
     checkFull(r);
     const auto down = r.out;
 
-    if (type == Sleep::system) {
+    if (type == Sleep::display) {
+      CHECK(r.powerPass(false, 0) == PowerStep::mute);
+    } else if (type == Sleep::system) {
       CHECK(r.powerPass(true, 1) == PowerStep::suspend);
     } else {
       r.park.request();
@@ -579,88 +744,199 @@ void testSleep()
     }
     checkCancelled(r, down);
     const unsigned before = r.panel.transfers;
-    for (unsigned i = 0; i < 16; ++i) CHECK(r.poll(held) == ReadResult::parked && r.out.count == 0);
+    if (type == Sleep::display) {
+      CHECK(r.poll(scene(2)) == ReadResult::decoded && r.out.count == 0 && r.rearm.waiting);
+      CHECK(r.poll(scene(3, fingers())) == ReadResult::decoded && r.out.count == 0 && r.rearm.waiting);
+    } else {
+      for (unsigned i = 0; i < 16; ++i) CHECK(r.poll(held) == ReadResult::parked && r.out.count == 0);
+      CHECK(r.panel.transfers == before);
+    }
     if (type == Sleep::both) {
       CHECK(r.powerPass(true, 0) == PowerStep::suspend && r.out.count == 0);
       CHECK(r.powerPass(false, 0) == PowerStep::none && r.poll(held) == ReadResult::parked);
     }
-    CHECK(r.panel.transfers == before);
     r.park.release();
-    if (type != Sleep::panel) CHECK(r.poll(held) == ReadResult::parked && r.panel.transfers == before);
-    CHECK(r.powerPass(false, 1) == (type == Sleep::panel ? PowerStep::unmute : PowerStep::resume));
+    const PowerStep wake = type == Sleep::panel || type == Sleep::display ? PowerStep::unmute : PowerStep::resume;
+    if (wake == PowerStep::resume) CHECK(r.poll(held) == ReadResult::parked && r.panel.transfers == before);
+    CHECK(r.powerPass(false, 1) == wake);
     CHECK(r.power.reporting() && r.power.reading() && r.out.count == 0 && !r.panel.penScanning && r.panel.commandCount == 3);
-    if (type != Sleep::panel) r.learn();
-    CHECK(r.poll(scene(2)) == ReadResult::decoded && r.out.count == 0);
-    CHECK(r.poll(scene(3, fingers(1))) == ReadResult::decoded);
+    CHECK(r.matrix->haveReference && r.rearm.waiting);
+    for (uint16_t i = 2; i < 8; ++i) {
+      CHECK(r.poll(scene(i, fingers())) == ReadResult::decoded && r.out.count == 0);
+      CHECK(r.rearm.waiting && trackerLive(r.tracker) == 0);
+    }
+    CHECK(r.poll(scene(8)) == ReadResult::decoded && r.out.count == 0);
+    CHECK(!r.rearm.waiting);
+    CHECK(r.poll(scene(9, fingers(1))) == ReadResult::decoded);
     checkFull(r);
     CHECK(r.out.noteCount == kScreenSlots);
     for (unsigned i = 0; i < r.out.noteCount; ++i) CHECK(r.out.notes[i].kind == NativeNoteKind::down);
   }
 }
 
+void testDuplicateFramesDuringGesture()
+{
+  NativeRig r;
+  r.learn();
+  for (unsigned count : {2u, 3u, 4u}) {
+    uint16_t seq = uint16_t(r.sequence.last + 1);
+    const auto initial = fingers();
+    const auto moving = fingers(1);
+    const Burst held = scene(seq++, std::span(initial).first(count));
+    CHECK(r.poll(held) == ReadResult::decoded && r.out.count == 1);
+    const auto ids = slotIds(r.native);
+    const auto first = r.out;
+    const auto last = r.stall.lastDecodedMs;
+    const auto frames = r.tracker.frames;
+    CHECK(r.poll(held) == ReadResult::duplicate && r.out.count == 0 && slotIds(r.native) == ids);
+    CHECK(r.tracker.frames == frames && r.stall.lastDecodedMs == last && r.recovery.faults == 1);
+    const Burst moved = scene(seq++, std::span(moving).first(count));
+    CHECK(r.poll(moved) == ReadResult::decoded && r.out.count == 1 && slotIds(r.native) == ids);
+    CHECK(r.recovery.faults == 0 && r.out.noteCount == 0 && slotAt(r.out, 0, 0).y != slotAt(first, 0, 0).y);
+
+    const auto lastMove = r.stall.lastDecodedMs;
+    while (r.now - lastMove < kStallMs) {
+      CHECK(r.poll(moved) == ReadResult::duplicate && r.out.count == 0 && r.stall.lastDecodedMs == lastMove);
+      CHECK(slotIds(r.native) == ids);
+    }
+    CHECK(r.stall.action(true, lastMove + kStallMs - 1) == StallAction::none);
+    CHECK(r.stall.action(true, r.now) == StallAction::cancel);
+    r.lose();
+    CHECK(r.out.count == 2 && nativeIdle(r.native) && trackerLive(r.tracker) == 0 && r.rearm.waiting);
+    for (unsigned i = 0; i < count; ++i) {
+      CHECK(slotAt(r.out, 0, i).flags == (kDownFlags | kSlotUntouch));
+      CHECK(slotAt(r.out, 1, i).flags == kSlotValid);
+    }
+    CHECK(r.poll(scene(seq++, std::span(moving).first(count))) == ReadResult::decoded && r.out.count == 0 && r.rearm.waiting);
+    CHECK(r.poll(scene(seq++)) == ReadResult::decoded && !r.rearm.waiting && r.out.count == 0);
+  }
+  FrameRecovery recovery;
+  for (unsigned i = 0; i < kFrameFaultRun; ++i) recovery.observed(FrameResult::duplicate);
+  CHECK(recovery.due(0, true) && !recovery.watchdog);
+}
+
+void testDuplicateAfterClear()
+{
+  NativeRig r;
+  r.learn();
+  uint16_t seq = uint16_t(r.sequence.last + 1);
+  CHECK(r.poll(scene(seq++, fingers())) == ReadResult::decoded && r.out.count == 1);
+  const Burst clear = scene(seq++);
+  CHECK(r.poll(clear) == ReadResult::decoded && trackerLive(r.tracker) && !nativeIdle(r.native));
+  const uint64_t lastClear = r.stall.lastDecodedMs;
+  while (r.now - lastClear < kStallMs) {
+    CHECK(r.poll(clear) == ReadResult::duplicate && r.out.count == 0);
+    CHECK(r.stall.lastDecodedMs == lastClear && r.stall.clear);
+  }
+  CHECK(r.stall.action(true, lastClear + kStallMs - 1) == StallAction::none);
+  CHECK(r.stall.action(true, r.now) == StallAction::lift);
+  trackerLift(r.tracker);
+  nativeTrackFrame(r.native, r.tracker, 0, r.out);
+  CHECK(r.out.count == 1 && nativeIdle(r.native) && !r.rearm.waiting);
+  for (unsigned i = 0; i < r.out.noteCount; ++i) CHECK(r.out.notes[i].kind == NativeNoteKind::up);
+  CHECK(r.poll(scene(seq++, fingers())) == ReadResult::decoded && r.out.count == 1);
+}
+
 void testCorruptedBursts()
 {
   NativeRig r;
-  const auto pen = scene(1, fingers(), 6);
-  for (unsigned i = 0; i < kProbeFrames; ++i) CHECK(r.poll(pen) == ReadResult::learning);
+  const std::array<uint8_t, 6> tiny{};
+  PacketFields fields;
+  CHECK(frameKind(tiny.data(), tiny.size()) == FrameKind::truncated);
+  CHECK(!packetFields(tiny.data(), tiny.size(), fields) && packetChecksum(tiny.data(), tiny.size()) < 0);
+  FrameSequence seq;
+  uint32_t gaps = 0;
+  CHECK(seq.accept(0xfffe, gaps) && seq.accept(0xffff, gaps) && seq.accept(0, gaps));
+  CHECK(!seq.accept(0xffff, gaps) && !seq.accept(0, gaps) && seq.accept(2, gaps) && gaps == 1);
+  CHECK(readFrame(r.chip, r.frame.data(), r.frame.size() - 1) == kErrParam);
+  r.chip.payload = std::numeric_limits<uint32_t>::max();
+  CHECK(readFrame(r.chip, r.frame.data(), r.frame.size()) == kErrParam);
+  r.chip.payload = kDefaultPayload;
+  for (uint16_t i = 0xffb0; i < 0xffb0 + kProbeFrames; ++i)
+    CHECK(r.poll(scene(i, fingers(), 6)) == ReadResult::learning);
   CHECK(!r.panel.penScanning && r.matrix->probeCount == 0 && r.out.count == 0 && trackerLive(r.tracker) == 0);
   r.learn();
-  const auto held = scene(2, fingers());
+  const auto ten = fingers();
+  const auto held = scene(2, ten);
   CHECK(r.poll(held) == ReadResult::decoded);
   checkFull(r);
-  const auto original = r.out;
+  const auto first = r.out;
   const auto ids = slotIds(r.native);
-  const unsigned trackedFrames = r.tracker.frames;
-  const unsigned decodedFrames = r.matrix->frames;
-  const unsigned reports = r.native.reports;
 
-  auto expectIgnored = [&](const Burst &b, ReadResult result) {
-    CHECK(r.poll(b) == result && r.out.count == 0);
-    CHECK(r.tracker.frames == trackedFrames && r.native.reports == reports && slotIds(r.native) == ids);
-    CHECK(r.matrix->frames == decodedFrames && trackerLive(r.tracker) == kMaxTracks);
-  };
-  Burst bad = scene(3);
+  std::array<Peak, kFingers + 1> excess;
+  std::copy(ten.begin(), ten.end(), excess.begin());
+  excess.back() = {39, 59};
+  CHECK(r.poll(scene(3, excess)) == ReadResult::decoded && r.matrix->pointCount == 11);
+  CHECK(r.tracker.noSlot == 1 && slotIds(r.native) == ids);
+  checkFull(r);
+  for (unsigned i = 0; i < kScreenSlots; ++i) {
+    const ScreenSlot s = slotAt(r.out, 0, i), was = slotAt(first, 0, i);
+    CHECK(s.x == was.x && s.y == was.y);
+  }
+  for (uint8_t penType : {6, 7, 9, 0x1d}) {
+    CHECK(r.poll(scene(uint16_t(r.sequence.last + 1), ten, penType)) == ReadResult::otherType && r.out.count == 0);
+    CHECK(slotIds(r.native) == ids);
+  }
+
+  Burst bad = scene(8);
   bad[kTransportBytes + 64] ^= 1;
-  expectIgnored(bad, ReadResult::badChecksum);
+  const unsigned trackedFrames = r.tracker.frames, decodedFrames = r.matrix->frames;
+  CHECK(r.poll(bad) == ReadResult::badChecksum);
+  checkCancelled(r, first);
+  auto expectIgnored = [&](const Burst &b, ReadResult result) {
+    CHECK(r.poll(b) == result && r.out.count == 0 && r.rearm.waiting);
+    CHECK(r.tracker.frames == trackedFrames && r.matrix->frames == decodedFrames && trackerLive(r.tracker) == 0);
+  };
   bad.fill(0x00);
   expectIgnored(bad, ReadResult::badChecksum);
   bad.fill(0xff);
   expectIgnored(bad, ReadResult::badChecksum);
-  bad = scene(4);
-  std::fill(bad.begin() + kTransportBytes + 100, bad.end(), 0x5a);   // short content with a full-length DMA completion
+  bad = scene(8);
+  std::fill(bad.begin() + kTransportBytes + 100, bad.end(), 0x5a);
   expectIgnored(bad, ReadResult::badChecksum);
-  bad = scene(5);
+  bad = scene(8);
   bad[kTransportBytes + 48] = 255;
   bad[kTransportBytes + 49] = 255;
   seal(bad);
-  expectIgnored(bad, ReadResult::skipped);   // checksum valid, impossible matrix dimensions
-  for (uint8_t penType : {6, 7, 9, 0x1d}) expectIgnored(scene(6, fingers(), penType), ReadResult::otherType);
-
-  // THP carries a matrix rather than a contact-count field. A valid burst with 11 peaks reaches the tracker:
-  // new unmatched peaks get no slots while the original contacts retain their IDs and coordinates.
-  std::array<Peak, kFingers + 1> excess;
-  const auto ten = fingers();
-  std::copy(ten.begin(), ten.end(), excess.begin());
-  excess.back() = {39, 59};
-  const unsigned full = r.tracker.noSlot;
-  CHECK(r.poll(scene(7, excess)) == ReadResult::decoded && r.matrix->pointCount == 11);
-  CHECK(r.tracker.noSlot == full + excess.size() - kMaxTracks && slotIds(r.native) == ids);
-  checkFull(r);
-  for (unsigned i = 0; i < kScreenSlots; ++i) {
-    const ScreenSlot s = slotAt(r.out, 0, i), was = slotAt(original, 0, i);
-    CHECK(s.x == was.x && s.y == was.y);
-  }
-  CHECK(r.poll(scene(8, fingers(1))) == ReadResult::decoded && slotIds(r.native) == ids);
+  expectIgnored(bad, ReadResult::skipped);
+  expectIgnored(scene(7), ReadResult::duplicate);
+  expectIgnored(scene(6), ReadResult::stale);
+  CHECK(r.poll(scene(9, ten)) == ReadResult::decoded && r.rearm.waiting && r.out.count == 0);
+  CHECK(r.poll(scene(10)) == ReadResult::decoded && !r.rearm.waiting && r.out.count == 0);
+  CHECK(r.poll(scene(11, ten)) == ReadResult::decoded);
   checkFull(r);
   const auto down = r.out;
   CHECK(r.poll(std::span(held).first(kTransportBytes + 100)) == ReadResult::transportError);
   CHECK(r.panel.result == GENI_ERR_TIMEOUT && r.panel.spi.snap_valid && r.panel.spi.snap_dma_rxin == kTransportBytes + 101);
   CHECK(r.panel.cancels == 1 && r.panel.aborts == 1 && r.panel.resets == 2);
   checkCancelled(r, down);
-  CHECK(r.poll(scene(9)) == ReadResult::decoded && r.out.count == 0);
-  CHECK(r.poll(scene(10, ten)) == ReadResult::decoded);
+
+  r.panel.shortDone = true;
+  for (unsigned i = 1; i < kFrameFaultRun; ++i)
+    CHECK(r.poll(std::span(held).first(kTransportBytes + 100)) == ReadResult::transportError);
+  CHECK(r.panel.result == GENI_ERR_IO && r.recovery.faults == kFrameFaultRun && r.recovery.due(r.now, true));
+  CHECK(!r.recovery.due(r.now, false));
+  r.recovery.finished(r.now, false);
+  CHECK(!r.recovery.due(r.now - 1, true) && !r.recovery.due(r.now + kWatchdogRetryMs - 1, true));
+  r.now += kWatchdogRetryMs;
+  CHECK(r.recovery.due(r.now, true));   // the retry is due even without another announced frame
+  r.recovery.finished(r.now, true);
+  r.sequence = {};
+  r.panel.shortDone = false;
+  CHECK(r.poll(scene(0, ten)) == ReadResult::decoded && r.out.count == 0 && r.rearm.waiting);
+  CHECK(r.poll(scene(1)) == ReadResult::decoded && r.out.count == 0 && !r.rearm.waiting);
+  CHECK(r.poll(scene(2, ten)) == ReadResult::decoded);
   checkFull(r);
-  CHECK(slotIds(r.native) != ids && r.out.noteCount == kScreenSlots && !r.panel.penScanning);
+
+  Burst watchdog = scene(3);
+  std::fill_n(watchdog.begin() + 1, 6, 0xfe);
+  for (unsigned i = 0; i < kWatchdogRun - 1; ++i) CHECK(r.poll(watchdog) == ReadResult::watchdog);
+  CHECK(!r.recovery.pending && r.recovery.watchdog == kWatchdogRun - 1);
+  CHECK(r.poll(std::span(held).first(kTransportBytes + 100)) == ReadResult::transportError);
+  CHECK(!r.recovery.pending && r.recovery.watchdog == 0);
+  for (unsigned i = 0; i < kWatchdogRun; ++i) CHECK(r.poll(watchdog) == ReadResult::watchdog);
+  CHECK(r.recovery.pending && !r.recovery.due(r.now, true));
+  CHECK(r.recovery.due(r.now + kWatchdogRetryMs, true));
 }
 
 }  // namespace
@@ -673,7 +949,11 @@ int main()
   testSlop();
   testScroll();
   testPinch();
+  testRotatedGestures();
+  testTimeAndReleaseRetry();
   testSleep();
+  testDuplicateFramesDuringGesture();
+  testDuplicateAfterClear();
   testCorruptedBursts();
   std::puts("PASS: PianoTouch THP contact churn, native HID, pointer gestures, sleep and GENI DMA recovery");
 }

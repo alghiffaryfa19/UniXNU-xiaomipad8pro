@@ -29,9 +29,13 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 #include <dlfcn.h>
+#include <atomic>
+#include <cerrno>
+#include <memory>
 #include <stdio.h>
 #include <string>
 #include <map>
+#include <type_traits>
 
 using Open = id (*)(const char *, const char *, uint64_t, void (*)(const char *, const char *));
 static void missing(const char *cls, const char *selector) { fprintf(stderr, "MISSING %s %s\n", cls, selector); }
@@ -72,7 +76,7 @@ static void swizzle(Class c, SEL s, IMP imp, IMP *orig)
     if (!m) { fprintf(stderr, "no %s on %s\n", sel_getName(s), class_getName(c)); return; }
     *orig = method_setImplementation(m, imp);
 }
-static IMP oVBytes, oVBuf, oDSS, oNewDSS, oFBytes, oFBuf, oVBufOff, oCull, oScissor, oStencilRef;
+static IMP oVBytes, oVBuf, oDSS, oNewDSS, oFBytes, oFBuf, oVBufOff, oStencilRef;
 static IMP oRenderEnc, oSetPipe, oDraw, oDrawIdx, oDrawInst, oBarrierScope, oBarrierRes, oEnd, oNewPipe, oNewPipeAsync, oNewPipeRefl,
     oSetFragTex, oCommit, oTexBarrier, oDrawIdxInst, oCompute, oBlit, oNewPipeAsyncRefl;
 static NSString *funcName(id f) { return f ? [f name] : @"-"; }
@@ -330,26 +334,60 @@ static void trace(id device, id queue)
     swizzle(dc, @selector(newTextureWithDescriptor:iosurface:plane:), (IMP)tSurfaceTex, &oSurfaceTex);
 }
 
-static void writePNG(IOSurfaceRef surface, const char *path)
+static constexpr auto releaseCF = [](const void *object) { CFRelease(object); };
+
+template<class T>
+static auto ownedCF(T object)
 {
-    IOSurfaceLock(surface, kIOSurfaceLockReadOnly, nullptr);
-    size_t w = IOSurfaceGetWidth(surface), h = IOSurfaceGetHeight(surface), row = IOSurfaceGetBytesPerRow(surface);
-    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-    CGContextRef ctx = CGBitmapContextCreate(IOSurfaceGetBaseAddress(surface), w, h, 8, row, cs,
-                                             kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
-    CGImageRef img = CGBitmapContextCreateImage(ctx);
-    CGImageDestinationRef dst = CGImageDestinationCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath:@(path)], CFSTR("public.png"), 1, nullptr);
-    CGImageDestinationAddImage(dst, img, nullptr);
-    CGImageDestinationFinalize(dst);
-    IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, nullptr);
+    return std::unique_ptr<std::remove_pointer_t<T>, decltype(releaseCF)>(object, releaseCF);
+}
+
+static bool writePNG(IOSurfaceRef surface, const char *path)
+{
+    NSString *name = [NSString stringWithUTF8String:path];
+    if (!name || IOSurfaceLock(surface, kIOSurfaceLockReadOnly, nullptr) != kIOReturnSuccess)
+        return false;
+    bool wrote = false;
+    {
+        const size_t w = IOSurfaceGetWidth(surface), h = IOSurfaceGetHeight(surface), row = IOSurfaceGetBytesPerRow(surface);
+        void *base = IOSurfaceGetBaseAddress(surface);
+        auto cs = ownedCF(CGColorSpaceCreateWithName(kCGColorSpaceSRGB));
+        auto ctx = ownedCF(cs && base ? CGBitmapContextCreate(base, w, h, 8, row, cs.get(),
+                                   kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little) : nullptr);
+        auto img = ownedCF(ctx ? CGBitmapContextCreateImage(ctx.get()) : nullptr);
+        auto dst = ownedCF(img ? CGImageDestinationCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath:name],
+                                  CFSTR("public.png"), 1, nullptr) : nullptr);
+        if (dst) {
+            CGImageDestinationAddImage(dst.get(), img.get(), nullptr);
+            wrote = CGImageDestinationFinalize(dst.get());
+        }
+    }
+    const kern_return_t unlocked = IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, nullptr);
+    return wrote && unlocked == kIOReturnSuccess;
+}
+
+static bool dimension(const char *text, size_t max, size_t *value)
+{
+    char *end;
+    errno = 0;
+    const unsigned long parsed = strtoul(text, &end, 10);
+    if (*text < '0' || *text > '9' || *end || errno || !parsed || parsed > max)
+        return false;
+    *value = parsed;
+    return true;
 }
 
 int main(int argc, char **argv)
 {
     @autoreleasepool {
-        if (argc < 4) return 2;
-        const bool system = !strcmp(argv[1], "system");
-        const size_t W = atoi(argv[2]), H = atoi(argv[3]);
+        const bool system = argc == 5 && !strcmp(argv[1], "system");
+        const bool pluginMode = (argc == 7 || argc == 8) && !strcmp(argv[1], "plugin");
+        size_t W, H;
+        if ((!system && !pluginMode) || !dimension(argv[2], IOSurfaceGetPropertyMaximum(kIOSurfaceWidth), &W) ||
+            !dimension(argv[3], IOSurfaceGetPropertyMaximum(kIOSurfaceHeight), &H)) {
+            fputs("usage: render_trace_host system W H OUT.png | plugin W H PLUGIN TURNIP CACHE [STATE]\n", stderr);
+            return 2;
+        }
         id<MTLDevice> device = nil;
         if (system) {
             device = MTLCreateSystemDefaultDevice();
@@ -357,6 +395,7 @@ int main(int argc, char **argv)
             void *plugin = dlopen(argv[4], RTLD_NOW | RTLD_LOCAL);
             if (!plugin) { printf("FAIL: dlopen %s\n", dlerror()); return 1; }
             auto open = (Open)dlsym(plugin, "native_bridge_metal_open");
+            if (!open) { fputs("FAIL: plugin device entry point missing\n", stderr); return 1; }
             setenv("TU_DARWIN_SERVICE", "AGXAccelerator", 1);
             setenv("METAL2VULKAN_BLOCK_MIB", "16", 0);
             setenv("NMB_LOG_STDERR", "1", 1);
@@ -370,43 +409,45 @@ int main(int argc, char **argv)
         if (getenv("RB_ONLY_FAMILIES")) return 0;
         if (!dlopen("/System/Library/PrivateFrameworks/RenderBox.framework/RenderBox", RTLD_NOW)) { printf("no RB\n"); return 1; }
         id<MTLCommandQueue> q = [device newCommandQueue];
+        if (!q) { fputs("FAIL: no command queue\n", stderr); return 1; }
         trace(device, q);
 
         NSDictionary *props = @{(id)kIOSurfaceWidth: @(W), (id)kIOSurfaceHeight: @(H), (id)kIOSurfaceBytesPerElement: @4,
                                 (id)kIOSurfacePixelFormat: @((uint32_t)'BGRA')};
-        IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+        auto surface = ownedCF(IOSurfaceCreate((__bridge CFDictionaryRef)props));
+        if (!surface) { fputs("FAIL: IOSurface allocation\n", stderr); return 1; }
         MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:W height:H mipmapped:NO];
         td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
         td.storageMode = MTLStorageModeShared;
-        id<MTLTexture> target = [device newTextureWithDescriptor:td iosurface:surface plane:0];
+        id<MTLTexture> target = [device newTextureWithDescriptor:td iosurface:surface.get() plane:0];
         if (!target) { printf("FAIL: target\n"); return 1; }
 
         if (getenv("CA_MODE")) {
             CALayer *root = [CALayer layer];
             root.frame = CGRectMake(0, 0, W, H);
-            root.backgroundColor = CGColorCreateGenericRGB(0.5, 0.5, 0.5, 1);
+            root.backgroundColor = ownedCF(CGColorCreateGenericRGB(0.5, 0.5, 0.5, 1)).get();
             root.geometryFlipped = YES;
             CAShapeLayer *circle = [CAShapeLayer layer];
             circle.frame = root.bounds;
-            circle.path = CGPathCreateWithEllipseInRect(CGRectMake(50, 50, 200, 200), nullptr);
-            circle.fillColor = CGColorCreateGenericRGB(0.2, 0.2, 0.2, 1);
+            circle.path = ownedCF(CGPathCreateWithEllipseInRect(CGRectMake(50, 50, 200, 200), nullptr)).get();
+            circle.fillColor = ownedCF(CGColorCreateGenericRGB(0.2, 0.2, 0.2, 1)).get();
             [root addSublayer:circle];
             CAShapeLayer *cap = [CAShapeLayer layer];
             cap.frame = root.bounds;
-            cap.path = CGPathCreateWithRoundedRect(CGRectMake(300, 100, 300, 80), 40, 40, nullptr);
-            cap.fillColor = CGColorCreateGenericRGB(1, 1, 1, 1);
+            cap.path = ownedCF(CGPathCreateWithRoundedRect(CGRectMake(300, 100, 300, 80), 40, 40, nullptr)).get();
+            cap.fillColor = ownedCF(CGColorCreateGenericRGB(1, 1, 1, 1)).get();
             [root addSublayer:cap];
             CALayer *rr = [CALayer layer];
             rr.frame = CGRectMake(300, 250, 250, 150);
             rr.cornerRadius = 75;
-            rr.backgroundColor = CGColorCreateGenericRGB(0.1, 0.3, 0.8, 1);
+            rr.backgroundColor = ownedCF(CGColorCreateGenericRGB(0.1, 0.3, 0.8, 1)).get();
             [root addSublayer:rr];
             if (getenv("CA_SDF")) {
                 circle.hidden = YES; cap.hidden = YES; rr.hidden = YES;
                 CALayer *sdf = [objc_getClass("CASDFLayer") layer];
                 sdf.frame = root.bounds;
                 id effect = [objc_getClass("CASDFFillEffect") new];
-                [effect setColor:CGColorCreateGenericRGB(0.9, 0.2, 0.2, 1)];
+                [effect setColor:ownedCF(CGColorCreateGenericRGB(0.9, 0.2, 0.2, 1)).get()];
                 [sdf setValue:effect forKey:@"effect"];
                 CALayer *e1 = [objc_getClass("CASDFElementLayer") layer];
                 e1.frame = CGRectMake(50, 50, 200, 200);
@@ -426,13 +467,15 @@ int main(int argc, char **argv)
             if (getenv("CA_BACKDROP")) {
                 CALayer *bd = [objc_getClass("CABackdropLayer") layer];
                 bd.frame = CGRectMake(100, 80, 400, 300);
-                id blur = [objc_getClass("CAFilter") performSelector:sel_registerName("filterWithType:") withObject:@"gaussianBlur"];
+                id blur = ((id (*)(id, SEL, id))objc_msgSend)(objc_getClass("CAFilter"), sel_registerName("filterWithType:"),
+                                                               @"gaussianBlur");
+                if (!blur) { fputs("FAIL: Gaussian blur filter unavailable\n", stderr); return 1; }
                 [blur setValue:@20 forKey:@"inputRadius"];
                 bd.filters = @[blur];
                 [root addSublayer:bd];
                 CALayer *tint = [CALayer layer];
                 tint.frame = CGRectMake(100, 80, 400, 300);
-                tint.backgroundColor = CGColorCreateGenericRGB(1, 1, 1, 0.3);
+                tint.backgroundColor = ownedCF(CGColorCreateGenericRGB(1, 1, 1, 0.3)).get();
                 [root addSublayer:tint];
             }
             if (getenv("CA_GLASS")) {
@@ -460,12 +503,21 @@ int main(int argc, char **argv)
                 CVPixelBufferRef frame = nullptr;
                 NSDictionary *attributes = @{(id)kCVPixelBufferIOSurfacePropertiesKey: @{}};
                 if (CVPixelBufferCreate(kCFAllocatorDefault, 4096, 2160, code, (__bridge CFDictionaryRef)attributes, &frame) == kCVReturnSuccess) {
-                    CVPixelBufferLockBaseAddress(frame, 0);   /* luma 0x60, chroma 0x80: a dark grey */
+                    auto videoFrame = ownedCF(frame);
+                    if (CVPixelBufferLockBaseAddress(frame, 0) != kCVReturnSuccess) {
+                        fputs("FAIL: could not lock video planes\n", stderr);
+                        return 1;
+                    }
+                    /* Luma 0x60, chroma 0x80: a dark grey. */
                     for (size_t p = 0; p < CVPixelBufferGetPlaneCount(frame); p++)
                         memset(CVPixelBufferGetBaseAddressOfPlane(frame, p), p ? 0x80 : 0x60,
                                CVPixelBufferGetBytesPerRowOfPlane(frame, p) * CVPixelBufferGetHeightOfPlane(frame, p));
-                    CVPixelBufferUnlockBaseAddress(frame, 0);
+                    if (CVPixelBufferUnlockBaseAddress(frame, 0) != kCVReturnSuccess) {
+                        fputs("FAIL: could not unlock video planes\n", stderr);
+                        return 1;
+                    }
                     IOSurfaceRef frameSurface = CVPixelBufferGetIOSurface(frame);
+                    if (!frameSurface) { fputs("FAIL: video IOSurface missing\n", stderr); return 1; }
                     CALayer *wallpaper = [CALayer layer];
                     wallpaper.frame = root.bounds;
                     wallpaper.contentsGravity = kCAGravityResizeAspectFill;
@@ -480,15 +532,16 @@ int main(int argc, char **argv)
             if (getenv("CA_STROKE")) {
                 CAShapeLayer *st = [CAShapeLayer layer];
                 st.frame = root.bounds;
-                st.path = CGPathCreateWithEllipseInRect(CGRectMake(560, 300, 120, 120), nullptr);
+                st.path = ownedCF(CGPathCreateWithEllipseInRect(CGRectMake(560, 300, 120, 120), nullptr)).get();
                 st.fillColor = nil;
-                st.strokeColor = CGColorCreateGenericRGB(1, 0, 0, 1);
+                st.strokeColor = ownedCF(CGColorCreateGenericRGB(1, 0, 0, 1)).get();
                 st.lineWidth = 6;
                 [root addSublayer:st];
             }
             [CATransaction commit];
             [CATransaction flush];
             CARenderer *r = [CARenderer rendererWithMTLTexture:target options:@{kCARendererMetalCommandQueue: q}];
+            if (!r) { fputs("FAIL: no Core Animation renderer\n", stderr); return 1; }
             r.layer = root;
             r.bounds = CGRectMake(0, 0, W, H);
             for (int frame = 0; frame < 2; frame++) {
@@ -503,19 +556,27 @@ int main(int argc, char **argv)
             id<MTLCommandBuffer> cb = [q commandBuffer];
             [cb commit];
             [cb waitUntilCompleted];
+            if (cb.status != MTLCommandBufferStatusCompleted) {
+                fprintf(stderr, "FAIL: trace completion: %s\n", cb.error.localizedDescription.UTF8String ?: "unavailable");
+                return 1;
+            }
             fprintf(stderr, "passes %u draws %u barriers %u\n", gPasses, gDraws, gBarriers);
-            if (system) writePNG(surface, argv[4]);
+            if (system && !writePNG(surface.get(), argv[4])) { fputs("FAIL: PNG export\n", stderr); return 1; }
             return 0;
         }
         id rbDevice = [[objc_getClass("RBDevice") alloc] initWithDevice:device];
         id drawable = [[objc_getClass("RBDrawable") alloc] initWithDevice:rbDevice];
+        if (!drawable) { fputs("FAIL: no RenderBox drawable\n", stderr); return 1; }
         [drawable setTexture:target];
         ((void (*)(id, SEL, CGSize))objc_msgSend)(drawable, sel_registerName("setSize:"), CGSizeMake(W, H));
         [drawable setPixelFormat:MTLPixelFormatBGRA8Unorm];
         ((void (*)(id, SEL, RBColor4))objc_msgSend)(drawable, sel_registerName("setClearColor:"), (RBColor4){0.5f, 0.5f, 0.5f, 1});
         [drawable setInitialState:argc > 7 ? atoi(argv[7]) : 0];
-        __block bool done = false;
-        [drawable setErrorHandler:^(NSError *e) { fprintf(stderr, "RB error: %s\n", e.description.UTF8String); }];
+        auto failed = std::make_shared<std::atomic_bool>(false);
+        [drawable setErrorHandler:^(NSError *e) {
+            failed->store(true);
+            fprintf(stderr, "RB error: %s\n", e.description.UTF8String);
+        }];
 
         id dl = [objc_getClass("RBDisplayList") new];
         id circle = [objc_getClass("RBShape") new];
@@ -583,9 +644,10 @@ int main(int argc, char **argv)
             [drawable renderDisplayList:dl flags:0];
             [drawable finish];
         }
-        (void)done;
+        if (failed->load())
+            return 1;
         fprintf(stderr, "passes %u draws %u barriers %u\n", gPasses, gDraws, gBarriers);
-        if (system) writePNG(surface, argv[4]);
+        if (system && !writePNG(surface.get(), argv[4])) { fputs("FAIL: PNG export\n", stderr); return 1; }
     }
     return 0;
 }

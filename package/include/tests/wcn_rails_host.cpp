@@ -60,9 +60,12 @@ struct Model {
   std::map<std::string, uint16_t> byName;
   std::vector<Tx> txs;
   std::string failOn;            // a VRM transaction for this resource is refused
+  bool refuseDisable = false;
+  std::string ignoreEnableOn;    // a transaction succeeds but the regulator stays off
   std::atomic<int> inside{0};
   std::atomic<int> overlaps{0};
   bool slow = false;             // threads: each transaction takes a little while
+  uint32_t wlanIo = 0, perstIo = 0;
 
   Model()
   {
@@ -93,14 +96,15 @@ struct Model {
       std::lock_guard<std::mutex> g(m);
       txs.push_back({tag, resource, std::vector<PianoWcnVrmCmd>(cmds, cmds + count)});
       auto it = byName.find(resource);
-      if (it == byName.end() || failOn == resource || !count || count > 3) {
+      if (it == byName.end() || failOn == resource || !count || count > 3 ||
+          (refuseDisable && count == 1 && cmds[0].reg == PianoWcnVrmEnable && !cmds[0].value)) {
         rc = -5;
       } else {
         Regulator &r = regs[it->second];
         for (unsigned i = 0; i < count; ++i) {
           if (cmds[i].reg == PianoWcnVrmMode) r.mode = uint8_t(cmds[i].value);
           if (cmds[i].reg == PianoWcnVrmVoltage) r.appsMv = uint16_t(cmds[i].value);
-          if (cmds[i].reg == PianoWcnVrmEnable) {
+          if (cmds[i].reg == PianoWcnVrmEnable && (cmds[i].value == 0 || ignoreEnableOn != resource)) {
             r.appsEnable = cmds[i].value != 0;
             r.voted = r.voted || r.appsEnable;
           }
@@ -146,6 +150,7 @@ struct Radio {
   std::mutex hold;
   uint32_t slept = 0;
   std::function<void(uint32_t)> onSleep;
+  std::function<void()> onRead;
   std::vector<Event> events;
   bool threaded = false;
   PianoWcnRailsOps ops{};
@@ -158,7 +163,9 @@ struct Radio {
       return r->model->vrm(r->rails.tag, res, cmds, n);
     };
     ops.pmic = [](void *c, uint16_t ppid, uint8_t *s, uint8_t *e, uint8_t *m, uint16_t *mv) {
-      return static_cast<Radio *>(c)->model->pmic(ppid, s, e, m, mv);
+      Radio *r = static_cast<Radio *>(c);
+      if (r->onRead) r->onRead();
+      return r->model->pmic(ppid, s, e, m, mv);
     };
     ops.pmic_type = [](void *c, uint16_t ppid, uint8_t *t) { return static_cast<Radio *>(c)->model->pmicType(ppid, t); };
     ops.sleep_ms = [](void *c, uint32_t ms) {
@@ -260,6 +267,222 @@ static void testReferenceCount()
   CHECK(piano_wcn_rails_put(&a.rails, PIANO_WCN_BT | PIANO_WCN_RELEASE) == 0 && s2 == PIANO_WCN_UP && on.txs.size() == 6);
   // A put of a client that is not an owner: counted, the owners unchanged.
   CHECK(piano_wcn_rails_put(&a.rails, PIANO_WCN_WLAN) == 0 && a.rails.put_unbalanced == 1 && a.saw(PianoWcnRailsPutUnbalanced));
+}
+
+static void testWifiSleepRelease()
+{
+  for (const bool bluetooth : {false, true}) {
+    Model m;
+    volatile uint32_t state = 0, lock = 0;
+    Radio bt(&m, &state, &lock, PianoWcnTagBt, false), wifi(&m, &state, &lock, PianoWcnTagWifi, true);
+    CHECK(piano_wcn_rails_get(&wifi.rails, PIANO_WCN_WLAN) == PianoWcnOk);
+    if (bluetooth) {
+      CHECK(piano_wcn_rails_get(&bt.rails, PIANO_WCN_BT) == PianoWcnOk);
+      CHECK(piano_wcn_rails_put_checked(&wifi.rails, PIANO_WCN_WLAN | PIANO_WCN_RELEASE, [](void *) -> int {
+        CHECK(false);  // A live owner makes a pin check unnecessary.
+        return true;
+      }) == PIANO_WCN_BT);
+      CHECK(m.txs.size() == 6 && m.reg("ldof2").enabled());
+      // WLAN can acquire the same shared rails again while the BT owner stays live.
+      CHECK(piano_wcn_rails_get(&wifi.rails, PIANO_WCN_WLAN) == PianoWcnOk);
+      CHECK(piano_wcn_rails_put(&bt.rails, PIANO_WCN_BT | PIANO_WCN_RELEASE) == PIANO_WCN_WLAN);
+    }
+    CHECK(piano_wcn_rails_put(&wifi.rails, PIANO_WCN_WLAN | PIANO_WCN_RELEASE) == 0);
+    CHECK(m.txs.size() == 10 && state == 0 && !m.reg("ldof2").enabled());
+    const char *released[] = {"ldof3", "ldof2", "smpi7", "smpg3"};
+    for (unsigned i = 0; i < 4; ++i) {
+      const Tx &tx = m.txs[6 + i];
+      CHECK(tx.resource == released[i] && tx.cmds.size() == 1);
+      CHECK(tx.cmds[0].reg == PianoWcnVrmEnable && tx.cmds[0].value == 0);
+    }
+    CHECK(m.reg("smpf5").enabled() && m.reg("smpd4").enabled() && m.reg("ldof1").enabled() && m.reg("ldog3").enabled());
+    CHECK(piano_wcn_rails_get(&wifi.rails, PIANO_WCN_WLAN) == PianoWcnOk);
+    CHECK(m.reg("ldof2").enabled() && (state & PIANO_WCN_CLIENTS) == PIANO_WCN_WLAN);
+    CHECK(piano_wcn_rails_put(&wifi.rails, PIANO_WCN_WLAN | PIANO_WCN_RELEASE) == 0);
+    CHECK(state == 0 && !m.reg("ldof2").enabled());
+  }
+}
+
+static void testWifiSleepReleaseGuard()
+{
+  Model m;
+  volatile uint32_t state = 0, lock = 0;
+  Radio bt(&m, &state, &lock, PianoWcnTagBt, false), wifi(&m, &state, &lock, PianoWcnTagWifi, true);
+  constexpr unsigned release = PIANO_WCN_WLAN | PIANO_WCN_RELEASE;
+  const auto btNotOff = [](void *ctx) -> int {
+    Radio &r = *static_cast<Radio *>(ctx);
+    CHECK(*r.rails.lock == PianoWcnTagWifi);
+    return false;
+  };
+  const auto btOff = [](void *ctx) -> int {
+    Radio &r = *static_cast<Radio *>(ctx);
+    CHECK(*r.rails.lock == PianoWcnTagWifi);
+    return true;
+  };
+  CHECK(piano_wcn_rails_get(&bt.rails, PIANO_WCN_BT) == PianoWcnOk);
+  CHECK(piano_wcn_rails_get(&wifi.rails, PIANO_WCN_WLAN) == PianoWcnOk);
+  // BT put failed to lower BT_EN. Keeping the shared enables also covers a firmware-powered BT with no owner bit.
+  CHECK(piano_wcn_rails_put(&bt.rails, PIANO_WCN_BT) == PIANO_WCN_WLAN);
+  CHECK(piano_wcn_rails_put_checked(&wifi.rails, release, btNotOff) == 0);
+  CHECK(m.txs.size() == 6 && state == (PIANO_WCN_UP | (0x33u << PIANO_WCN_ADDED_SHIFT)));
+  CHECK(piano_wcn_rails_get(&wifi.rails, PIANO_WCN_WLAN) == PianoWcnOk && m.txs.size() == 6);
+
+  // Both radios off. The original BT-added enables belong to the shared helper and may now be withdrawn.
+  m.refuseDisable = true;
+  CHECK(piano_wcn_rails_put_checked(&wifi.rails, release, btOff) == 0);
+  CHECK(m.txs.size() == 10 && state == (0x33u << PIANO_WCN_ADDED_SHIFT));
+  m.refuseDisable = false;
+  CHECK(piano_wcn_rails_get(&wifi.rails, PIANO_WCN_WLAN) == PianoWcnOk && m.txs.size() == 16);
+  CHECK(piano_wcn_rails_put_checked(&wifi.rails, release, btOff) == 0 && state == 0);
+
+  m.ignoreEnableOn = "ldof2";
+  CHECK(piano_wcn_rails_get(&wifi.rails, PIANO_WCN_WLAN) == PianoWcnRailDropped);
+  CHECK(state == 0 && lock == 0);
+  m.ignoreEnableOn.clear();
+  CHECK(piano_wcn_rails_get(&wifi.rails, PIANO_WCN_WLAN) == PianoWcnOk);
+  CHECK(m.reg("ldof2").enabled() && (state & PIANO_WCN_CLIENTS) == PIANO_WCN_WLAN);
+  CHECK(piano_wcn_rails_put_checked(&wifi.rails, release, btOff) == 0 && state == 0);
+
+  uint8_t gpio[7] = {1, 1, 5, 0, 0, 0, 0x80};
+  CHECK(piano_wcn_bt_en_low(0x10, 0x11, gpio));
+  CHECK(!piano_wcn_bt_en_low(0x4, 0x11, gpio));
+  CHECK(!piano_wcn_bt_en_low(0x10, 0x04, gpio));
+  gpio[4] = 0x80;
+  CHECK(!piano_wcn_bt_en_low(0x10, 0x11, gpio));
+  gpio[4] = 1;  // alternate function
+  CHECK(!piano_wcn_bt_en_low(0x10, 0x11, gpio));
+  gpio[4] = 0;
+  gpio[0] = 0;  // input
+  CHECK(!piano_wcn_bt_en_low(0x10, 0x11, gpio));
+}
+
+static unsigned testSleepReleaseHandoff()
+{
+  enum class Scenario { wifiFirst, btFirst, wifiWoke, btWoke, legacyWifi, legacyBt, btHigh, noBtReadback,
+                        busyWifiPut, busyBtPut, partialWithdrawal, failedWifiGet, wlanHigh, perstHigh, defaultOff };
+  unsigned cases = 0;
+  for (const Scenario scenario : {Scenario::wifiFirst, Scenario::btFirst, Scenario::wifiWoke, Scenario::btWoke,
+                                  Scenario::legacyWifi, Scenario::legacyBt, Scenario::btHigh, Scenario::noBtReadback,
+                                  Scenario::busyWifiPut, Scenario::busyBtPut, Scenario::partialWithdrawal,
+                                  Scenario::failedWifiGet, Scenario::wlanHigh, Scenario::perstHigh, Scenario::defaultOff}) {
+    for (unsigned wake = 0; wake < 4; ++wake) {
+      ++cases;
+      Model m;
+      volatile uint32_t state = 0, lock = 0;
+      Radio bt(&m, &state, &lock, PianoWcnTagBt, false), wifi(&m, &state, &lock, PianoWcnTagWifi, true);
+      constexpr unsigned kAdded = 0x33u << PIANO_WCN_ADDED_SHIFT;
+      constexpr unsigned kWlanPark = PIANO_WCN_WLAN | PIANO_WCN_RELEASE | PIANO_WCN_DEFER_WLAN_RELEASE;
+      constexpr unsigned kBtPark = PIANO_WCN_BT | PIANO_WCN_FINISH_WLAN_RELEASE;
+      const auto btOff = [](void *ctx) -> int {
+        const auto &radio = *static_cast<Radio *>(ctx);
+        CHECK(*radio.rails.lock == radio.rails.tag);
+        return piano_wcn_wlan_gpio_low(0x201, radio.model->wlanIo) && piano_wcn_wlan_gpio_low(0x201, radio.model->perstIo);
+      };
+      const auto btNotOff = [](void *ctx) -> int {
+        const auto &radio = *static_cast<Radio *>(ctx);
+        CHECK(*radio.rails.lock == radio.rails.tag);
+        return false;
+      };
+      const auto sleepVrm = [](void *ctx, const char *name, const PianoWcnVrmCmd *cmds, unsigned count) {
+        auto &radio = *static_cast<Radio *>(ctx);
+        CHECK(*radio.rails.lock == PianoWcnTagBt);
+        CHECK(count == 1 && cmds[0].reg == PianoWcnVrmEnable && cmds[0].value == 0);
+        return radio.ops.vrm(ctx, name, cmds, count);
+      };
+      CHECK(piano_wcn_rails_get(&bt.rails, PIANO_WCN_BT) == PianoWcnOk);
+      CHECK(piano_wcn_rails_get(&wifi.rails, PIANO_WCN_WLAN) == PianoWcnOk);
+      CHECK((state & PIANO_WCN_ADDED) == kAdded && m.txs.size() == 6);
+
+      const bool btFirst = scenario == Scenario::btFirst || scenario == Scenario::btWoke;
+      if (btFirst) {
+        CHECK(piano_wcn_rails_put_with_vrm(&bt.rails, kBtPark, btOff, sleepVrm) == PIANO_WCN_WLAN);
+        if (scenario == Scenario::btWoke) CHECK(piano_wcn_rails_get(&bt.rails, PIANO_WCN_BT) == PianoWcnOk);
+      }
+      if (scenario == Scenario::busyWifiPut) {
+        lock = PianoWcnTagBt;
+        wifi.rails.bound_ms = 1;
+      }
+      const bool wlanOptedIn = scenario != Scenario::legacyWifi && scenario != Scenario::defaultOff;
+      const unsigned wlanFlags = wlanOptedIn ? kWlanPark : unsigned(PIANO_WCN_WLAN);
+      CHECK(piano_wcn_rails_put_checked(&wifi.rails, wlanFlags, btOff) == (scenario == Scenario::btFirst ? 0u : unsigned(PIANO_WCN_BT)));
+      lock = 0;
+      CHECK(bool(state & PIANO_WCN_WLAN_PARKED) ==
+            (scenario != Scenario::btFirst && wlanOptedIn && scenario != Scenario::busyWifiPut));
+      CHECK(m.txs.size() == (scenario == Scenario::btFirst ? 10u : 6u));
+
+      if (scenario == Scenario::wifiWoke) CHECK(piano_wcn_rails_get(&wifi.rails, PIANO_WCN_WLAN) == PianoWcnOk);
+      if (scenario == Scenario::failedWifiGet) {
+        m.reg("ldof2").unreadable = true;
+        CHECK(piano_wcn_rails_get(&wifi.rails, PIANO_WCN_WLAN) == PianoWcnRailRead);
+        m.reg("ldof2").unreadable = false;
+        CHECK(!(state & PIANO_WCN_WLAN_PARKED));
+      }
+      if (scenario == Scenario::busyBtPut) {
+        lock = PianoWcnTagWifi;
+        bt.rails.bound_ms = 1;
+      }
+      if (scenario == Scenario::partialWithdrawal) m.failOn = "ldof3";
+      // A pad changes after WLAN handed off with a low latch and sample.
+      if (scenario == Scenario::wlanHigh) m.wlanIo = 1;
+      if (scenario == Scenario::perstHigh) m.perstIo = 2;
+      if (!btFirst) {
+        const bool btOptedIn = scenario != Scenario::legacyBt && scenario != Scenario::defaultOff;
+        const unsigned btFlags = btOptedIn ? kBtPark : unsigned(PIANO_WCN_BT);
+        const auto guard = scenario == Scenario::noBtReadback ? nullptr : scenario == Scenario::btHigh ? +btNotOff : +btOff;
+        CHECK(piano_wcn_rails_put_with_vrm(&bt.rails, btFlags, guard, sleepVrm) ==
+              (scenario == Scenario::wifiWoke ? unsigned(PIANO_WCN_WLAN) : 0u));
+        CHECK(!(state & PIANO_WCN_WLAN_PARKED));
+      }
+      lock = 0;
+
+      const bool released = scenario == Scenario::wifiFirst || scenario == Scenario::btFirst;
+      const bool partial = scenario == Scenario::partialWithdrawal;
+      const size_t expectedTx = released || partial ? 10 : 6;
+      CHECK(m.txs.size() == expectedTx);
+      CHECK(m.reg("ldof2").enabled() == !(released || partial));
+      CHECK(m.reg("ldof3").enabled() == !released);
+      CHECK(m.reg("smpf5").enabled() && m.reg("smpd4").enabled() && m.reg("ldof1").enabled() && m.reg("ldog3").enabled());
+      CHECK((state & PIANO_WCN_ADDED) == (released ? 0u : partial ? (1u << PIANO_WCN_ADDED_SHIFT) : kAdded));
+      if (!(state & PIANO_WCN_BT)) {
+        // No stale confirmation after a failed or completed put, even when other votes remain.
+        CHECK(piano_wcn_rails_put_with_vrm(&bt.rails, kBtPark, btOff, sleepVrm) == (state & PIANO_WCN_CLIENTS));
+        CHECK(m.txs.size() == expectedTx);
+      }
+      m.failOn.clear();
+      const bool wifiWakesFirst = wake & 1u;
+      const bool singleWake = wake & 2u;
+      const unsigned ownersBeforeWake = state & PIANO_WCN_CLIENTS;
+      Radio &first = wifiWakesFirst ? wifi : bt;
+      Radio &second = wifiWakesFirst ? bt : wifi;
+      const unsigned a = wifiWakesFirst ? PIANO_WCN_WLAN : PIANO_WCN_BT;
+      const unsigned b = wifiWakesFirst ? PIANO_WCN_BT : PIANO_WCN_WLAN;
+      CHECK(piano_wcn_rails_get(&first.rails, a) == PianoWcnOk && m.reg("ldof2").enabled());
+      CHECK(m.reg("ldof3").enabled());
+      if (!singleWake) CHECK(piano_wcn_rails_get(&second.rails, b) == PianoWcnOk);
+      const unsigned expectedOwners = ownersBeforeWake | a | (singleWake ? 0u : b);
+      CHECK((state & PIANO_WCN_CLIENTS) == expectedOwners);
+      if (expectedOwners & PIANO_WCN_WLAN) CHECK(!(state & PIANO_WCN_WLAN_PARKED));
+      CHECK(lock == 0 && wifi.rails.holds == 0 && bt.rails.holds == 0);
+    }
+  }
+  // Sleep is cancelled before the other service gets a kOff callback.
+  for (const bool wifiFirst : {false, true}) {
+    ++cases;
+    Model m;
+    volatile uint32_t state = 0, lock = 0;
+    Radio bt(&m, &state, &lock, PianoWcnTagBt, false), wifi(&m, &state, &lock, PianoWcnTagWifi, true);
+    CHECK(piano_wcn_rails_get(&wifi.rails, PIANO_WCN_WLAN) == PianoWcnOk);
+    CHECK(piano_wcn_rails_get(&bt.rails, PIANO_WCN_BT) == PianoWcnOk);
+    Radio &first = wifiFirst ? wifi : bt;
+    const unsigned client = wifiFirst ? PIANO_WCN_WLAN : PIANO_WCN_BT;
+    const unsigned peer = wifiFirst ? PIANO_WCN_BT : PIANO_WCN_WLAN;
+    const unsigned flags = wifiFirst ? PIANO_WCN_RELEASE | PIANO_WCN_DEFER_WLAN_RELEASE : PIANO_WCN_FINISH_WLAN_RELEASE;
+    CHECK(piano_wcn_rails_put_checked(&first.rails, client | flags, [](void *) -> int { return true; }) == peer);
+    CHECK(piano_wcn_rails_get(&first.rails, client) == PianoWcnOk);
+    CHECK((state & (PIANO_WCN_CLIENTS | PIANO_WCN_WLAN_PARKED)) == (PIANO_WCN_WLAN | PIANO_WCN_BT));
+    CHECK(m.txs.size() == 6 && lock == 0);
+  }
+  return cases;
 }
 
 static void testVoltageRules()
@@ -469,18 +692,47 @@ static void testTimedOutPutDuringGet()
   CHECK(state == 0 && lock == 0 && !m.reg("ldof2").enabled());
 }
 
+static void testTimedOutPutDuringVerify()
+{
+  Model m;
+  volatile uint32_t state = 0, lock = 0;
+  Radio bt(&m, &state, &lock, PianoWcnTagBt, false), wifi(&m, &state, &lock, PianoWcnTagWifi, true);
+  CHECK(piano_wcn_rails_get(&bt.rails, PIANO_WCN_BT) == PianoWcnOk);
+  const size_t votes = m.txs.size();
+  bt.rails.bound_ms = 1;
+
+  // Bluetooth drops its vote after Wi-Fi snapshots the owner bits, while
+  // Wi-Fi is still reading back enabled rails under the PMU lock.
+  bool put = false;
+  wifi.onRead = [&] {
+    if (put) return;
+    put = true;
+    CHECK(piano_wcn_rails_put(&bt.rails, PIANO_WCN_BT | PIANO_WCN_RELEASE) == 0);
+    CHECK(bt.rails.busy == 1 && bt.rails.withdrawn == 0 && m.txs.size() == votes);
+  };
+  CHECK(piano_wcn_rails_get(&wifi.rails, PIANO_WCN_WLAN) == PianoWcnOk);
+  CHECK(put && wifi.rails.verifies == 1 && m.txs.size() == votes);
+  CHECK(piano_wcn_rails_owners(&wifi.rails) == (PIANO_WCN_WLAN | PIANO_WCN_UP));
+  CHECK(piano_wcn_rails_put(&wifi.rails, PIANO_WCN_WLAN | PIANO_WCN_RELEASE) == 0);
+  CHECK(state == 0 && lock == 0 && !m.reg("ldof2").enabled() && m.reg("smpf5").enabled());
+}
+
 int main()
 {
   testReferenceCount();
+  testWifiSleepRelease();
+  testWifiSleepReleaseGuard();
+  const unsigned handoffCases = testSleepReleaseHandoff();
   testVoltageRules();
   testFaults();
   testLock();
   testTimedOutPutDuringGet();
+  testTimedOutPutDuringVerify();
   testThreads();
   if (failures) {
     std::printf("wcn_rails_host: %d failure(s)\n", failures);
     return 1;
   }
-  std::printf("wcn_rails_host: all tests passed\n");
+  std::printf("wcn_rails_host: all tests passed (%u deterministic sleep handoff schedules)\n", handoffCases);
   return 0;
 }

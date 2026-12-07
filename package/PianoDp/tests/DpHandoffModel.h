@@ -2,6 +2,8 @@
 // Shared host fixtures for serialized HPD and D6 scanout.
 #pragma once
 #include "DpHotplug.h"
+#include "DpQmpPhy.h"
+#include "PortRole.h"
 
 #include <algorithm>
 #include <array>
@@ -145,9 +147,32 @@ struct Notice {
   bool operator==(const Notice &) const = default;
 };
 
+struct Route {
+  uint8_t pin, orientation;
+  bool operator==(const Route &) const = default;
+};
+
+struct QmpRoute {
+  uint8_t lanes, dioEnable, dioSelect, comMode, typec, phyMode;
+  bool operator==(const QmpRoute &) const = default;
+};
+
+using PanMessage = std::array<uint8_t, kNotifyBytes>;
+
+inline PanMessage panMessage(bool high, bool irq, uint8_t pin, uint8_t orientation)
+{
+  PanMessage wire{0x0c, 0x80, 0, 0, 2, 0, 0, 0, 0x16, 0, 1, 0xff};
+  wire[13] = orientation;
+  wire[14] = pinInfo(pin).usb3 ? kMuxUsb3Dp : kMuxDp4;
+  wire[18] = 1;
+  wire[19] = 0xff;
+  wire[20] = uint8_t(pin | (high ? 0x40 : 0) | (irq ? 0x80 : 0));
+  return wire;
+}
+
 // One serialized work loop with a virtual clock. Raw HPD can change during an AUX delay
-// without re-entering DpHotplug. A low level gates AUX immediately and takes priority
-// over queued IRQ work. Only a new high level needs to debounce.
+// without re-entering DpHotplug. A lost or changed route gates AUX immediately and takes
+// priority over queued IRQ work. Each new route needs to debounce.
 class Handoff {
 public:
   static constexpr unsigned kDebounceMs = 100;
@@ -161,6 +186,7 @@ public:
   std::vector<Notice> notices;
   std::vector<uint8_t> sinkEdid = makeEdid(kHd60);
   uint32_t maxTrainedRate = kDpHbr2Khz;
+  uint32_t maxEqualizedRate = kDpHbr2Khz;
   unsigned maxTrainedLanes = 4;
   Pattern unplugDuring = Pattern::Disabled;
   bool healthy = true, failStart = false;
@@ -169,26 +195,46 @@ public:
   unsigned irqReads = 0, trainingReads = 0, blockedAux = 0, registrations = 0, removals = 0;
   bool auxOpen = false;
   DpLink phy{};
+  std::optional<QmpRoute> qmpRoute;
+  std::vector<DpLink> phySelections;
   Pattern pattern = Pattern::Disabled;
   std::optional<unsigned> registration;
   DpExternalTiming selected{};
 
-  void signal(bool high, bool irq = false, uint8_t pin = 3)
+  void signal(bool high, bool irq = false, uint8_t pin = 3, uint8_t orientation = 0)
   {
-    std::array<uint8_t, kNotifyBytes> wire{0x0c, 0x80, 0, 0, 0, 0, 0, 0, 0x16, 0, 1, 0xff};
-    wire[14] = pin == 4 ? kMuxUsb3Dp : kMuxDp4;
-    wire[20] = uint8_t(pin | (high ? 0x40 : 0) | (irq ? 0x80 : 0));
-    const PortEvent event = decodePortEvent(wire.data(), wire.size());
-    CHECK(event.valid && event.dp && event.hpd == high && event.irq == irq);
+    const auto wire = panMessage(high, irq, pin, orientation);
+    receive(wire.data(), wire.size());
+  }
+
+  void receive(const uint8_t *wire, uint32_t length)
+  {
+    const PortEvent event = decodePortEvent(wire, length);
+    if (!event.valid || event.port != 0) return;
+
+    witnesses.pan = pianoucsi::decodePort(wire, length);
+    witnesses.panSeen = true;
     const PortStep step = portStep(pins, event);
-    if (!pins.hpd || (step.changes & kChPin)) {
-      disconnectPending = true;
-      plugDue.reset();
-      irqPending = false;
+    const auto pin = pinInfo(pins.pin);
+    const auto view = portView();
+    if (!pins.hpd || !pin.supported || pins.mux != (pin.usb3 ? kMuxUsb3Dp : kMuxDp4) ||
+        !view.connected || !view.panO || !view.agree) {
+      setRoute(std::nullopt);
+      return;
     }
-    if (sleepMask || !pins.hpd) return;
-    if (step.changes & (kChHpdUp | kChPin)) plugDue = nowMs + kDebounceMs;
-    if ((step.changes & kChIrqHpd) && external.framebuffer && !disconnectPending) irqPending = true;
+
+    setRoute(Route{pins.pin, pins.orientation});
+    if ((step.changes & kChIrqHpd) && external.framebuffer && readyForAux()) irqPending = true;
+  }
+
+  void observe(const PianoUsbcObservation &snapshot)
+  {
+    // Only a new PAN event can arm a route. Losing the observed PPM owner,
+    // a generation change or a fresh contradiction revokes it.
+    const bool ownerChanged = observation.owned && (!snapshot.owned || observation.generation != snapshot.generation);
+    observation = snapshot;
+    const auto view = portView();
+    if (ownerChanged || !view.connected || !view.agree) setRoute(std::nullopt);
   }
 
   void advance(unsigned ms)
@@ -200,14 +246,14 @@ public:
   void run()
   {
     if (std::exchange(disconnectPending, false)) port.hpd(*this, false, false, 0);
-    if (sleepMask || !pins.hpd) return;
+    if (sleepMask || !route) return;
 
     const bool plug = plugDue && *plugDue <= nowMs;
     const bool irq = std::exchange(irqPending, false);
     if (!plug && !irq) return;
     plugDue.reset();
-    const Hotplug status = port.hpd(*this, true, irq, plugPlan(pins).lanes);
-    if (!pins.hpd) {
+    const Hotplug status = port.hpd(*this, true, irq, pinInfo(route->pin).lanes);
+    if (disconnectPending) {
       disconnectPending = false;
       port.hpd(*this, false, false, 0);
     } else if (status == Hotplug::Active && !external.framebuffer) {
@@ -225,18 +271,18 @@ public:
       sleepMask |= bit; // suspend may proceed once the external link is parked
     } else if (sleepMask & bit) {
       sleepMask &= ~bit;
-      if (!sleepMask && pins.hpd) plugDue = nowMs + kDebounceMs;
+      if (!sleepMask && route) plugDue = nowMs + kDebounceMs;
     }
   }
 
   bool vblank(Flip flip)
   {
-    return pins.hpd && registration == flip.generation && external.present(flip);
+    return readyForAux() && registration == flip.generation && external.present(flip);
   }
 
   Aux readEdid(size_t offset, uint8_t *bytes, size_t size)
   {
-    if (!pins.hpd) return Aux::Nack;
+    if (!readyForAux()) return Aux::Nack;
     CHECK(auxOpen && !phy.lanes && offset == edidBytes && size == kDpEdidAuxChunk);
     ++edidReads;
     if (offset > sinkEdid.size() || size > sinkEdid.size() - offset) return Aux::ShortTransfer;
@@ -247,13 +293,18 @@ public:
 
   Aux auxRead(uint32_t address, uint8_t *bytes, size_t size)
   {
-    if (!pins.hpd) {
+    if (!readyForAux()) {
       ++blockedAux;
       return Aux::Nack;
     }
     if (address == 0 && size == kDpReceiverCapBytes) {
       CHECK(!auxOpen && !edidBytes && !sleepMask);
       ++probes;
+      const PlugPlan plan = plugPlan(pins);
+      const bool reverse = route->orientation == 1;
+      const auto typec = pianousbhost::kTypecPortSelectMux | (reverse ? pianousbhost::kTypecPortSelectVal : 0);
+      qmpRoute = QmpRoute{plan.lanes, plan.dioEnable, plan.dioSelect, plan.qmpMode, uint8_t(typec),
+                          uint8_t(reverse ? 0x4c : 0x5c)};
       auxOpen = true;
       const std::array<uint8_t, kDpReceiverCapBytes> caps{0x14, 0x1e, 0x84, 0, 0, 0, 1}; // HBR3, 4 lanes
       std::copy(caps.begin(), caps.end(), bytes);
@@ -264,8 +315,9 @@ public:
       CHECK(pattern != Pattern::Disabled && phy.lanes && edidBytes == sinkEdid.size());
       ++trainingReads;
       const bool locked = phy.rateKhz <= maxTrainedRate && phy.lanes <= maxTrainedLanes;
-      const uint8_t lanes = !locked ? 0 : pattern == Pattern::Tps1 ? 0x11 : 0x77;
-      const uint8_t status[]{lanes, lanes, uint8_t(locked), 0, 0, 0};
+      const bool equalized = locked && pattern != Pattern::Tps1 && phy.rateKhz <= maxEqualizedRate;
+      const uint8_t lanes = equalized ? 0x77 : locked ? 0x11 : 0;
+      const uint8_t status[]{lanes, lanes, uint8_t(equalized), 0, 0, 0};
       std::copy(std::begin(status), std::end(status), bytes);
       return Aux::Ack;
     }
@@ -279,7 +331,7 @@ public:
   Aux auxWrite(uint32_t address, const uint8_t *bytes, size_t size)
   {
     CHECK(auxOpen && phy.lanes);
-    if (!pins.hpd) {
+    if (!readyForAux()) {
       CHECK(address == 0x102 && size == 1 && bytes[0] == 0); // retire the sink pattern if AUX is reachable
       ++blockedAux;
       return Aux::Nack;
@@ -296,10 +348,14 @@ public:
 
   bool setPhy(uint32_t rate, unsigned lanes, unsigned swing, unsigned preemphasis)
   {
-    CHECK(auxOpen && pins.hpd && !swing && !preemphasis && pattern == Pattern::Disabled);
-    CHECK(validDpLink({rate, lanes}) && rate <= kDpHbr2Khz && lanes <= plugPlan(pins).lanes);
+    CHECK(auxOpen && readyForAux() && pattern == Pattern::Disabled);
+    CHECK(qmpRoute && validDpLink({rate, lanes}) && lanes <= qmpRoute->lanes);
+    DpQmpPhySettings settings;
+    if (!lookupDpQmpPhy(rate, {swing, preemphasis}, settings)) return false;
+    CHECK(settings.rate->link_clk_hz == rate * 1000);
     ++phyAttempts;
     phy = {rate, lanes};
+    phySelections.push_back(phy);
     return true;
   }
 
@@ -315,15 +371,15 @@ public:
 
   bool startStream(DpLink link, const DpExternalTiming &mode)
   {
-    // Reserve the path for the admitted stream. The publisher chooses its
-    // initial timing and exposes the framebuffer in this same work-loop turn.
-    CHECK(mode.pixelHz && pattern == Pattern::Disabled && pins.hpd);
+    // Reserve the path and retain the timing used by the stream for publication.
+    CHECK(mode.pixelHz && pattern == Pattern::Disabled && readyForAux());
     CHECK(link.rateKhz == phy.rateKhz && link.lanes == phy.lanes);
     ++streamStarts;
     if ((claims.ctl & kDpPath.ctl) || (claims.intf & kDpPath.intf) || (claims.dsc & kDpPath.dsc))
       return false;
     claims = {claims.ctl | kDpPath.ctl, claims.intf | kDpPath.intf, claims.dsc | kDpPath.dsc};
     ownsPath = true;
+    selected = mode;
     return !failStart;
   }
 
@@ -341,6 +397,7 @@ public:
     }
     selected = {};
     phy = {};
+    qmpRoute.reset();
     auxOpen = false;
     edidBytes = 0;
     if (old) record(*old, false);
@@ -348,10 +405,31 @@ public:
 
 private:
   PortState pins;
+  pianousbhost::PortWitnesses witnesses;
+  PianoUsbcObservation observation{};
+  std::optional<Route> route;
   unsigned nowMs = 0, sleepMask = 0, nextGeneration = 2;
   std::optional<unsigned> plugDue;
   bool irqPending = false, disconnectPending = false, ownsPath = false;
   size_t edidBytes = 0;
+
+  pianousbhost::PortView portView()
+  {
+    pianousbhost::observePort(witnesses, observation, nowMs);
+    return pianousbhost::portView(witnesses);
+  }
+
+  void setRoute(std::optional<Route> next)
+  {
+    if (route == next) return;
+    disconnectPending |= route.has_value();
+    route = next;
+    irqPending = false;
+    plugDue.reset();
+    if (route && !sleepMask) plugDue = nowMs + kDebounceMs;
+  }
+
+  bool readyForAux() const { return route && !disconnectPending && !sleepMask; }
 
   void record(unsigned generation, bool connected)
   {
@@ -362,23 +440,7 @@ private:
   void publish()
   {
     CHECK(ownsPath && !registration && edidBytes == sinkEdid.size() && port.modes().count);
-    // The publisher has the same EDID bytes. Use the base preferred timing if
-    // admitted. For fallback, choose the largest raster, then the highest refresh.
-    EdidInfo edid;
-    CHECK(parseEdid(sinkEdid.data(), edidBytes, edid) == EdidStatus::Ok);
-    edid.modeCount = 1;
-    const DpExternalModes preferred = buildDpExternalModes(edid, port.link(), DpPixelFormat::Rgb8);
-    const DpExternalModes &modes = port.modes();
-    selected = modes.modes[0];
-    if (!preferred.count) {
-      const auto rank = [](const DpExternalTiming &t) {
-        return std::pair{uint32_t(t.horizontal.active) * t.vertical.active, t.refresh16_16};
-      };
-      for (size_t i = 1; i < modes.count; ++i)
-        if (rank(modes.modes[i]) > rank(selected)) selected = modes.modes[i];
-    } else {
-      CHECK(selected == preferred.modes[0]);
-    }
+    CHECK(selected == port.modes().modes[0]);
     const unsigned generation = nextGeneration++;
     external.framebuffer = std::make_shared<Framebuffer>(
         Framebuffer{generation, selected.horizontal.active, selected.vertical.active});
@@ -392,7 +454,7 @@ inline void parked(const Handoff &h, Hotplug status = Hotplug::Disconnected, Dpu
 {
   CHECK(h.port.status() == status && !h.port.link().lanes && !h.port.link().rateKhz);
   CHECK(!h.port.modes().count && !h.port.modes().timingId(0));
-  CHECK(!h.auxOpen && !h.phy.lanes && !h.phy.rateKhz && h.pattern == Pattern::Disabled && !h.selected.pixelHz);
+  CHECK(!h.auxOpen && !h.phy.lanes && !h.phy.rateKhz && !h.qmpRoute && h.pattern == Pattern::Disabled && !h.selected.pixelHz);
   CHECK(h.claims == claims && !h.registration && h.registrations == h.removals);
   CHECK(!h.external.framebuffer && !h.external.pending && h.external.queued.empty());
 }

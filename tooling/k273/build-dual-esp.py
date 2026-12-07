@@ -84,6 +84,7 @@ def main():
 def build(a, base_json, base, base_img, image):
 
     # the 27.3 collection: the native kext rule, the markers its arguments need
+    common.require_kc(a.kc)
     natives, vm_era, _, kc_guard = build_esp.kc_bundles(a.kc)
     if vm_era:
         raise SystemExit(f'{a.kc} links {vm_era}: the native kext rule allows only this repository\'s kexts')
@@ -176,6 +177,8 @@ def build(a, base_json, base, base_img, image):
         if [e for e in parsed['entry'] if e['id'] != a.id] != entries or parsed['boot'] != config['boot']:
             raise SystemExit('the base\'s entries or boot settings changed: refused')
         toml_path.write_text(new_text)
+        for kernel in stage.rglob('kernel.macho'):
+            common.require_kc(kernel)
         for path in [stage, *stage.rglob('*')]:
             build_esp.os.utime(path, (build_esp.EPOCH, build_esp.EPOCH))
         want = {str(f.relative_to(stage)): common.sha(f) for f in sorted(stage.rglob('*')) if f.is_file()}

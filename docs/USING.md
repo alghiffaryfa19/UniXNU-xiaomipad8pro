@@ -2,7 +2,7 @@
 
 Run host commands from the repository root on the Mac connected to the tablet by USB-C. Keep device-specific settings in your
 local environment. See the [install design](persistent-boot.md), [driver index](drivers/README.md) and
-[bring-up guide](bringup-debugging.md), including [how to set `PIANO_K27_TREE`](bringup-debugging.md#4-rebuild-after-a-change).
+[bring-up guide](bringup-debugging.md), including [the standalone build inputs](ci.md#phase-3-standalone-kernel-build).
 
 ## 1. What runs where
 

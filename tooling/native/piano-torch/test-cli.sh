@@ -3,7 +3,7 @@
 set -euo pipefail
 D=$(cd "$(dirname "$0")" && pwd)
 O=$(mktemp -d)
-trap 'rm -rf "$O"' EXIT
+trap '[ ! -f "$O/args_host" ] || unlink "$O/args_host"; rmdir "$O"' EXIT
 flags=(-Wall -Wextra -Werror)
 if [ "${1:-}" = --sanitize ]; then
   flags+=(-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer)

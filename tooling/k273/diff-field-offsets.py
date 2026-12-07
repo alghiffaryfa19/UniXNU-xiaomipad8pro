@@ -9,7 +9,7 @@ symbol, instruction by instruction (only functions with the same instruction cou
 same load/store/add-immediate form with the same registers, records the reference immediate -> the target immediate. The table
 says, for each reference offset, which target offsets the same instructions use (and how often), so offsets read from the reference
 code can be taken over: an offset seen with one target value everywhere is unambiguous. --offsets prints only those.
-Behaviour/offsets only: no Apple code is copied or kept. Reads the k27 tree's fileset_kc (PIANO_K27_TREE).
+Behaviour/offsets only: no Apple code is copied or kept.
 """
 import argparse
 import re
@@ -17,10 +17,7 @@ import sys
 from collections import Counter, defaultdict
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'k27'))
-from k27_tree import k27_tree  # noqa: E402
-
-sys.path.insert(0, str(k27_tree() / 'scripts'))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'kc'))
 import fileset_kc  # noqa: E402
 
 

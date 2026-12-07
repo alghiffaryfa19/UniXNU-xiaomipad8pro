@@ -1,0 +1,49 @@
+diff --git a/package/UniXNUPkg/Library/UniXNULib/Menu.c b/package/UniXNUPkg/Library/UniXNULib/Menu.c
+--- a/package/UniXNUPkg/Library/UniXNULib/Menu.c
++++ b/package/UniXNUPkg/Library/UniXNULib/Menu.c
+@@ -71,6 +71,32 @@ UniXNUPickerShutdown (
+   pogo_uefi_session_shutdown (&mPogoSession);
+ }
+ 
++STATIC
++BOOLEAN
++PickerHasMenuPlugins (
++  VOID
++  )
++{
++  EFI_HANDLE  *Handles;
++  UINTN       HandleCount;
++  EFI_STATUS  Status;
++
++  Handles     = NULL;
++  HandleCount = 0;
++  Status      = gBS->LocateHandleBuffer (
++                       ByProtocol,
++                       &gUniXNUMenuPluginProtocolGuid,
++                       NULL,
++                       &HandleCount,
++                       &Handles
++                       );
++  if (Handles != NULL) {
++    FreePool (Handles);
++  }
++
++  return (!EFI_ERROR (Status) && (HandleCount > 0));
++}
++
+ BOOLEAN
+ UniXNUPickerMenuRun (
+   IN     UNIXNU_UI      *Ui,
+@@ -110,7 +133,11 @@ UniXNUPickerMenuRun (
+     if (Entry->Type == UniXNUEntryAction) {
+       switch (Entry->Action) {
+         case UniXNUActionAndroid:  Action = PICKER_BOOT_ANDROID; break;
+-        case UniXNUActionTools:    Action = PICKER_TOOLS;        break;
++        case UniXNUActionTools:
++          if (PickerHasMenuPlugins ()) {
++            Action = PICKER_TOOLS;
++          }
++          break;
+         case UniXNUActionShutdown: Action = PICKER_SHUTDOWN;     break;
+         case UniXNUActionReset:    Action = PICKER_RESTART;      break;
+         default: break;

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Apple's USB host stack in a native collection must be inert without piano-usbhost=6 (docs/drivers/usb-host.md section 5.2, H6).
+"""Check the native USB host stack's nub client and boot-time resource gates (docs/drivers/usb-host.md).
 
     check-usbhost-stack.py KC.bin
 
@@ -7,8 +7,9 @@ Reads the linked collection's __PRELINK_INFO (kext names, libraries and personal
 own bundles pull in (the closure of the stack bundle's and PianoXhciHost's libraries, minus every other bundle's). Refused:
   - no automatic client for the nub at all, or **more than one** (path A1's codeless AppleUSBXHCI personality and path A2's
     PianoXhciHost personality must never both be in one collection: two clients would compete for one nub);
-  - a stack personality on IOResources that is not behind the gate resource PianoUsbHostStack (PianoUsbHost publishes it at level 6
-    only), unless it waits for a resource the stack itself publishes;
+  - a missing or ungated host resource personality, including those shared with Bluetooth;
+  - another stack-only personality on IOResources that is not behind PianoUsbHostStack, unless it waits for a resource the stack
+    itself publishes;
   - a stack personality on a provider that exists at boot (IOPlatformExpertDevice, IOPlatformDevice, IOService, AppleARMIODevice,
     IODTNub) without a name match (name-matched ones are listed: the ADT must not have such a node).
   - A2 without the SCSI block driver or the three kernel HID fallbacks scoped to the host nub.
@@ -17,15 +18,14 @@ Exit 0 when the stack is gated, 1 otherwise. With none of the stack bundles in t
 Path A2 (PianoXhciHost, docs/drivers/usb-host.md §5.4) differs in one way that is printed, not refused: our own subclass names
 AppleUSBXHCI and IOUSBHostFamily as libraries, so those two kexts (and their own dependencies) are **loaded at boot** instead of
 on demand. They still match nothing: the generic AppleUSBXHCI has no personality of its own, the family's boot personalities stay
-behind the gate resource, and the subclass's only personality waits for PianoUsbHostNub, which only piano-usbhost=6 creates.
+behind the gate resource, and the subclass's only personality waits for PianoUsbHostNub, created by level 6 or live handoff 6.
 """
 import plistlib
 import sys
 from pathlib import Path
 
-from k27_tree import k27_tree  # noqa: E402  (tooling/k27/k27_tree.py: PIANO_K27_TREE)
-sys.path.insert(0, str(k27_tree() / 'scripts'))
-import fileset_kc  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'kc'))
+from fileset_kc import Kernelcache
 
 GATE = 'PianoUsbHostStack'
 # The bundles that carry the stack: path A1's codeless one, path A2's codeless one and A2's own subclass.
@@ -34,9 +34,24 @@ BUNDLES = ('com.unixnu.driver.PianoUsbHostStack', A2_STACK, 'com.unixnu.driver.P
 A2_BUNDLE = 'com.unixnu.driver.PianoXhciHost'
 NUB = 'PianoUsbHostNub'
 SCSI_BLOCK = 'com.apple.iokit.IOSCSIBlockCommandsDevice'
+RESOURCE_GATES = (
+    ('com.apple.iokit.IOUSBHostFamily', 'AppleUSBHostResources'),
+    ('com.apple.iokit.IOUSBHostFamily', 'AppleUSBHostResourcesTypeC'),
+    ('com.apple.iokit.IOUSBMassStorageDriver', 'IOUSBMassStorageResource'),
+)
 # Resources the stack's own kexts publish once loaded (so a personality waiting for one cannot match before the stack loads).
 STACK_RESOURCES = {'com.apple.iokit.SCSISubsystemGlobals'}
 BOOT_PROVIDERS = {'IOPlatformExpertDevice', 'IOPlatformDevice', 'IOService', 'AppleARMIODevice', 'IODTNub'}
+
+
+def check_resource_gates(by_id):
+    problems = []
+    for bundle, name in RESOURCE_GATES:
+        personalities = by_id.get(bundle, {}).get('IOKitPersonalities') or {}
+        props = personalities.get(name, {})
+        if props.get('IOProviderClass') != 'IOResources' or props.get('IOResourceMatch') != GATE:
+            problems.append(f'{bundle} "{name}": expected IOResources gated on {GATE}')
+    return problems
 
 
 def check_a2_consumers(by_id):
@@ -84,7 +99,7 @@ def read_prelink_info(kc):
 
 
 def main():
-    kc = fileset_kc.Kernelcache(Path(sys.argv[1]).read_bytes())
+    kc = Kernelcache(Path(sys.argv[1]).read_bytes())
     info = read_prelink_info(kc)
     by_id = {e['CFBundleIdentifier']: e for e in info}
     ours = [b for b in BUNDLES if b in by_id]
@@ -107,7 +122,9 @@ def main():
                       for lib in e.get('OSBundleLibraries', {})] +
                      [e['CFBundleIdentifier'] for e in info if e['CFBundleIdentifier'] not in ours and e['CFBundleIdentifier'] not in stack])
     only = sorted(stack - others)
-    problems, named = [], []
+    problems, named = check_resource_gates(by_id), []
+    if not problems:
+        print('usbhost stack: all three host resource personalities gated, including Bluetooth dependencies')
     # Exactly one automatic client for the nub: A1's codeless AppleUSBXHCI personality, or A2's own PianoXhciHost one.
     clients = [f'{bundle} "{name}" ({p.get("IOClass")})' for bundle in by_id
                for name, p in (by_id[bundle].get('IOKitPersonalities') or {}).items() if p.get('IOProviderClass') == NUB]
@@ -141,7 +158,7 @@ def main():
                     named.append(f'{name} "{pname}": {provider} {p.get("IONameMatch") or p.get("IOPropertyMatch") or p.get("IOParentMatch")}')
                 else:
                     problems.append(f'{name} "{pname}": matches any {provider}')
-    print(f'usbhost stack: {len(only)} kexts only the stack pulls in, {gated} personalities behind {GATE}')
+    print(f'usbhost stack: {len(only)} stack-only kexts, {gated} gated personalities in those kexts')
     for line in named:
         print(f'  name-matched (the ADT must not have such a node): {line}')
     for line in problems:

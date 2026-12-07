@@ -1,10 +1,10 @@
 # 120 Hz composition throughput on piano
 
-Analysis: **2026-11-27, `v131y12t-m120d`; ONE change: HOLD.** The owner's two-image analysis gate stops further imaging in the 120 Hz cadence/presentation lane. This review changes documentation only: no production source, kext, image, tablet access or push. The older experiment proposal below is superseded. The immediate failure mechanisms are traced, but **neither root cause is closed end-to-end**: the capture lacks the admission-field history and physical-IRQ counter pairs needed to select a causal correction. Positive frame-info transport also has not been followed through the matching CA/SkyLight transaction to an app drawable.
+Offline analysis: **2026-11-27, `v131y12t-m120d`; ONE change: HOLD.** The owner's two-image analysis gate stops further imaging in the 120 Hz cadence/presentation lane. This review changes documentation only: no production source, kext, image, tablet access or push. The older experiment proposal below is superseded. The immediate failure mechanisms are traced, but **neither root cause is closed end-to-end**: the capture lacks the admission-field history and physical-IRQ counter pairs needed to select a causal correction. Positive frame-info transport also has not been followed through the matching CA/SkyLight transaction to an app drawable.
 
 ## Evidence boundary
 
-The owner-supplied 350 s capture completed with `rc=0`, RAM identifier `7cba9257`, source **`3fcf74f45afc97876d7ea7ed80e85ab5cc345918`** (`lead/v131y12t`). That revision was fetched read-only and inspected with `git show`, including `GopSwapPipe.h`, `GopFrameInfo.h`, `GopFence.h`, `GopPacing.h`, `NativeGopDisplay.cpp`, PianoDpu's `DpuFlip.h/.cpp`, `DpuFrameInfo.h`, `PianoDpuFrameInfoAudit.h`, and A830's fence provider/accountant. Source anchors in the current analysis refer to **that revision**, not this branch's older production files. The prior prediction is recorded in `docs/drivers/m120-pipe.md` at that revision; it is not imported into this branch.
+The owner-supplied 350 s capture completed with `rc=0`, RAM identifier `7cba9257`, source **`3fcf74f45afc97876d7ea7ed80e85ab5cc345918`** (`lead/v131y12t`). That revision is available locally and was inspected read-only with `git show`, including `GopSwapPipe.h`, `GopFrameInfo.h`, `GopFence.h`, `GopPacing.h`, `NativeGopDisplay.cpp`, PianoDpu's `DpuFlip.h/.cpp`, `DpuFrameInfo.h`, `PianoDpuFrameInfoAudit.h`, and A830's fence provider/accountant. Source anchors in the current analysis refer to **that revision**, not this branch's older production files. Installed `v13.1y12u` now defaults to 120 Hz; it supplies no additional per-event evidence for this older run. The prior prediction is recorded in `docs/drivers/m120-pipe.md` at that revision; it is not imported into this branch.
 
 The local capture's filtered display/GPU lines were also read. Additional observations below are identified as local-console evidence. Decoded **27.3 / 26C5035r** QuartzCore, IOMobileFramebuffer and SkyLight were reread in place with `ipsw`, along with the matching `kc273-mac17j.bin` IOMobileGraphicsFamily. Versions: QuartzCore 1223.20.4, IOMobileFramebuffer 700.51.10, SkyLight 959.4. Addresses are unslid static anchors. No Apple payload, instruction listing, private path, kernel pointer or personal identifier is added here.
 
@@ -18,6 +18,8 @@ The local capture's filtered display/GPU lines were also read. Additional observ
 | FI, separate 92.87 s population | Programs/hooks 3286/3286; valid/packets 99/99; missing 3187. Overlapping audit reasons: `same_frame=3186`, `before_flush=1`, `other_frame=1`; dropped hooks, cleanup calls and type-3 errors all 0. See [the physical-counter trace](presented-time.md#physical-irq-qualification-in-the-captured-revision). |
 
 The FI population and final 511-swap window must not be equated. Nor do cumulative startup overlap totals demonstrate overlap under the app load.
+
+**November 28 static-audit correction:** Native's legacy submit-duration sampler keys `fSubmitTime` from record +0x98, while decoded 27.3 client/family code uses swap ID +0xd8. Its historical `submit -> programmed` means are therefore not trustworthy same-swap or producer-fence measurements, even when nonzero. This diagnostic defect does not affect the separate PROGRAM/worker/flush/complete-hook stage stamps or the request +0x474 IDs used by pipe/FI. [Exact pointer/offset trace](presented-time.md#additional-layout-and-branch-limits)
 
 ## What m120-pipe predicted and why it missed this result
 
@@ -47,6 +49,38 @@ Consequences of the final delta:
 - The local console reports **198 queue-behind observations** during the final window. `fBehind` increments when pending head and current are both nonnull at the end of `swap_begin_gated` (`:1483`); it resets per report. This proves occupancy of at least current + one pending on those observations. It is not 198 distinct submissions or a measurement of the maximum queue depth.
 - The local layer log records masks 0x7 at startup and 0x1 thereafter, with no reported new mask when load begins; all final flips are direct and have zero cursor-forced copies. This weakens a cursor/multilayer explanation but does not supply every raw 32-bit predicate input.
 - The strongest remaining source-level candidates are the ready-bit/eligibility timing and the ordering of preparation versus queue filtering. `clean_queue_gated` filters obsolete/no-op/aborted/dummy requests after preparation; a changed head can reach PROGRAM without another preparation of that head. **The capture has no rejection counters or per-head field samples to distinguish these branches.** Calling this proven WindowServer depth-one throttling, or proven `readyLayers=0` on all 511 swaps, would overstate the evidence.
+
+## Offline admission and fence verdict
+
+The plateau lasts longer than the last 511-swap window. These are cumulative `pipe120` reports from `console.out`, joined to their adjacent `pacing120 at-us` report. The app measurement runs from **197.370331 to 257.370331 s**.
+
+| Report endpoint, absolute s | Captured / used | Fallback | New captures / fallback since preceding row |
+|---|---|---|---|
+| 192.111277 | 1688 / 1687 | 1 | Baseline before app start |
+| 202.117022 | 1716 / 1715 | 372 | +28 / +371; interval straddles app start |
+| 212.118000 | 1716 / 1715 | 874 | +0 / +502 |
+| 222.118178 | 1716 / 1715 | 1385 | +0 / +511 |
+| 232.122091 | 1716 / 1715 | 1898 | +0 / +513 |
+| 242.125043 | 1716 / 1715 | 2403 | +0 / +505 |
+| 252.133064 | 1716 / 1715 | 2914 | +0 / +511 |
+
+Thus **2542/2542 PROGRAMs use fallback over the five complete windows inside the app load, 202.117022–252.133064 s**. Poll/ready/pending-used/cancelled/failed/lead/overlap counters also remain unchanged. The grader's seven-report delta of 28 captures, 28 uses and nine overlaps includes the mixed opening interval; it does not establish overlap during the subsequent 50.016042 s plateau.
+
+| Causal check | Status | Proven deduction / remaining observation |
+|---|---|---|
+| Feature disabled under load | ours-OK enabled path | Registry enablement, initial successful captures and **growing fallback** establish `selectFence(usePipe=true)` calls. A disabled path does not call `Slot::take` and cannot produce these fallback increments. |
+| A ticket expired, query failed, or was repeatedly cancelled | ours-OK excluded for this interval | `failed=0`, `cancelled=1` and all capture/poll counters stay fixed. No new admitted fence is being polled or timing out. At 202.117 s, captured 1716 = used 1715 + cancelled 1, with failed 0; there is no successful unconsumed ticket to explain thousands of matching failures. |
+| Admission at the head examined by `prepareQueuedFence` | ours-missing load admission; unknown failed conjunct | A new eligible head would call `Slot::begin`, growing captured on success or failed on provider failure. Neither grows. Since PROGRAMs continue, preparations leading into those PROGRAMs did not admit an eligible head. The exact absent/false raw predicate or a head removed by filtering is not recorded. This is more specific than attributing fallback to slow fence polling. |
+| Enough WindowServer requests exist for overlap | ours-OK lower bound; unknown readiness/lead | The final window records current+pending on 198 queue checks. Also, the first head can be captured immediately at `swap_begin_gated` entry even with no early lead. Submission cadence alone cannot explain universal fallback without an admission/identity condition. This does not establish 120 eligible producer-ready requests/s or a maximum depth. |
+| Family readiness versus A830 global retirement | unknown relation for the displayed surface | Eligibility tests uint32 **+0x47c bit 0** before capturing the global sequence. PROGRAM independently waits on that sequence. If the family bit waits for this surface's GPU completion, admission can become possible only after much of the work we hoped to overlap; however, the global target can cover other surfaces/jobs. A long global wait cannot prove the main IOSurface fence was unready. Need that head's fence callback and raw ready bit. |
+| Queue filtering / layer transformation | unknown selected branch | Preparation is before `dropObsolete/NoOp/Aborted/Dummy` filtering. PROGRAM reads low layer bits and may mask out the cursor, while eligibility required the unmodified **32-bit layers == 1**, drops allowing only bit 3, and a main surface. A direct main-only flip after filtering/masking does not prove its earlier head passed this test. No record joins pre-filter head identity/fields to the programmed ID. |
+| 10.738 ms in a GPU-provider mutex or repeated target chasing | ours-OK excluded by source | `native_adreno_fences` in `PianoA830/adreno830/NativeAdrenoPublish.cpp:2174` reads `lastSubmitted`, `completedFence`, and fresh CP memptrs[1] without taking the submit/device lock. Fallback captures once; `GopFence.h::wait` compares each retired value with that **immutable** uint32 target. Polls do not move the target to a newer global tail. |
+| All of that time is this app's GPU work | unknown; ours-missing attribution | The target is a ring-wide watermark, not the app command or displayed surface's own fence. In the final ten 1 s GPU reports: 100–105 render-server jobs and 50–53 external jobs/s, depth 3 and `polled=1`. Job/source averages do not map sequence → desktop swap → app drawable. The stage includes work already queued ahead plus execution and CPU observation delay. |
+| Why fence + CTL consume 17.24 ms | ours-OK serialized service; unknown removable cause | With no ticket, each deferred current swap waits for the **program-time global target**, then enters DPU and waits for cleared CTL bits, then completes. The next family current swap starts after that completion. Fence mean 10738 µs + remaining scanout wait 6095 µs + dispatch/map/handoff costs yields the measured 17237 µs mean. The 198 pending-head checks do not overlap these current-swap stages by themselves. |
+
+The measured service mean alone exceeds the **8333 µs** period; its reciprocal is about **58 swaps/s for this serial service path**, before inter-swap gaps. It is not a measured maximum GPU throughput. Observed PROGRAM spacing **19569 µs** gives about 51.1/s; the additional spacing cannot be assigned to a particular CA stall from these averages. Even eliminating CTL wait would leave the observed mean global-fence wait over budget on this path. A single phase-correct FI timestamp cannot remove that wait, and a pipe admission change cannot prove positive drawable feedback.
+
+The fence sleep diagnostics account for **5477771/5487141 = 99.83%** of the measured wait as time while the worker sleeps. This is elapsed overlap with GPU progress, not evidence that 99.83% is avoidable CPU latency. A sequence-correlated last-negative/first-positive query bounds retirement; actual GPU timestamps are needed to split execution from queueing. Neither is retained per swap. The exact missing evidence is one fallback ID with **preparation head +0x474/+0x478/+0x47c/+0x48c, main-surface presence, post-filter ID, IOSurface-fence signal, immutable program target and producer/retirement/query times**, plus one admitted comparator. No admission predicate relaxation, early completion, clock vote, or polling change is proven by the plateau.
 
 ## Decoded 27.3 queue and backpressure contract
 
@@ -97,7 +131,7 @@ The family IOSurface-fence phase precedes PROGRAM, so it is not included in `sta
 | DPU clean/CTL → accepted new surface | ours-OK | 511 paired direct flips, zero copies, 0 missing/unordered stage records, healthy hardware contract and underruns. Clean/worker/hook costs do not dominate. |
 | Physical INTF1 IRQ counter → FI qualifier | ours-missing reliable qualification; unknown counter phase | 3186 equal pre-flush/IRQ counters reject feedback. Register selection and serial handoff traced in [presented-time](presented-time.md); raw pairs/line/IRQ generations are absent. |
 | Worker serial → current swap/type 3 | ours-OK sparse transport; ours-missing coverage | 99 valid/packets, zero transport errors; 3187 suppressed. No audit evidence of serial/swap mismatch. |
-| IOMFB receive → CA pending swap → SkyLight present release | unknown | Accepted sends are not receipt or matching. Need dictionary/time/ID at each hop and selected policy. |
+| IOMFB receive → CA pending swap → SkyLight present release | ours-OK static wire/forwarding; unknown receipt/match | [Offline consumer check](presented-time.md#type-3-schema-clocks-and-downstream-gates-rechecked): names, split halves and uint32 ID agree; continuous-wire conversion exists; Vbl_FrameTime and a SwapID dictionary key are not required. Need actual clock-policy bytes, received ID/dictionary and pending transaction match. |
 | CA image queue seed → positive app presentedTime | ours-missing; unknown exact failing downstream branch | 0/3042 positive times; decoded setter requires positive matching feedback. No fabricated timestamp is admissible. |
 
 ## Exact next diagnostic questions
@@ -121,6 +155,64 @@ git show 3fcf74f4:package/PianoDpu/DpuFrameInfo.h
 "$IPSW" macho disass "$KC" -t com.apple.iokit.IOMobileGraphicsFamily --vaddr 0xfffffe000ac2b208 --count 110 --quiet --no-color
 ```
 
+## Swap pipeline (2026-11-29)
+
+Status: implemented behind `piano-dpu-pipeline=1` (default off), host-tested, **not yet run on the tablet**. This section records a
+static trace and a model; none of its rates is a tablet measurement.
+
+### What the trace adds
+
+| Hop | Finding | Status |
+|---|---|---|
+| CoreAnimation page rule, `IOMFBDisplay::can_update_` `0x18e1e1ba8` | The display keeps a ring of pages (48-byte entries at display +0x6730, capacity at +0x66e4) and examines at most two of them besides the one it last used. A page is free again when the swap that **followed** it is finished (`swap_wait(next ID, 0x80000001)`), the newest one when its own swap was replaced (`swap_wait(ID, 0x80000000)`). It may compose when at least one page is free. The second test in the function compares a client-preferred latency (`set_client_preferred_latency` `0x18e20b778`, zero unless a client sets it) and does not apply by default. | decoded; capacity at run time unknown |
+| Family `swap_wait_gated` `0xfffffe000ac27bb4` | Nonblocking mode 1: finished means the ID is neither the current swap nor in the finalized queue. Mode 0: the last completed swap stays Busy until a later one replaces it; NativeGopDisplay turns that Busy into success. | decoded |
+| Consequence | A page comes back only at a **completion**, and completion is the latch. With three pages CoreAnimation can keep two swaps outstanding (one current, one queued); with two pages it starts the next frame only after the previous latch. Completing a swap before its latch would hand WindowServer the surface on the panel: not an option. | follows from the two rows above |
+| NativeGopDisplay service | One current swap: PROGRAM reads the GPU ring's newest sequence, the worker polls until it retired, flips, and returns at the latch; then the family completes the swap and the next one is programmed. | ours, confirmed in source |
+
+### Why reading the fence earlier does not add frames by itself
+
+The GPU draws a queued frame whether or not the worker already waits for it, so the serial fence wait and latch wait do not add up
+to lost GPU time. `tests/gop_swap_tickets_host.cpp` models the closed loop (compositor heartbeat and pages, one GPU ring, the family's
+one current swap, a 1 ms poll, a latch at the next refresh). Its results, for the model's loads:
+
+| Compositor pages | GPU time per frame | Rate without and with the pipeline |
+|---|---|---|
+| 3 | 2.5 ms, 6.5 ms, 3.0 ms + 4.0 ms application | 120 /s, 120 /s |
+| 3 | 12.4 ms (the 2026-11-27 capture's load) | 80 /s, 80 /s |
+| 2 | 2.5 ms, heartbeat 0.5 ms after the refresh | 120 /s, 120 /s |
+| 2 | 2.5 ms, heartbeat 6.5 ms after the refresh | 60 /s, 60 /s |
+| 2 | 12.4 ms | 40 to 60 /s by heartbeat phase, same both ways |
+
+The rate follows the GPU time per frame and how far ahead the compositor submits. The capture's 51 /s with the GPU 63.5 % busy and a
+fence wait that starts 29 us after PROGRAM and lasts about the frame's own GPU time sits in the two-page band, not the three-page one
+(which would keep the GPU saturated near 80 /s): under that load WindowServer mostly submitted a frame only after the previous one
+completed. Whether that is its page count, its own render pacing or the Metal path is unknown. The 198 queue-behind observations
+show some swaps did queue; what they were is not recorded.
+
+### What the pipeline changes
+
+With the arg, every request of the finalized queue gets the ring's newest sequence the first time `swap_begin_gated` sees it (the
+moment an idle queue programs a swap today, so no new assumption about when WindowServer submits its GPU work). PROGRAM takes that
+sequence. For a swap that waited behind the current one, the wait no longer covers GPU work submitted after it. The family's ready
+mask is not part of the rule (it was the old `m120-pipe` admission test and admitted nothing under load); it is counted.
+
+Unchanged: one current swap, one worker, one flip per latch, completion at the latch, the worker's wait on the selected sequence with
+its hang guard, the fallback to the previous frame. A ticket is dropped when its request leaves the queue, when the display goes off
+and at stop.
+
+### Read on the tablet
+
+The period log's `pipeline:` line, per 10 s: tickets taken, how many had the family's ready mask set or clear, how many PROGRAMs
+took a ticket that was queued before (the compositor ran ahead) with the mean lead, how many excluded later GPU work, and the
+fallbacks by reason. `sysctl machdep.piano_dpu_pipeline=0` switches the selection off on the running boot while the counters keep
+running. Predictions for the installed line, to be checked with `piano-frametime` and the flip ring:
+
+- rate with the switch at 1 and at 0 within 2 /s of each other at every load (the model's result);
+- `queued before` near zero under load if WindowServer runs one frame at a time (then the limit is the compositor's depth and GPU
+  time, and the next analysis is its page count and heartbeat phase), near the swap count if it runs ahead (then GPU time per frame
+  is the only limit);
+- no partial frame in the camera recording with the switch at 1.
+
 ## Historical 2026-11-26 baseline
 
 The following pre-pipe/pre-frame-info analysis is retained for comparison only. Its Unsupported selector-74 and missing timestamp ABI statements describe that older source, not `3fcf74f4`. Its stage populations and thermal readings do not describe the November 27 load. Its poll-sleep experiment no longer authorizes work.
@@ -143,7 +235,7 @@ One hardware period is **8.33 ms**. App timestamps, kernel window means and cumu
 | App callback → Metal commit | p50 16.47 ms, p99 24.85 ms up to the pre-commit sample. | Includes `nextDrawable`, encoding and `presentDrawable:`. The capture cannot split them. Time on the main thread can delay the next callback. |
 | App GPU | Submit → GPU start p50 7.17 ms, p99 8.51 ms. GPU start → end p50 0.661 ms, p99 0.707 ms. Adjacent GPU end stamps p50 16.72 ms. | The 16.72 ms number is completion **spacing**. The sub-millisecond measurement is for the app pass at 2400×1424. |
 | WindowServer GPU composition | `R3b WORK`, 60 one-second rows ending inside the probe, reports 6,778 render-server jobs and a job-weighted 6.12 ms estimated service per job. Row means run 5.75–6.37 ms. Ring-wide row mean latency is 9.06–11.07 ms. | About two render-server jobs per app submission, with observed peak ring depth 3–5. Every row is `polled=1` and the queue accountant can assign several completions to one poll. The total includes other desktop work and has no swap-to-job association. Multiplying gives a rough 12.2 ms of **accounted** render-server service per app submission. Actual GPU execution time for each 3200×2136 composition remains unknown. |
-| Swap submit → program | GOP mean 0.363–0.589 ms, max 5.25–8.87 ms in the five complete windows. | Only 31–37 sampled swaps per window versus 501–583 completions. The driver uses a 16-slot submit stamp table and consumes a stamp once. This is sparse timing of family queue/fence admission. |
+| Swap submit → program diagnostic | GOP mean 0.363–0.589 ms, max 5.25–8.87 ms in the five complete windows. | Only 31–37 nonzero samples per window versus 501–583 completions. November 28 audit found the submit key uses record +0x98 instead of ABI-2 swap ID +0xd8. The 16-slot table can pair unrelated swaps through modulo collisions; these durations cannot establish family queue/fence admission time. |
 | Program → GPU fence observed | Worker fence wait mean **10.93–11.35 ms**, maxima 11.41–12.57 ms, zero timeouts, 500–583 samples/window approximately. The mixed opening window has 9.55 ms mean and 31.31 ms max. | The worker waits for the global Adreno ring tail sampled at programming. This includes GPU execution/queueing ahead of that fence and the delay until a CPU poll sees retirement. The steady mean alone is 131–136% of a period. |
 | Map and CPU cache clean | 3 maps, mean 1.468 ms. 3 full cleans, mean **3.902 ms**, 11.706 ms total. M2 skipped 3,676 of 3,676 shown requests between root snapshots with no increase in clean passes. Inspection cost grew 551.543 ms over that span, about **0.150 ms/request**. | `piano-dpu-clean-skip=1` appears at startup and the counters confirm it was active. The visible plane at stride 12,800 is 27.34 MB and each mapped backing is 27.98 MB. M2 cleaned each backing once using the physical aperture on the issuing CPU. `clean-threads=4` applies to the legacy alias clean. There is no four-thread per-flip timing in this capture. All five GOP windows have zero CPU-copy fallback. |
 | CTL latch | 4.291 ms cumulative mean, 8.355 ms max through flip 2,858. Differencing the preceding cumulative row (1,444 at 3.681 ms) gives approximately 4.91 ms for the next 1,414 flips, including pre-probe time. | INTF1 VSYNC SPI 83 wakes the CTL_FLUSH acceptance check. The 50 ms setting is a failure ceiling. The observed max is about one period. `cadence=0` means no `PianoDpu: cadence N` windows were emitted. |
@@ -187,15 +279,21 @@ Path: app drawable/CA queue -> SkyLight composition/CA pages -> IOMFB
 Checks: ours-OK mode/refresh/ownership/CTL acceptance, queue-behind lower bound,
         exact predicates, same-swap sparse send; ours-missing load admission,
         producer-specific GPU timing, per-IRQ counter pairs and positive app
-        feedback; unknown full queue depth/ready lifecycle, actual GPU delay,
-        counter/IRQ phase and downstream same-transaction consumption.
-Root cause: immediate fallback and SameFrame suppression mechanisms traced.
+        feedback; ours-OK decoded type-3 layout/continuous-wire convention and
+        optional Vbl behavior; unknown full queue depth/ready lifecycle, actual
+        GPU delay, counter/IRQ phase, clock-policy bytes/boot offset and
+        downstream same-transaction consumption.
+Root cause: 2542/2542 fallback over five complete app-load windows localizes
+            admission failure; raw SameFrame suppresses physical feedback.
             Neither causal explanation is proven end-to-end. No single change
             closes both; no admission relaxation, earlier completion, clock
             vote, fabricated timestamp, driver/kext edit or fix image selected.
 Owner gate: two images in this lane without root-cause closure; STOP imaging.
-Next evidence: the five questions above, using retained read-only artifacts;
-               unavailable fields stay unknown. Main review is required even
-               if subsequent analysis closes both mechanisms.
+Next evidence: one fallback and one admitted head with raw admission fields,
+               post-filter identity and IOSurface/global-fence timeline; paired
+               pre-flush/ISR frame+line/status/generation; one received packet
+               joined through clock policy, CA flags and drawable queue/seed.
+               These observations are absent from retained artifacts. Main
+               review is required even if subsequent analysis closes both.
 ONE change: HOLD
 ```

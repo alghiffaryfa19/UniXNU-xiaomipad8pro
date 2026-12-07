@@ -3,6 +3,7 @@
 #   tooling/unixnu.sh <unixnu command> [args...]     e.g. tooling/unixnu.sh build firmware
 # Environment: UNIXNU_RESEARCH (default ~/Downloads/XiaomiPad8Pro-Ubuntu/unixnu-research), the directory holding the
 # checkouts named in unixnu.lock (UniXNU, UniXNU-sm8750-common, Mu-Silicium-piano, piano-uefi).
+# PIANO_EFI_MAP_AUDIT_FD=1 includes the optional DarwinBoot EFI map recorder for RAM qualification.
 set -euo pipefail
 D=$(cd "$(dirname "$0")/.." && pwd)
 R=${UNIXNU_RESEARCH:-$HOME/Downloads/XiaomiPad8Pro-Ubuntu/unixnu-research}
@@ -14,8 +15,10 @@ case $cmd in
 esac
 # UniXNU's own submodule worktrees are empty in this checkout (only their .git files survived the 2026-11-10 history
 # rewrite); the standalone checkouts next to it are the same commits (unixnu.lock), so they stand in as local modules.
-for m in AppleKeyStoreState ArmCpu ArmDTPlatform GopFramebuffer RamBlock XnuPrelink AirNir ArmSmmu4K AdrenoFirmware AdrenoPM4; do
-  [ -d "$R/$m/.git" ] && extra+=(--local-module "$m=$R/$m")
+for module in driver:AppleKeyStoreState driver:ArmCpu driver:ArmDTPlatform driver:GopFramebuffer driver:RamBlock \
+              kit:XnuPrelink kit:AirNir kit:ArmSmmu4K kit:AdrenoFirmware kit:AdrenoPM4; do
+  m=${module#*:}
+  [ -d "$R/$m/.git" ] && extra+=(--local-module "$module=$R/$m")
 done
 # DarwinBoot with this repository's deltas (firmware/patches/darwinboot/: the RAM window up to 13 GiB): a copy of the pinned
 # checkout in out/deps/DarwinBoot with the patches applied, remade from the checkout on every run (replaced only when its content
@@ -35,7 +38,11 @@ PY
   [ "$head" = "$pin" ] || echo "tooling/unixnu.sh: $R/DarwinBoot is at $head, unixnu.lock pins $pin" >&2
   rm -rf "$db.new"; mkdir -p "$db.new"
   (cd "$R/DarwinBoot" && tar --exclude .git -cf - .) | tar -xf - -C "$db.new"
-  for p in "$D"/firmware/patches/darwinboot/*.patch; do
+  patches=("$D"/firmware/patches/darwinboot/*.patch)
+  if [ "${PIANO_EFI_MAP_AUDIT_FD:-0}" = 1 ]; then
+    patches+=("$D"/firmware/patches/darwinboot-audit/0003-DarwinBoot-audit-the-successful-EFI-map.patch)
+  fi
+  for p in "${patches[@]}"; do
     [ -e "$p" ] || continue
     patch -p1 -s -N -d "$db.new" -i "$p" || { echo "tooling/unixnu.sh: $p does not apply to DarwinBoot $head" >&2; exit 1; }
   done

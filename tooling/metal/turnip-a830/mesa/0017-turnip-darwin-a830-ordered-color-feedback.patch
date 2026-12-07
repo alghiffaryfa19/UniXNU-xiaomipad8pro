@@ -1,0 +1,440 @@
+turnip: opt in to coherent raster-ordered color feedback on native Darwin A830
+
+Keep the full 0007 sysmem drain for every existing candidate by default.
+With TU_DEBUG=a830fbcoherent, omit that packet group for primary, classic,
+single-view, single-sample draws whose pipeline and subpass both declare
+color raster order and whose live inputs are all local color outputs.
+Use the chip ID from the native device connection and Mesa's coherent UBWC
+flag-cache property. Sampled or storage feedback, depth/stencil feedback,
+resolves, declared aliases and inherited or dynamic rendering keep the
+fallback. Retain the first candidate drain after a generic color clear,
+including a clear in an executed secondary.
+
+nofbflush overrides fbflushall, which overrides a830fbcoherent.
+a830fbtrace logs the policy and command-local retained/skipped site counts
+in either arm. Render-mode counts describe recorded streams, including
+GMEM streams where the conditional packet would never execute.
+MIT, as the files.
+
+--- a/src/freedreno/vulkan/tu_util.h
++++ b/src/freedreno/vulkan/tu_util.h
+@@ -77,6 +77,8 @@
+    TU_DEBUG_COMPUTE_ROUND_ROBIN      = BITFIELD64_BIT(37),
+    TU_DEBUG_NO_FB_FLUSH              = BITFIELD64_BIT(38),
+    TU_DEBUG_FB_FLUSH_ALL             = BITFIELD64_BIT(39),
++   TU_DEBUG_A830_FB_COHERENT         = BITFIELD64_BIT(40),
++   TU_DEBUG_A830_FB_TRACE            = BITFIELD64_BIT(41),
+ };
+
+ struct tu_env {
+@@ -86,6 +88,25 @@
+
+ extern struct tu_env tu_env;
+
++enum tu_fb_drain_policy {
++   TU_FB_DRAIN_DEFAULT,
++   TU_FB_DRAIN_OFF,
++   TU_FB_DRAIN_ALL,
++   TU_FB_DRAIN_A830_COHERENT,
++};
++
++static inline enum tu_fb_drain_policy
++tu_get_fb_drain_policy(bool a830_coherent)
++{
++   if (TU_DEBUG_START(NO_FB_FLUSH))
++      return TU_FB_DRAIN_OFF;
++   if (TU_DEBUG_START(FB_FLUSH_ALL))
++      return TU_FB_DRAIN_ALL;
++   if (TU_DEBUG_START(A830_FB_COHERENT) && a830_coherent)
++      return TU_FB_DRAIN_A830_COHERENT;
++   return TU_FB_DRAIN_DEFAULT;
++}
++
+ /*
+  * Note: tu_env_init() must be called before using the TU_DEBUG* macro.
+  */
+--- a/src/freedreno/vulkan/tu_util.cc
++++ b/src/freedreno/vulkan/tu_util.cc
+@@ -65,6 +65,8 @@
+    { "computeroundrobin", TU_DEBUG_COMPUTE_ROUND_ROBIN },
+    { "nofbflush", TU_DEBUG_NO_FB_FLUSH },
+    { "fbflushall", TU_DEBUG_FB_FLUSH_ALL },
++   { "a830fbcoherent", TU_DEBUG_A830_FB_COHERENT },
++   { "a830fbtrace", TU_DEBUG_A830_FB_TRACE },
+    { NULL, 0 }
+ };
+
+--- a/src/freedreno/vulkan/tu_device.h
++++ b/src/freedreno/vulkan/tu_device.h
+@@ -327,6 +327,7 @@
+    struct vk_device vk;
+    struct tu_instance *instance;
+    void *darwin_retire; /* Darwin KMD's bounded deferred BO retirement state. */
++   bool darwin_a830_fb_coherent; /* Set by the native KMD after querying the device connection. */
+
+    struct tu_queue *queues[TU_MAX_QUEUE_FAMILIES];
+    int queue_count[TU_MAX_QUEUE_FAMILIES];
+--- a/src/freedreno/vulkan/tu_knl_darwin.cc
++++ b/src/freedreno/vulkan/tu_knl_darwin.cc
+@@ -2440,6 +2440,17 @@
+       if (result != VK_SUCCESS)
+          return result;
+    }
++   dev->darwin_a830_fb_coherent =
++      !dw.virtgpu && dw.info.chip_id == 0x44050001 &&
++      dev->physical_device->dev_id.chip_id == dw.info.chip_id &&
++      dev->physical_device->info->props.has_coherent_ubwc_flag_caches;
++   if (TU_DEBUG_START(A830_FB_TRACE) || TU_DEBUG_START(A830_FB_COHERENT)) {
++      const char *const modes[] = { "default", "nofbflush", "fbflushall", "a830fbcoherent" };
++      mesa_logi("0007 fb-drain pid=%d policy=%s transport=%s chip=%#x eligible_device=%u",
++                getpid(), modes[tu_get_fb_drain_policy(dev->darwin_a830_fb_coherent)],
++                dw.virtgpu ? "virtgpu" : "native", dw.info.chip_id,
++                unsigned(dev->darwin_a830_fb_coherent));
++   }
+    /* This connection may sit in another slot than the probe's, with another GPU window (the probe's slot still going away, another
+     * process opening in between): the kernel refuses every BoMap outside the window GetDeviceInfo just gave this connection
+     * (BadArgument), so the device's addresses come from that window, not the probe's. The VA heap is seeded at the first allocation. */
+--- a/src/freedreno/vulkan/tu_pass.h
++++ b/src/freedreno/vulkan/tu_pass.h
+@@ -63,6 +63,8 @@
+
+    /* In other words - framebuffer fetch support */
+    bool raster_order_attachment_access;
++   bool raster_order_color_access;
++   bool ordered_color_feedback; /* Classic pass with only local color inputs. */
+
+    struct tu_subpass_attachment *input_attachments;
+    struct tu_subpass_attachment *color_attachments;
+--- a/src/freedreno/vulkan/tu_pass.cc
++++ b/src/freedreno/vulkan/tu_pass.cc
+@@ -512,6 +512,46 @@
+ {
+    assert(subpass->samples == 0 || subpass->samples == samples);
+    subpass->samples = samples;
++}
++
++static bool
++tu_subpass_has_ordered_color_feedback(const struct tu_render_pass *pass,
++                                      const struct tu_subpass *subpass,
++                                      const VkAttachmentDescription2 *attachments)
++{
++   if (!subpass->raster_order_color_access || subpass->multiview_mask ||
++       subpass->samples != VK_SAMPLE_COUNT_1_BIT ||
++       subpass->feedback_loop_ds || subpass->custom_resolve)
++      return false;
++
++   for (uint32_t i = 0; i < subpass->resolve_count; i++) {
++      if (subpass->resolve_attachments[i].attachment != VK_ATTACHMENT_UNUSED)
++         return false;
++   }
++
++   bool has_input = false;
++   for (uint32_t i = 0; i < subpass->input_count; i++) {
++      const uint32_t a = subpass->input_attachments[i].attachment;
++      if (a == VK_ATTACHMENT_UNUSED)
++         continue;
++      if (a >= pass->user_attachment_count ||
++          (attachments[a].flags & VK_ATTACHMENT_DESCRIPTION_MAY_ALIAS_BIT) ||
++          pass->attachments[a].samples != VK_SAMPLE_COUNT_1_BIT ||
++          !vk_format_is_color(pass->attachments[a].format))
++         return false;
++
++      bool is_color_output = false;
++      for (uint32_t j = 0; j < subpass->color_count; j++) {
++         if (subpass->color_attachments[j].attachment == a) {
++            is_color_output = true;
++            break;
++         }
++      }
++      if (!is_color_output)
++         return false;
++      has_input = true;
++   }
++   return has_input;
+ }
+
+ static void
+@@ -1206,6 +1246,8 @@
+          VK_SUBPASS_DESCRIPTION_RASTERIZATION_ORDER_ATTACHMENT_STENCIL_ACCESS_BIT_EXT;
+
+       subpass->raster_order_attachment_access = raster_order_access_bits & desc->flags;
++      subpass->raster_order_color_access =
++         desc->flags & VK_SUBPASS_DESCRIPTION_RASTERIZATION_ORDER_ATTACHMENT_COLOR_ACCESS_BIT_EXT;
+
+       subpass->multiview_mask = desc->viewMask;
+
+@@ -1340,6 +1382,14 @@
+
+    tu_render_pass_check_feedback_loop(pass);
+
++   if (tu_get_fb_drain_policy(device->darwin_a830_fb_coherent) == TU_FB_DRAIN_A830_COHERENT) {
++      for (uint32_t i = 0; i < pass->subpass_count; i++) {
++         struct tu_subpass *subpass = &pass->subpasses[i];
++         subpass->ordered_color_feedback =
++            tu_subpass_has_ordered_color_feedback(pass, subpass, pCreateInfo->pAttachments);
++      }
++   }
++
+    tu_render_pass_opt_resolve_unresolve(pass);
+
+    /* disable unused attachments */
+--- a/src/freedreno/vulkan/tu_cmd_buffer.h
++++ b/src/freedreno/vulkan/tu_cmd_buffer.h
+@@ -315,6 +315,7 @@
+    bool disable_gmem;
+    bool sysmem_single_prim_mode;
+    bool lrz_disable_for_next_rp;
++   bool fb_drain_after_clear;
+
+    /* This is set if, at any point in the render pass, we were not able to
+     * duplicate the viewport per-view due to the user using multiple viewports
+@@ -453,6 +454,18 @@
+ };
+
+ typedef char tu_blake3_str[BLAKE3_HEX_LEN];
++
++struct tu_fb_drain_counts
++{
++   uint64_t retained;
++   uint64_t skipped;
++
++   void add(const tu_fb_drain_counts &other)
++   {
++      retained += other.retained;
++      skipped += other.skipped;
++   }
++};
+
+ struct tu_cmd_state
+ {
+@@ -463,6 +476,10 @@
+    struct tu_program_state program;
+
+    struct tu_render_pass_state rp;
++   struct tu_fb_drain_counts fb_drain_pending;
++   struct tu_fb_drain_counts fb_drain_sysmem;
++   struct tu_fb_drain_counts fb_drain_gmem;
++   struct tu_fb_drain_counts fb_drain_unresolved;
+
+    struct vk_render_pass_state vk_rp;
+    struct vk_multiview_state vk_mv;
+@@ -590,6 +607,7 @@
+    bool pipeline_disable_gmem;
+    bool raster_order_attachment_access;
+    bool raster_order_attachment_access_valid;
++   bool pipeline_raster_order_color_access;
+    bool blit_cache_cleaned;
+    VkImageAspectFlags pipeline_feedback_loops;
+    bool pipeline_writes_shading_rate;
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -9,6 +9,8 @@
+
+ #include "tu_cmd_buffer.h"
+
++#include <unistd.h>
++
+ #include "vk_common_entrypoints.h"
+ #include "vk_log.h"
+ #include "vk_render_pass.h"
+@@ -583,7 +585,8 @@
+ tu_emit_cache_flush_renderpass(struct tu_cmd_buffer *cmd_buffer)
+ {
+    if (!cmd_buffer->state.renderpass_cache.flush_bits &&
+-       likely(!tu_env.debug))
++       likely(!(tu_env.debug &
++                ~(TU_DEBUG_A830_FB_COHERENT | TU_DEBUG_A830_FB_TRACE))))
+       return;
+
+    struct tu_cs *cs = &cmd_buffer->draw_cs;
+@@ -4129,7 +4132,15 @@
+    tu_autotune::rp_key_opt rp_key = cmd_buffer->device->autotune->emit_preempt_latency_tracking_rp_hash(cmd_buffer);
+
+    tu_autotune::rp_ctx_t rp_ctx = NULL;
+-   if (use_sysmem_rendering(cmd_buffer, &rp_ctx, rp_key))
++   const bool sysmem = use_sysmem_rendering(cmd_buffer, &rp_ctx, rp_key);
++   if (TU_DEBUG_START(A830_FB_TRACE)) {
++      auto &state = cmd_buffer->state;
++      auto &counts = sysmem ? state.fb_drain_sysmem : state.fb_drain_gmem;
++      counts.add(state.fb_drain_pending);
++      state.fb_drain_pending = {};
++   }
++
++   if (sysmem)
+       tu_cmd_render_sysmem<CHIP>(cmd_buffer, rp_ctx);
+    else
+       tu_cmd_render_tiles<CHIP>(cmd_buffer, rp_ctx, fdm_offsets);
+@@ -4153,6 +4164,10 @@
+    cmd_buffer->state.gmem_layout_divisor = 0;
+    cmd_buffer->state.renderpass_cb_disabled = false;
+    memset(&cmd_buffer->state.rp, 0, sizeof(cmd_buffer->state.rp));
++   if (TU_DEBUG_START(A830_FB_TRACE)) {
++      cmd_buffer->state.fb_drain_unresolved.add(cmd_buffer->state.fb_drain_pending);
++      cmd_buffer->state.fb_drain_pending = {};
++   }
+
+    /* LRZ is not valid next time we use it */
+    cmd_buffer->state.lrz.valid = false;
+@@ -5451,6 +5466,24 @@
+     * backend's submit drains the submitting core's). */
+    __asm__ volatile("dsb sy" ::: "memory");
+ #endif
++   if (TU_DEBUG_START(A830_FB_TRACE)) {
++      auto &state = cmd_buffer->state;
++      const auto &sysmem = state.fb_drain_sysmem;
++      const auto &gmem = state.fb_drain_gmem;
++      auto &unresolved = state.fb_drain_unresolved;
++      unresolved.add(state.fb_drain_pending);
++      const uint64_t retained = sysmem.retained + gmem.retained + unresolved.retained;
++      const uint64_t skipped = sysmem.skipped + gmem.skipped + unresolved.skipped;
++      if (retained || skipped) {
++         mesa_logi("0007 fb-drain pid=%d recording candidates=%" PRIu64
++                   " retained=%" PRIu64 " skipped=%" PRIu64
++                   " sysmem=%" PRIu64 "/%" PRIu64 " gmem=%" PRIu64 "/%" PRIu64
++                   " unresolved=%" PRIu64 "/%" PRIu64 " (retained/skipped)",
++                   getpid(), retained + skipped, retained, skipped, sysmem.retained,
++                   sysmem.skipped, gmem.retained, gmem.skipped, unresolved.retained,
++                   unresolved.skipped);
++      }
++   }
+    return vk_command_buffer_end(&cmd_buffer->vk);
+ }
+ TU_GENX(tu_EndCommandBuffer);
+@@ -5710,6 +5743,8 @@
+    bool raster_order_attachment_access =
+       pipeline->output.raster_order_attachment_access ||
+       pipeline->ds.raster_order_attachment_access;
++   cmd->state.pipeline_raster_order_color_access =
++      pipeline->output.raster_order_attachment_access;
+    if (!cmd->state.raster_order_attachment_access_valid ||
+        raster_order_attachment_access !=
+        cmd->state.raster_order_attachment_access) {
+@@ -6252,6 +6287,7 @@
+    dst->disable_gmem |= src->disable_gmem;
+    dst->sysmem_single_prim_mode |= src->sysmem_single_prim_mode;
+    dst->lrz_disable_for_next_rp |= src->lrz_disable_for_next_rp;
++   dst->fb_drain_after_clear |= src->fb_drain_after_clear;
+    dst->draw_cs_writes_to_cond_pred |= src->draw_cs_writes_to_cond_pred;
+    dst->shared_viewport |= src->shared_viewport;
+
+@@ -8459,7 +8495,7 @@
+  * step. So before each such draw a sysmem pass cleans the CCU, invalidates UCHE and waits for the writes (CP_COND_REG_EXEC on the
+  * render mode: GMEM passes and the binning pass skip it). TU_DEBUG=nofbflush leaves it out (the A/B). */
+ static const char *
+-tu_draw_reads_own_attachments(const struct tu_cmd_buffer *cmd)
++tu_draw_reads_own_attachments(const struct tu_cmd_buffer *cmd, bool flush_all)
+ {
+    const struct tu_shader *fs = cmd->state.shaders[MESA_SHADER_FRAGMENT];
+    if (fs && fs->fs.dynamic_input_attachments_used)
+@@ -8470,7 +8506,7 @@
+     * the only descriptors that take them), hence ir3's num_samp. TU_DEBUG=fbflushall takes the flags as they are. */
+    if (fs && fs->variant && fs->variant->num_samp > 0 && cmd->state.subpass && cmd->state.subpass->input_count)
+       return "input attachments of the subpass";
+-   if (!TU_DEBUG(FB_FLUSH_ALL))
++   if (!flush_all)
+       return NULL;
+    if (cmd->state.subpass && (cmd->state.subpass->feedback_loop_color || cmd->state.subpass->feedback_loop_ds))
+       return "a subpass whose input attachment is also its colour or depth attachment (fbflushall)";
+@@ -8479,15 +8515,38 @@
+    if (cmd->state.pipeline_feedback_loops || cmd->vk.dynamic_graphics_state.feedback_loops)
+       return "an attachment feedback loop (fbflushall)";
+    return NULL;
++}
++
++static bool
++tu_can_skip_fb_drain(const struct tu_cmd_buffer *cmd)
++{
++   const auto &state = cmd->state;
++   const auto &dynamic = cmd->vk.dynamic_graphics_state;
++   const struct tu_shader *fs = state.shaders[MESA_SHADER_FRAGMENT];
++
++   /* A continuation can be executed under an inherited, compatible pass.
++    * Require the actual classic pass and framebuffer at recording time.
++    */
++   return cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
++          state.pass && state.pass != &cmd->dynamic_pass &&
++          state.framebuffer && state.framebuffer->layers == 1 &&
++          state.subpass && state.subpass->ordered_color_feedback &&
++          state.pipeline_raster_order_color_access &&
++          !state.rp.fb_drain_after_clear &&
++          fs && !fs->fs.dynamic_input_attachments_used &&
++          dynamic.ms.rasterization_samples == VK_SAMPLE_COUNT_1_BIT &&
++          !state.pipeline_disable_gmem && !dynamic.feedback_loops &&
++          !(state.pipeline_feedback_loops &
++            (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT));
+ }
+
+ template <chip CHIP>
+ static void
+ tu_sysmem_feedback_flush(struct tu_cmd_buffer *cmd, struct tu_cs *cs, const char *why)
+ {
+-   static bool told;
+-   if (!told) {
+-      told = true;
++   static std::atomic<bool> told{false};
++   if (!told.load(std::memory_order_relaxed) &&
++       !told.exchange(true, std::memory_order_relaxed)) {
+       mesa_logi("draws that read the attachments they render to (first: %s): in a sysmem pass each waits for the colour and depth "
+                 "writes before it (0007; TU_DEBUG=nofbflush leaves it out)", why);
+    }
+@@ -8503,6 +8562,34 @@
+    tu_cs_emit_wfi(cs);
+    tu_cs_emit_pkt7(cs, CP_WAIT_FOR_ME, 0);
+    tu_cond_exec_end(cs);
++}
++
++template <chip CHIP>
++static void
++tu_draw_fb_drain(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
++{
++   const auto policy = tu_get_fb_drain_policy(cmd->device->darwin_a830_fb_coherent);
++   const bool trace = TU_DEBUG_START(A830_FB_TRACE);
++   if (policy == TU_FB_DRAIN_OFF && !trace)
++      return;
++
++   const char *why = tu_draw_reads_own_attachments(cmd, policy == TU_FB_DRAIN_ALL);
++   if (!why)
++      return;
++
++   const bool skip = policy == TU_FB_DRAIN_OFF ||
++                     (policy == TU_FB_DRAIN_A830_COHERENT && tu_can_skip_fb_drain(cmd));
++   if (trace) {
++      auto &counts = cmd->state.fb_drain_pending;
++      if (skip)
++         counts.skipped++;
++      else
++         counts.retained++;
++   }
++   if (!skip) {
++      tu_sysmem_feedback_flush<CHIP>(cmd, cs, why);
++      cmd->state.rp.fb_drain_after_clear = false;
++   }
+ }
+
+ template <chip CHIP>
+@@ -8564,10 +8651,7 @@
+
+    tu_emit_cache_flush_renderpass<CHIP>(cmd);
+
+-   if (!TU_DEBUG(NO_FB_FLUSH)) {
+-      if (const char *why = tu_draw_reads_own_attachments(cmd))
+-         tu_sysmem_feedback_flush<CHIP>(cmd, cs, why);
+-   }
++   tu_draw_fb_drain<CHIP>(cmd, cs);
+
+   if (BITSET_TEST(cmd->vk.dynamic_graphics_state.dirty,
+                   MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_ENABLE) ||
+--- a/src/freedreno/vulkan/tu_clear_blit.cc
++++ b/src/freedreno/vulkan/tu_clear_blit.cc
+@@ -4923,4 +4923,11 @@
+    }
+
++   /* The blit clear bypasses raster ordering. Keep the next 0007 drain
++    * so that a sysmem input-attachment read sees the clear through UCHE.
++    */
++   if (resolve_group.pending_resolves && (clear_aspects & VK_IMAGE_ASPECT_COLOR_BIT) &&
++       tu_get_fb_drain_policy(cmd->device->darwin_a830_fb_coherent) == TU_FB_DRAIN_A830_COHERENT)
++      cmd->state.rp.fb_drain_after_clear = true;
++
+    tu_emit_resolve_group<A7XX>(cmd, cs, &resolve_group);
+ }

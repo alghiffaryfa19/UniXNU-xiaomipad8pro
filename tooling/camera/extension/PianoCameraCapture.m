@@ -181,7 +181,7 @@ static BOOL capture(AVCaptureDevice *device, int seconds, NSString *file)
 }
 
 // --movie: what QuickTime's New Movie Recording at "High" does, without its window: AVCaptureMovieFileOutput with H.264 from the
-// 640x480 420v format (index 1, the one the stock apps use), then the written file read back. verify-1 (2026-11-21): the software
+// 640x480 420v compatibility format, then the written file read back. verify-1 (2026-11-21): the software
 // H.264 encoder needs ~15 inputs before its first output; with a 4-buffer delivery pool nothing was written.
 @interface MovieSink : NSObject <AVCaptureFileOutputRecordingDelegate>
 @property(atomic) BOOL started, finished, complete;

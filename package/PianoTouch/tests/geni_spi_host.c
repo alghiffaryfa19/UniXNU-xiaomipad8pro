@@ -100,8 +100,14 @@ static void dma_maybe_run(struct sim *m) {
         if (m->tx_ops) m->seen_tx[m->seen_n++] = in;
         if (m->rx_ops) rxp[i] = slave(in, i);
     }
-    if (m->tx_ops) m->dma_tx_stat |= 1;
-    if (m->rx_ops) m->dma_rx_stat |= 1;
+    if (m->tx_ops) {
+        m->reg[SE_DMA_TX_LEN_IN / 4] = (uint32_t)n;
+        m->dma_tx_stat |= 1;
+    }
+    if (m->rx_ops) {
+        m->reg[SE_DMA_RX_LEN_IN / 4] = (uint32_t)n;
+        m->dma_rx_stat |= 1;
+    }
     m->active = 0;
 }
 

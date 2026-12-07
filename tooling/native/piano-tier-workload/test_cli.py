@@ -8,6 +8,7 @@ import unittest
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+BAD_MODES = ('', '0', '3', '01', '+1', ' 2', '2junk')
 
 
 def snapshot(used=0, allocations=0, mode=1, state='ready', denials=0):
@@ -44,7 +45,7 @@ class WorkloadCLI(unittest.TestCase):
             with self.subTest(flag=flag):
                 result = self.run_cli([flag], 0)
                 self.assertIn('--dry-run', result.stdout)
-                self.assertIn('mode=1 state=ready', result.stdout)
+                self.assertIn('--expect-mode 1|2', result.stdout)
                 self.assertEqual(result.stderr, '')
 
     def test_dry_run_defaults(self):
@@ -62,6 +63,8 @@ class WorkloadCLI(unittest.TestCase):
     def test_usage_errors(self):
         cases = (['--unknown'], ['--help', '--unknown'], ['--dry-run', '--require-tier'], ['--tier-report'],
                  ['--dry-run', '--tier-report', 'before', 'during', 'after'], ['--paths'],
+                 ['--require-tier', '--expect-mode'], ['--expect-mode', '2'],
+                 *(['--require-tier', '--expect-mode', s] for s in BAD_MODES),
                  *(['--paths', s] for s in ('', 'all,swap', ',swap', 'swap,', 'swap,,ubwc', 'bad')),
                  *(['--sizes-mib', s] for s in ('', '1', '257', '2,', ',2', '2,,4', '2MiB', '2, 4', ','.join(['2'] * 33))),
                  *(['--pairs', s] for s in ('0', '17', '1junk', '4294967297', '-1', '18446744073709551616')),
@@ -83,17 +86,34 @@ class WorkloadCLI(unittest.TestCase):
                              options=['--expect-bos', '1', '--expect-mib', '2', '--slack-mib', '0'])
         self.assertTrue(result.stdout.startswith('tier-report PASS '))
 
+    def test_require_tier_checks_selected_mode_before_opening_metal(self):
+        # The Mac host lacks the PianoA830 sysctl. Both modes must fail closed before device creation.
+        for mode in (1, 2):
+            with self.subTest(mode=mode):
+                result = self.run_cli(['--require-tier', '--expect-mode', str(mode)], 4)
+                self.assertIn(f'RESULT fail-tier (expected mode={mode} state=ready) unreadable\n', result.stdout)
+                self.assertNotIn('device name=', result.stdout)
+
     def test_report_checks_mode_and_state(self):
-        for i in range(3):
-            for mode, state in ((0, 'off'), (2, 'ready'), (1, 'active')):
-                with self.subTest(sample=i, mode=mode, state=state):
-                    lines = [snapshot(), snapshot(126, 6), snapshot(0, 6)]
-                    lines[i] = lines[i].replace('mode=1 state=ready', f'mode={mode} state={state}')
-                    self.assertTrue(self.report(lines, 1).stdout.startswith('tier-report FAIL mode '))
+        for expected in (1, 2):
+            options = ['--expect-mode', str(expected)]
+            lines = [snapshot(mode=expected), snapshot(126, 6, mode=expected), snapshot(0, 6, mode=expected)]
+            self.assertTrue(self.report(lines, options=options).stdout.startswith('tier-report PASS '))
+            self.assertTrue(self.report(lines, 1, ['--expect-mode', str(3 - expected)]).stdout
+                            .startswith('tier-report FAIL mode '))
+            for i in range(3):
+                for mode, state in ((0, 'off'), (3 - expected, 'ready'), (expected, 'active')):
+                    with self.subTest(expected=expected, sample=i, mode=mode, state=state):
+                        wrong = lines.copy()
+                        wrong[i] = lines[i].replace(f'mode={expected} state=ready', f'mode={mode} state={state}')
+                        self.assertTrue(self.report(wrong, 1, options).stdout.startswith('tier-report FAIL mode '))
 
     def test_report_checks_residency_return_and_denial(self):
-        result = self.report([snapshot(), snapshot(124, 5, denials=1), snapshot(3, 5)], 1)
-        self.assertIn('tier-report FAIL private-req allocs used-mib return denied', result.stdout)
+        for mode in (1, 2):
+            with self.subTest(mode=mode):
+                result = self.report([snapshot(mode=mode), snapshot(124, 5, mode=mode, denials=1),
+                                      snapshot(3, 5, mode=mode)], 1, ['--expect-mode', str(mode)])
+                self.assertIn('tier-report FAIL private-req allocs used-mib return denied', result.stdout)
 
     def test_report_rejects_bad_samples(self):
         for line in (None, '', snapshot() * 2, snapshot().replace('mode=1', 'mode=1 mode=1'),
@@ -104,7 +124,8 @@ class WorkloadCLI(unittest.TestCase):
                 self.assertTrue(result.stdout.startswith('tier-report FAIL unreadable '))
 
     def test_report_usage_errors(self):
-        for options in (['--expect-bos'], ['--expect-bos', '4294967297'], ['--expect-bos', '0'],
+        for options in (['--expect-mode'], *(['--expect-mode', s] for s in BAD_MODES),
+                        ['--expect-bos'], ['--expect-bos', '4294967297'], ['--expect-bos', '0'],
                         ['--expect-mib', '0'], ['--expect-mib', '2MiB'], ['--slack-mib', '-1'], ['--dry-run', 'x']):
             with self.subTest(options=options):
                 result = self.report([snapshot()] * 3, 2, options=options)

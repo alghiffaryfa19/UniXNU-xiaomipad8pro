@@ -10,7 +10,7 @@ extern const double ft_histogram_upper_ms[FT_HISTOGRAM_BINS - 1];
 
 typedef struct {
     size_t unique, missing, duplicates, outside, intervals;
-    size_t non_single_period, off_grid;
+    size_t non_single_period, off_grid, stalls_gt_50_ms;
     uint64_t missed_vsync;
     double first_s, last_s, span_s, cadence_hz, window_hz;
     double p50_ms, p95_ms, p99_ms, max_ms;

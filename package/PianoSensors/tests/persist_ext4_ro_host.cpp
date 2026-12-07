@@ -6,10 +6,13 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <initializer_list>
 #include <map>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 using namespace persist_ext4;
@@ -35,15 +38,18 @@ constexpr char Text[] = "/sensors/registry/registry/nested/text.txt";
 constexpr char Sparse[] = "/sensors/registry/registry/nested/sparse.bin";
 constexpr char Empty[] = "/sensors/registry/registry/nested/empty";
 constexpr char Version[] = "/sensors/registry/sns_reg_version";
+constexpr char FileList[] = "/sensors/registry/parsed_file_list.csv";
 
 struct Fixture {
     static constexpr unsigned GroupBlocks = 128, GroupInodes = 32;
     static constexpr unsigned Root = 2, Sensors = 11, Registry = 12, Inner = 13, Nested = 14;
     static constexpr unsigned VersionInode = 15, EmptyInode = 16, SparseInode = 17, TextInode = 18, Other = 19;
+    static constexpr unsigned ListInode = 21;
     static constexpr unsigned JsonInode = 35; // group 1
     static constexpr unsigned LeftLeaf = 40, RightLeaf = 41;
     static constexpr unsigned FirstTable = 5, SecondTable = 135;
     static constexpr unsigned NestedBlock = 24, InnerBlock = 26;
+    static constexpr unsigned HtreeRoot = 23, HtreeNode = 25;
     unsigned blockSize, first, descSize, inodeSize;
     bool fileType;
     Bytes image;
@@ -63,31 +69,42 @@ struct Fixture {
         setSb(0x28, 4, GroupInodes);
         setSb(0x38, 2, 0xef53);
         setSb(0x3a, 2, 1);
-        setSb(0x4c, 4, legacy ? 0 : 1);
+        setSb(0x4c, 4, 1);
         setSb(0x58, 2, inodeSize);
         setSb(0x5c, 4, legacy ? 0 : 0x2c); // clean journal, xattrs, directory indexing
-        setSb(0x60, 4, (legacy ? 0 : 0x42) | (wide ? 0x280 : 0));
+        setSb(0x60, 4, (legacy ? 0x40 : 0x42) | (wide ? 0x280 : 0));
         setSb(0xfe, 2, descSize);
         put(image, group(0) + 8, 4, FirstTable);
         put(image, group(1) + 8, 4, SecondTable);
 
         directory(Root, 20, {{Sensors, "sensors", 2}, {Other, "direct.bin", 1}});
         directory(Sensors, 21, {{Registry, "registry", 2}});
-        directory(Registry, 22, {{Inner, "registry", 2}, {VersionInode, "sns_reg_version", 1}});
+        directory(Registry, 22, {{Inner, "registry", 2}, {VersionInode, "sns_reg_version", 1},
+                                 {ListInode, "parsed_file_list.csv", 1}});
         if (legacy) {
             directory(Inner, 23, {{Nested, "nested", 2}, {JsonInode, "sample.json", 1}});
         } else {
-            // An htree root and an interior node are skipped by linear enumeration.
             makeInode(Inner, 0x4000, 3 * blockSize, 0x81000);
             header(inodeMap(Inner), 2, 4, 0);
-            leaf(inodeMap(Inner), 0, 0, 1, 23);
-            leaf(inodeMap(Inner), 1, 1, 2, 25);
-            entries(23, {{Inner, ".", 2}, {Registry, "..", 2}});
-            entries(25, {{0, "", 0}});
+            leaf(inodeMap(Inner), 0, 0, 1, HtreeRoot);
+            leaf(inodeMap(Inner), 1, 1, 2, HtreeNode);
+            entries(HtreeRoot, {{Inner, ".", 2}, {Registry, "..", 2}});
+            entries(HtreeNode, {{0, "", 0}});
+            const size_t root = HtreeRoot * blockSize, node = HtreeNode * blockSize;
+            put(image, root + 28, 1, 1); // half MD4
+            put(image, root + 29, 1, 8); // root info length
+            put(image, root + 30, 1, 1); // interior level
+            put(image, root + 32, 2, (blockSize - 32) / 8);
+            put(image, root + 34, 2, 1);
+            put(image, root + 36, 4, 1); // logical block of the interior node
+            put(image, node + 8, 2, (blockSize - 8) / 8);
+            put(image, node + 10, 2, 1);
+            put(image, node + 12, 4, 2); // logical block of the leaf
             entries(InnerBlock, {{0, "deleted", 1}, {Nested, "nested", 2}, {JsonInode, "sample.json", 1}}, true);
         }
         directory(Nested, NestedBlock, {{TextInode, "text.txt", 1}, {SparseInode, "sparse.bin", 1}, {EmptyInode, "empty", 1}});
         regular(VersionInode, 31, Version, "1\n");
+        regular(ListInode, 30, FileList, "position,offset\n2,7\n");
         regular(JsonInode, 32, Json, "{\"gain\":7,\"offset\":-2}\n");
         regular(TextInode, 33, Text, "synthetic registry text\n");
         regular(EmptyInode, 0, Empty, "");
@@ -149,8 +166,17 @@ struct Fixture {
 
     void entries(unsigned disk, std::initializer_list<Entry> list, bool tail = false)
     {
-        size_t at = disk * blockSize;
+        const size_t at = disk * blockSize;
         const size_t end = at + blockSize - (tail ? 12 : 0);
+        dirents(at, end, list);
+        if (tail) {
+            put(image, end + 4, 2, 12);
+            put(image, end + 7, 1, 0xde);
+        }
+    }
+
+    void dirents(size_t at, size_t end, std::initializer_list<Entry> list)
+    {
         for (const Entry &e : list) {
             const size_t rec = &e == list.end() - 1 ? end - at : (8 + e.name.size() + 3) & ~size_t{3};
             CHECK(rec >= 8 + e.name.size() && at + rec <= end);
@@ -160,10 +186,6 @@ struct Fixture {
             put(image, at + 7, 1, fileType ? e.type : 0);
             std::copy(e.name.begin(), e.name.end(), image.begin() + at + 8);
             at += rec;
-        }
-        if (tail) {
-            put(image, end + 4, 2, 12);
-            put(image, end + 7, 1, 0xde);
         }
     }
 
@@ -304,6 +326,30 @@ static Equivalence verify(Reader &reader, const Bytes &pack)
     return verifyRegistry(reader, pack.data(), uint32_t(pack.size()));
 }
 
+static void checkSamePack(const Bytes &actual, const Bytes &expected)
+{
+    SspPack built, reference;
+    CHECK(openPack(actual.data(), uint32_t(actual.size()), built));
+    CHECK(openPack(expected.data(), uint32_t(expected.size()), reference));
+    CHECK(built.count == reference.count);
+    for (uint32_t i = 0; i < built.count; ++i) {
+        SspEntry a, e;
+        ssp_entry(&built, i, &a);
+        ssp_entry(&reference, i, &e);
+        CHECK(!std::strcmp(a.name, e.name) && a.flags == e.flags && a.size == e.size);
+        CHECK(std::equal(actual.begin() + a.offset, actual.begin() + a.offset + a.size, expected.begin() + e.offset));
+    }
+}
+
+static void checkRegistryPack(Reader &reader, const Bytes &base, const Bytes &expected)
+{
+    PackLayout layout;
+    CHECK(registryPack(reader, base.data(), uint32_t(base.size()), layout, nullptr) == Result::Ok);
+    Bytes combined(layout.bytes(), 0xda);
+    CHECK(registryPack(reader, base.data(), uint32_t(base.size()), layout, combined.data()) == Result::Ok);
+    checkSamePack(combined, expected);
+}
+
 static void extraction(Fixture f)
 {
     const Bytes original = f.image;
@@ -338,6 +384,7 @@ static void extraction(Fixture f)
     CHECK(lookup(reader, std::string(MaxPath + 1, '/'), node) == Result::Limit);
     CHECK(lookup(reader, "/" + std::string(MaxName + 1, 'a'), node) == Result::BadArgument);
     CHECK(verify(reader, makePack(f.files)) == Equivalence::Match);
+    checkRegistryPack(reader, makePack({}), makePack(f.files));
     CHECK(f.image == original);
 }
 
@@ -431,7 +478,8 @@ static void partitionBounds()
         {0x38, 2, 0xef52, Result::Corrupt}, {0x3a, 2, 0, Result::Unsupported},
         {0x3a, 2, 3, Result::Unsupported}, {0xe8, 4, 2, Result::Unsupported},
         {0x60, 4, 0x2c6, Result::Unsupported}, {0x64, 4, 0x10400, Result::Unsupported},
-        {0x60, 4, 0x2d2, Result::Unsupported}, {0x60, 4, 0x82c2, Result::Unsupported},
+        {0x60, 4, 0x2d2, Result::Unsupported}, {0x60, 4, 0x2, Result::Unsupported},
+        {0x4c, 4, 0, Result::Unsupported}, {0x64, 4, 0x10000, Result::Unsupported},
         {0x64, 4, 0x600, Result::Unsupported}, {0x4c, 4, 2, Result::Unsupported},
         {0x18, 4, UINT32_MAX, Result::Unsupported}, {0x14, 4, 0, Result::Corrupt},
         {0x1c, 4, 1, Result::Corrupt}, {0x20, 4, 0, Result::Corrupt},
@@ -501,7 +549,8 @@ static void corruptMetadata()
         {target + 0x14, 4, 1, Text, Result::Corrupt},
         {target, 2, 0xa1ff, Text, Result::Unsupported}, // symlink with misleading regular-file dirent
         {target, 2, 0x21ff, Text, Result::Unsupported},
-        {target + 0x20, 4, 0x10000000, Text, Result::Unsupported},
+        {target + 0x20, 4, 0x81000, Text, Result::Corrupt}, // directory index flag on a regular file
+        {target + 0x20, 4, 0x10000000, Text, Result::Corrupt},
         {target + 0x6c, 4, UINT32_MAX, Text, Result::Corrupt},
         {dir + 4, 2, 0, Text, Result::Corrupt},
         {dir + 4, 2, 10, Text, Result::Corrupt},
@@ -616,7 +665,7 @@ static void checksumMetadata(Fixture &f, bool storedSeed, bool legacyGdt = false
     uint32_t inodeSeed[Fixture::JsonInode + 1] = {};
     for (unsigned inode : {Fixture::Root, Fixture::Sensors, Fixture::Registry, Fixture::Inner, Fixture::Nested,
                            Fixture::VersionInode, Fixture::JsonInode, Fixture::TextInode, Fixture::EmptyInode, Fixture::SparseInode,
-                           Fixture::Other}) {
+                           Fixture::ListInode, Fixture::Other}) {
         const size_t at = f.inodeOffset(inode);
         Bytes id(8);
         put(id, 0, 4, inode);
@@ -655,12 +704,10 @@ static void checksumMetadata(Fixture &f, bool storedSeed, bool legacyGdt = false
         put(f.image, tail + 7, 1, 0xde);
         put(f.image, tail + 8, 4, checksum(inodeSeed[dir[0]], crc32c, f.image, at, bs - 12));
     }
-    for (unsigned disk : {23u, 25u}) {
-        const size_t at = disk * bs, count = disk == 23 ? 32 : 8;
-        if (disk == 23) put(f.image, at + 29, 1, 8);     // root info length
-        put(f.image, at + count, 2, (bs - count - 8) / 8);
-        put(f.image, at + count + 2, 2, 1);
-        uint32_t sum = checksum(inodeSeed[Fixture::Inner], crc32c, f.image, at, count + 8);
+    for (unsigned disk : {Fixture::HtreeRoot, Fixture::HtreeNode}) {
+        const size_t at = disk * bs, entries = disk == Fixture::HtreeRoot ? 32 : 8;
+        put(f.image, at + entries, 2, (bs - entries - 8) / 8);
+        uint32_t sum = checksum(inodeSeed[Fixture::Inner], crc32c, f.image, at, entries + 8);
         sum = checksum(sum, crc32c, f.image, at + bs - 8, 8);
         put(f.image, at + bs - 4, 4, sum);
     }
@@ -706,6 +753,166 @@ static void metadataChecksums()
     }
 }
 
+static void inlineData()
+{
+    Fixture f(0, true, 2);
+    f.setSb(0x60, 4, 0x82c2);
+    const auto makeInline = [&](unsigned number, unsigned mode, size_t length, size_t tailBytes) {
+        const size_t inode = f.inodeOffset(number), base = inode + 164;
+        const size_t value = inode + f.inodeSize - tailBytes;
+        std::fill_n(f.image.begin() + f.inodeMap(number), 60, 0);
+        f.makeInode(number, mode, length, 0x10000000);
+        put(f.image, inode + 0x80, 2, 32);
+        put(f.image, base - 4, 4, 0xea020000);
+        put(f.image, base, 1, 4);
+        put(f.image, base + 1, 1, 7);
+        put(f.image, base + 2, 2, tailBytes ? value - base : 0);
+        put(f.image, base + 8, 4, tailBytes);
+        put(f.image, base + 16, 4, 0x61746164);
+        return value;
+    };
+    const size_t text = f.inodeMap(Fixture::TextInode);
+    const size_t textTail = makeInline(Fixture::TextInode, 0x8000, 85, 28);
+    auto &file = f.files[Text];
+    file.resize(85);
+    for (size_t i = 0; i < file.size(); ++i) {
+        file[i] = uint8_t(i + 1);
+        f.image[i < 60 ? text + i : textTail + i - 60] = file[i];
+    }
+    makeInline(Fixture::VersionInode, 0x8000, f.files[Version].size(), 0);
+    std::copy(f.files[Version].begin(), f.files[Version].end(), f.image.begin() + f.inodeMap(Fixture::VersionInode));
+    makeInline(Fixture::EmptyInode, 0x8000, 0, 0);
+    const size_t dir = f.inodeMap(Fixture::Nested);
+    const size_t dirTail = makeInline(Fixture::Nested, 0x4000, 84, 24);
+    put(f.image, dir, 4, Fixture::Inner);
+    f.dirents(dir + 4, dir + 60, {{Fixture::TextInode, "text.txt", 1}, {Fixture::SparseInode, "sparse.bin", 1}});
+    f.dirents(dirTail, dirTail + 24, {{Fixture::EmptyInode, "empty", 1}});
+    extraction(f);
+    Fixture checksummed = f;
+    checksumMetadata(checksummed, false);
+    extraction(checksummed);
+
+    Reader reader;
+    Source src{f.image, f.image.size()};
+    Inode node;
+    uint8_t split[10];
+    CHECK(reader.open(&src, src.limit, Source::read) == Result::Ok);
+    CHECK(lookup(reader, Text, node) == Result::Ok);
+    Inode other;
+    CHECK(lookup(reader, Json, other) == Result::Ok); // evict inline inode block
+    CHECK(reader.read(node, 55, sizeof split, split) == Result::Ok);
+    CHECK(std::equal(split, split + sizeof split, file.begin() + 55));
+    CHECK(reader.read(node, 71, sizeof split, split) == Result::Ok);
+    CHECK(std::equal(split, split + sizeof split, file.begin() + 71));
+
+    const size_t inode = f.inodeOffset(Fixture::TextInode), attr = inode + 164;
+    struct Change { size_t at; unsigned width; uint64_t value; };
+    const Change bad[] = {
+        {inode + 4, 4, 89}, {inode + 0x20, 4, 0x10080000},
+        {inode + 0x80, 2, 0xffff}, {attr - 4, 4, 0}, {attr, 1, 255},
+        {attr + 1, 1, 1}, {attr + 2, 2, 16}, {attr + 2, 2, 0xfffc},
+        {attr + 2, 2, 65}, {attr + 4, 4, Fixture::TextInode}, {attr + 8, 4, UINT32_MAX},
+        {attr + 20, 4, 0x704}, {attr + 36, 4, 0x61746164}, // overwritten terminator / duplicate key tested below
+        {dir, 4, 0}, {dir + 4 + 4, 2, 60}, {dirTail + 4, 2, 28},
+    };
+    for (const Change &c : bad) {
+        Fixture broken = f;
+        put(broken.image, c.at, c.width, c.value);
+        if (c.at == attr + 36) put(broken.image, attr + 20, 4, 0x704);
+        Source source{broken.image, broken.image.size()};
+        CHECK(reader.open(&source, source.limit, Source::read) == Result::Ok);
+        CHECK(lookup(reader, Text, node) == Result::Corrupt);
+    }
+    checksummed.image[textTail] ^= 1;
+    Source damaged{checksummed.image, checksummed.image.size()};
+    CHECK(reader.open(&damaged, damaged.limit, Source::read) == Result::Ok);
+    CHECK(lookup(reader, Text, node) == Result::Corrupt);
+}
+
+static void registryPackFailures()
+{
+    Fixture f(0, true, 2);
+    const Bytes expected = makePack(f.files);
+    auto oldFiles = f.files;
+    oldFiles[Text] = literal("stale");
+    oldFiles["/sensors/registry/registry/obsolete"] = literal("removed");
+    const Bytes base = makePack(oldFiles);
+    Source source{f.image, f.image.size()};
+    Reader reader;
+    CHECK(reader.open(&source, source.limit, Source::read) == Result::Ok);
+    checkRegistryPack(reader, base, expected);
+
+    PackLayout layout;
+    CHECK(registryPack(reader, base.data(), uint32_t(base.size()), layout, nullptr) == Result::Ok);
+    Bytes output(layout.bytes(), 0xda);
+    PackLayout smaller = layout;
+    --smaller.data;
+    CHECK(registryPack(reader, base.data(), uint32_t(base.size()), smaller, output.data()) == Result::Corrupt);
+    CHECK(output.back() == 0xda);
+    source.failAt = 33 * f.blockSize;
+    CHECK(registryPack(reader, base.data(), uint32_t(base.size()), layout, output.data()) == Result::Io);
+    source.failAt = UINT64_MAX;
+
+    const size_t emptyMap = f.inodeMap(Fixture::EmptyInode);
+    put(f.image, emptyMap, 2, 0);
+    CHECK(reader.open(&source, source.limit, Source::read) == Result::Ok);
+    CHECK(registryPack(reader, base.data(), uint32_t(base.size()), layout, output.data()) == Result::Corrupt);
+    put(f.image, emptyMap, 2, 0xf30a);
+
+    f.entries(Fixture::NestedBlock, {{Fixture::TextInode, "text.txt", 1}, {Fixture::TextInode, "text.txt", 1}});
+    CHECK(reader.open(&source, source.limit, Source::read) == Result::Ok);
+    CHECK(registryPack(reader, base.data(), uint32_t(base.size()), layout, nullptr) == Result::Ok);
+    output.resize(layout.bytes());
+    CHECK(registryPack(reader, base.data(), uint32_t(base.size()), layout, output.data()) == Result::Corrupt);
+    f.entries(Fixture::NestedBlock, {{Fixture::TextInode, "text.txt", 1}});
+    put(f.image, f.inodeOffset(Fixture::TextInode) + 4, 4, SL_MAX_BYTES);
+    CHECK(reader.open(&source, source.limit, Source::read) == Result::Ok);
+    CHECK(registryPack(reader, base.data(), uint32_t(base.size()), layout, nullptr) == Result::Limit);
+}
+
+static void htreeDirectories()
+{
+    const Fixture good;
+    const size_t root = Fixture::HtreeRoot * good.blockSize;
+    const size_t node = Fixture::HtreeNode * good.blockSize;
+    struct Change { size_t at; unsigned width; unsigned value; Result status = Result::Corrupt; };
+    const Change cases[] = {
+        {root, 4, Fixture::Root},        // invalid self inode
+        {root + 29, 1, 12},              // invalid root info length
+        {root + 30, 1, 2, Result::Unsupported},
+        {root + 32, 2, 0xffff},          // oversized index limit
+        {root + 34, 2, 0},               // empty index
+        {root + 36, 4, 0},               // root self-reference
+        {root + 36, 4, 3},               // outside the directory
+        {root + 30, 1, 0},               // leaf remains unreferenced
+        {node + 6, 1, 1},                // invalid fake dirent
+        {node + 12, 4, 1},               // interior self-reference
+        {node + 12, 4, 0},               // interior-to-root cycle
+    };
+    Reader reader;
+    Inode found;
+    for (const auto &bad : cases) {
+        Fixture f = good;
+        put(f.image, bad.at, bad.width, bad.value);
+        Source src{f.image, f.image.size()};
+        CHECK(reader.open(&src, src.limit, Source::read) == Result::Ok);
+        CHECK(lookup(reader, Json, found) == bad.status);
+    }
+
+    // A root-only index orders its leaves by hash, independent of their logical order.
+    Fixture f = good;
+    put(f.image, root + 30, 1, 0);
+    put(f.image, root + 34, 2, 2);
+    put(f.image, root + 36, 4, 2);
+    put(f.image, root + 40, 4, 0x2468);
+    put(f.image, root + 44, 4, 1);
+    extraction(f);
+    put(f.image, root + 44, 4, 2); // duplicate leaf reference
+    Source src{f.image, f.image.size()};
+    CHECK(reader.open(&src, src.limit, Source::read) == Result::Ok);
+    CHECK(lookup(reader, Json, found) == Result::Corrupt);
+}
+
 static void pathAndDirectoryLimits()
 {
     Fixture f;
@@ -731,6 +938,23 @@ static void pathAndDirectoryLimits()
     src.limit = f.image.size();
     CHECK(reader.open(&src, src.limit, Source::read) == Result::Ok);
     CHECK(lookup(reader, "/d", node) == Result::Limit);
+}
+
+static void reopenInvalidatesInodes()
+{
+    const Fixture f;
+    Source src{f.image, f.image.size()};
+    Reader reader;
+    Inode file, directory;
+    CHECK(reader.open(&src, src.limit, Source::read) == Result::Ok);
+    CHECK(lookup(reader, Json, file) == Result::Ok);
+    CHECK(lookup(reader, "/sensors/registry", directory) == Result::Ok);
+    CHECK(reader.open(&src, src.limit, Source::read) == Result::Ok);
+    uint8_t byte;
+    uint64_t cursor = 0;
+    DirEntry entry;
+    CHECK(reader.read(file, 0, 1, &byte) == Result::BadArgument);
+    CHECK(reader.next(directory, cursor, entry) == Result::BadArgument);
 }
 
 static void equivalenceFailures()
@@ -798,7 +1022,8 @@ static void mutate()
         {1024, 1024}, {f.group(0), 128}, {f.inodeOffset(2), 128},
         {f.inodeOffset(Fixture::SparseInode), 128}, {Fixture::LeftLeaf * f.blockSize, 64},
         {Fixture::RightLeaf * f.blockSize, 32}, {Fixture::NestedBlock * f.blockSize, f.blockSize},
-        {Fixture::InnerBlock * f.blockSize, f.blockSize}
+        {Fixture::InnerBlock * f.blockSize, f.blockSize}, {Fixture::HtreeRoot * f.blockSize, 48},
+        {Fixture::HtreeNode * f.blockSize, 24}
     };
     for (unsigned trial = 0; trial < 2400; ++trial) {
         const auto &range = regions[trial % (sizeof regions / sizeof *regions)];
@@ -820,8 +1045,52 @@ static void mutate()
     }
 }
 
-int main()
+static void writeFixtureTree(const Fixture &f, const std::filesystem::path &root)
 {
+    for (const auto &file : f.files) {
+        const auto path = root / std::filesystem::path(file.first).relative_path();
+        std::filesystem::create_directories(path.parent_path());
+        std::ofstream output(path, std::ios::binary);
+        if (!file.second.empty())
+            output.write(reinterpret_cast<const char *>(file.second.data()), file.second.size());
+        output.close();
+        CHECK(output);
+    }
+}
+
+static Bytes readFixtureFile(const char *path, uint64_t limit)
+{
+    std::ifstream input(path, std::ios::binary | std::ios::ate);
+    const auto size = input.tellg();
+    CHECK(size > 0 && uint64_t(size) <= limit);
+    Bytes bytes(static_cast<size_t>(size));
+    input.seekg(0);
+    CHECK(input.read(reinterpret_cast<char *>(bytes.data()), size));
+    return bytes;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc == 3 && std::string_view(argv[1]) == "--fixture-tree") {
+        writeFixtureTree(Fixture(2, true, 2), argv[2]);
+        std::puts("PASS generated the synthetic S6 registry tree");
+        return 0;
+    }
+    if ((argc == 4 || argc == 5) && std::string_view(argv[1]) == "--verify-pack") {
+        const Bytes pack = readFixtureFile(argv[2], SL_MAX_BYTES);
+        const Bytes base = readFixtureFile(argv[3], SL_MAX_BYTES);
+        Fixture fixture(2, true, 2);
+        checksumMetadata(fixture, true);
+        const Bytes image = argc == 5 ? readFixtureFile(argv[4], 64u << 20) : std::move(fixture.image);
+        Source source{image, image.size()};
+        Reader reader;
+        CHECK(reader.open(&source, source.limit, Source::read) == Result::Ok);
+        CHECK(verify(reader, pack) == Equivalence::Match);
+        checkRegistryPack(reader, base, pack);
+        std::puts("PASS synthetic ext4 preload matches all parsed entries and bytes of the production-tool pack");
+        return 0;
+    }
+    CHECK(argc == 1);
     for (unsigned shift = 0; shift <= 2; ++shift) {
         extraction(Fixture(shift, false, 0));
         extraction(Fixture(shift, true, 1));
@@ -833,8 +1102,12 @@ int main()
     partitionBounds();
     corruptMetadata();
     metadataChecksums();
+    inlineData();
+    htreeDirectories();
     pathAndDirectoryLimits();
+    reopenInvalidatesInodes();
     equivalenceFailures();
+    registryPackFailures();
     mutate();
     std::puts("PASS persist ext4 reader and registry pack equivalence (synthetic images)");
 }

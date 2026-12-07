@@ -29,18 +29,18 @@ void scratch_classes(const uint64_t *staging_bytes, size_t n, unsigned *new_bos,
 // The verdict of a before / during / after triple. Returns a bit mask of failures (0 = pass):
 enum {
     TIER_FAIL_UNREADABLE = 1 << 0,  // a line did not parse
-    TIER_FAIL_MODE = 1 << 1,        // mode 1 / ready required for each sample
+    TIER_FAIL_MODE = 1 << 1,        // expected mode (1 or 2) / ready required for each sample
     TIER_FAIL_PRIVATE_REQ = 1 << 2, // private-req rose by fewer than expected_bos
     TIER_FAIL_ALLOCS = 1 << 3,      // allocs rose by fewer than expected_bos
     TIER_FAIL_USED = 1 << 4,        // used-mib rose by less than expected_mib
     TIER_FAIL_RETURN = 1 << 5,      // after exit used-mib is more than slack_mib above the before line
     TIER_FAIL_DENIED = 1 << 6,      // tier-cpu-map-denied or tier-import-denied rose
 };
-unsigned tier_snapshot_failure(const tier_line *sample);
-unsigned tier_live_verdict(const tier_line *before, const tier_line *during, unsigned expected_bos,
+unsigned tier_snapshot_failure(const tier_line *sample, unsigned expected_mode);
+unsigned tier_live_verdict(const tier_line *before, const tier_line *during, unsigned expected_mode, unsigned expected_bos,
                            uint64_t expected_mib);
-unsigned tier_verdict(const tier_line *before, const tier_line *during, const tier_line *after, unsigned expected_bos,
-                      uint64_t expected_mib, uint64_t slack_mib);
+unsigned tier_verdict(const tier_line *before, const tier_line *during, const tier_line *after, unsigned expected_mode,
+                      unsigned expected_bos, uint64_t expected_mib, uint64_t slack_mib);
 
 // Nearest-rank percentile of n sorted doubles (p in 0..100); 0 for n == 0.
 double percentile_sorted(const double *v, size_t n, double p);

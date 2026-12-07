@@ -5,7 +5,7 @@
 #   test-uva47-walk      a model of the pmap's table builder against an independent ARMv8 4 KiB walker at T0SZ 17;
 #   the patch            patches/k27/0075 adds pmap_uva47_policy.h byte for byte as osfmk/arm/pmap/pmap_uva47_policy.h, leaves the
 #                        kernel pmap's attribute and pmap_pt_attr_4k alone, and the k27 source it applies to still has the constants
-#                        the tests assume (UVA47_XNU, default the clone's out/k273/k27-tree/out/k27/xnu; skipped when absent).
+#                        the tests assume (UVA47_XNU or the source next to K27_RECIPE_DIR).
 # The built kernel is checked by tooling/k27/check-uva47-kc.py.
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
@@ -41,8 +41,8 @@ for n in need:
         raise SystemExit('test-uva47: the patch adds no line with %r' % n)
 print('test-uva47: the patch keeps the kernel attribute native and adds the %d expected pieces' % len(need))
 EOF
-X=${UVA47_XNU:-$D/out/k273/k27-tree/out/k27/xnu}
-if [ -d "$X/osfmk" ]; then
+X=${UVA47_XNU:-${K27_RECIPE_DIR:+$K27_RECIPE_DIR/../../xnu}}
+if [ -n "$X" ] && [ -d "$X/osfmk" ]; then
   python3 - "$X" <<'EOF'
 import sys, re
 x = sys.argv[1]
@@ -70,6 +70,6 @@ if not re.search(r'#define T0SZ_HW 17ULL', pr) or not re.search(r'#define T0SZ_B
 print('test-uva47: %s has the %d constants the tests assume, T0SZ_HW 17 and T0SZ_BOOT 25' % (x, len(want)))
 EOF
 else
-  echo "test-uva47: no k27 source at $X: the constants check is skipped"
+  echo "test-uva47: no XNU source provided: the constants check is skipped"
 fi
 echo "test-uva47: PASS"

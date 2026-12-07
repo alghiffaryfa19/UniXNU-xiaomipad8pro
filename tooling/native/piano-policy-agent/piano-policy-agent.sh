@@ -2,10 +2,8 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # piano-policy-agent: the userland half of PianoPolicy (docs/policy.md section 4), for the native macOS on piano. Three things the
 # kernel cannot see or do on its own:
-#   1. macOS Low Power Mode lives in userland only: powerd keeps it as the notify name com.apple.system.lowpowermode (state 0/1)
-#      and sends nothing to the kernel. Each change is written to the kernel: sysctl machdep.piano_policy_lpm=<0|1>. The same for
-#      High Power Mode (Energy Mode's third option, docs/policy.md section 12; offered once the AppleSMC stand-in runs,
-#      piano-smc=1): com.apple.system.highpowermode -> sysctl machdep.piano_policy_hpm=<0|1>.
+#   1. powerd keeps the active Energy Mode in com.apple.system.lowpowermode and com.apple.system.highpowermode (0/1). The agent
+#      mirrors both flags into machdep.piano_policy_energy in one write (docs/policy.md section 12).
 #   2. No kernel call puts the display to sleep (k27 has no display wrangler: WindowServer owns display power). When the cover is
 #      closed and closing does not sleep (PianoPolicy: on external power, or no system sleep), IOPMrootDomain says so
 #      (AppleClamshellState Yes, AppleClamshellCausesSleep No) and powerd posts com.apple.system.powermanagement.clamshellstate:
@@ -21,8 +19,8 @@
 #      report after a transition) goes to broken.tsv: restored and left alone. The file slim/off is the kill switch (all undone,
 #      nothing applied). Test-only entries come from slim/test-pause, read only while that file exists (the flag).
 #      State, actions and failures: /private/var/db/piano-userland/slim/ (state, log, applied, fail.tsv, broken.tsv).
-# Event driven: one notifyutil process waits on the names (no polling); a delayed Save or a crash check is one sleeping child that
-# posts com.unixnu.piano.slim.tick. Stock tools only (notifyutil, sysctl, ioreg, pmset, launchctl, taskpolicy, logger). Runs as
+# Event driven: one notifyutil listener, one timer for a delayed Save or crash check, and one backoff timer after a failed power
+# reconciliation. Stock tools only (notifyutil, sysctl, ioreg, pmset, launchctl, taskpolicy, logger). Runs as
 # root. Lines go to the system log under piano-policy-agent (log show --predicate 'process == "logger"') and to slim/log.
 #
 # Installed by the userland pipeline (configs/userland.toml, tooling/userland/stage.py, docs/userland.md) as
@@ -40,6 +38,14 @@ LID=com.apple.system.powermanagement.clamshellstate
 SRC=com.apple.system.powersources.source
 SESSION=com.unixnu.piano.slim.session
 TICK=com.unixnu.piano.slim.tick
+ENERGY_SYNC=com.unixnu.piano.policy.energy.sync
+ENERGY_SYSCTL=machdep.piano_policy_energy
+energy_pending=1
+energy_warned=0
+power_pending=0
+lock_held=0
+notify_pid='' energy_timer='' slim_timer='' notify_dir=''
+retry_delay=5
 R=${PIANO_USERLAND_ROOT:-}
 PARENT=$R/private/var/db/piano-userland
 SLIM=$PARENT/slim
@@ -55,39 +61,72 @@ NEVER='com.apple.watchdogd com.apple.security.xprotectd com.apple.mobileactivati
 
 say() { logger -t piano-policy-agent "$*" 2>/dev/null; slog "$*"; }
 
-mode_value() {
-  local value
-  value=$(notifyutil -g "$1") || return 1
-  value=$(printf '%s\n' "$value" | awk -v key="$1" '$1 == key && NF == 2 {print $2}')
-  [ -n "$value" ] || return 1
-  case "$value" in 1) echo 1 ;; *) echo 0 ;; esac
+mode_snapshot() {
+  local values
+  values=$(notifyutil -g "$LPM" -g "$HPM" 2>/dev/null) || return 1
+  printf '%s\n' "$values" | awk -v lpm="$LPM" -v hpm="$HPM" '
+    $1 == lpm { lows++; if (NF == 2 && $2 ~ /^[01]$/) low=$2 }
+    $1 == hpm { highs++; if (NF == 2 && $2 ~ /^[01]$/) high=$2 }
+    END {
+      if (lows != 1 || highs != 1 || low == "" || high == "") exit 1
+      print low, high
+    }'
 }
 
 read_modes() {
-  lpmv=$(mode_value "$LPM") || lpmv=unknown
-  hpmv=$(mode_value "$HPM") || hpmv=unknown
-  [ "$lpmv" != unknown ] && [ "$hpmv" != unknown ]
+  local pair
+  lpmv=unknown hpmv=unknown
+  pair=$(mode_snapshot) || return 1
+  lpmv=${pair% *} hpmv=${pair#* }
 }
 
 write_mode() {   # suffix, label, value
+  local current
+  current=$(sysctl -n "machdep.piano_policy_$1" 2>/dev/null) || return 1
+  [ "$current" != "$3" ] || return 0
   if sysctl -w "machdep.piano_policy_$1=$3" > /dev/null 2>&1; then
     say "$2 $3: machdep.piano_policy_$1=$3"
   else
-    say "$2 $3: machdep.piano_policy_$1 unavailable"
+    return 1
+  fi
+}
+
+mirror_energy() {
+  local first pair lpmv hpmv flags current
+  first=$(mode_snapshot) && pair=$(mode_snapshot) && [ "$first" = "$pair" ] || return 1
+  lpmv=${pair% *} hpmv=${pair#* }
+  flags=$((lpmv + 2 * hpmv))
+  if current=$(LC_ALL=C sysctl -n "$ENERGY_SYSCTL" 2>&1); then
+    if [ "$current" != "$flags" ]; then
+      sysctl -w "$ENERGY_SYSCTL=$flags" > /dev/null 2>&1 || return 1
+      say "Energy Mode Low Power $lpmv High Power $hpmv ($ENERGY_SYSCTL=$flags)"
+    fi
+    return 0
+  fi
+  # Older kexts expose only the individual flags. Transient errors on the paired OID must preserve the atomic write path.
+  [ "$current" = "sysctl: unknown oid '$ENERGY_SYSCTL'" ] || return 1
+  # Apply the first write before allowing the second to change the effective mode.
+  if [ "$lpmv" = 1 ]; then
+    write_mode lpm "Low Power Mode" "$lpmv" && write_mode hpm "High Power Mode" "$hpmv"
+  else
+    write_mode hpm "High Power Mode" "$hpmv" && write_mode lpm "Low Power Mode" "$lpmv"
   fi
 }
 
 energy_modes() {
-  local lpmv hpmv
-  read_modes || { say "Energy Mode read failed: skipping sysctl writes"; return; }
-  # Either notification may arrive after both values changed. Low Power takes precedence during the two writes.
-  if [ "$lpmv" = 1 ]; then
-    write_mode lpm "Low Power Mode" "$lpmv"
-    write_mode hpm "High Power Mode" "$hpmv"
-  else
-    write_mode hpm "High Power Mode" "$hpmv"
-    write_mode lpm "Low Power Mode" "$lpmv"
+  energy_pending=1
+  if ! mirror_energy; then
+    sleep 0.1
+    if ! mirror_energy; then
+      if [ "$energy_warned" = 0 ]; then
+        say "Energy Mode sync pending: could not mirror powerd state"
+        energy_warned=1
+      fi
+      return 0
+    fi
   fi
+  energy_pending=0
+  energy_warned=0
 }
 
 lid() {
@@ -139,9 +178,10 @@ lock() {
     i=$((i + 1)); [ "$i" -lt 100 ] || return 1
     sleep 0.1
   done
-  echo $$ > "$SLIM/lock/pid"
+  lock_held=1
+  echo $$ > "$SLIM/lock/pid" || { unlock; return 1; }
 }
-unlock() { rm -rf "$SLIM/lock" && return "${1:-0}"; }
+unlock() { rm -rf "$SLIM/lock" || return 1; lock_held=0; return "${1:-0}"; }
 num() {
   local v
   case "$1" in ''|*[!0-9]*) return 1 ;; esac
@@ -181,15 +221,18 @@ store() {   # EVENT
   return 1
 }
 readpower() {   # lpmv, hpmv, srcv and want (normal, save, off)
-  local p
-  read_modes || slog "slim: Energy Mode read failed"
-  p=$(pmset -g ps 2>/dev/null | head -1)
+  local p pair
+  read_modes || :
+  p=$(LC_ALL=C pmset -g ps 2>/dev/null) || p=''
+  p=${p%%'
+'*}
   case "$p" in
     *"'Battery Power'"*) srcv=battery ;; *"'AC Power'"*) srcv=ac ;; *"'UPS Power'"*) srcv=ups ;; *) srcv=unknown ;;
   esac
   if [ -e "$SLIM/off" ]; then want=off
-  elif [ "$lpmv" = unknown ] || [ "$hpmv" = unknown ]; then want=unknown; return 1
+  elif [ "$lpmv" = unknown ] || ! pair=$(mode_snapshot) || [ "$pair" != "$lpmv $hpmv" ]; then want=unknown; return 1
   elif [ "$lpmv" = 1 ] || { [ "$srcv" = battery ] && [ "$hpmv" = 0 ]; }; then want=save
+  elif [ "$srcv" = unknown ] && [ "$hpmv" = 0 ]; then want=unknown; return 1
   else want=normal; fi
 }
 plist() { if [ "$1" = system ]; then echo "$R/System/Library/LaunchDaemons/$2.plist"; else echo "$R/System/Library/LaunchAgents/$2.plist"; fi; }
@@ -338,12 +381,28 @@ prune() {   # records whose action no longer holds are dropped: the job loaded a
   done < "$SLIM/applied" || return 1
   mv -f "$SLIM/applied.new" "$SLIM/applied"
 }
+stop_child() {
+  [ -n "$1" ] || return 0
+  # Completed timers can stay recorded until the next event. Check parentage before signaling a recorded PID.
+  if [ "${2:-}" = waiting ] || [ "$(ps -o ppid= -p "$1" 2>/dev/null | tr -d ' ')" = "$$" ]; then
+    kill "$1" 2>/dev/null || :
+  fi
+  wait "$1" 2>/dev/null || :
+}
+post_later() {   # DELAY NOTIFICATION (run in a child)
+  sleeper=''
+  trap 'stop_child "$sleeper" waiting; exit 0' HUP INT TERM
+  sleep "$1" & sleeper=$!
+  wait "$sleeper" || exit 1
+  exec notifyutil -p "$2"
+}
 schedule() {   # UPTIME: one tick then (a sleeping child posts it)
   local d
   [ "$due" = "$1" ] && return 0
   d=$(( $1 - $(up) )); [ "$d" -ge 1 ] || d=1
   due=$1
-  ( sleep "$d"; notifyutil -p "$TICK" ) < /dev/null > /dev/null 2>&1 &
+  stop_child "$slim_timer"
+  post_later "$d" "$TICK" < /dev/null > /dev/null 2>&1 & slim_timer=$!
 }
 max() { if [ "$1" -ge "$2" ]; then echo "$1"; else echo "$2"; fi; }
 slim() {   # EVENT
@@ -351,7 +410,13 @@ slim() {   # EVENT
   sdir || { say "slim: no state folder $SLIM: event $1 ignored"; return 0; }
   lock || { say "slim: $SLIM/lock held: event $1 ignored"; return 0; }
   load; seq=$((seq + 1))
-  readpower || { unlock; return; }
+  if ! readpower; then
+    if [ "$power_pending" = 0 ]; then slog "slim: power state read failed"; fi
+    power_pending=1
+    unlock
+    return
+  fi
+  power_pending=0
   now=$(up)
   crashcheck
   case "$want" in
@@ -404,6 +469,29 @@ slim_start() {   # every boot starts Normal; after a restart of this agent its o
   say "slim: start: Normal (gen $gen; class-C entries: $(printf '%s\n' "$PAUSE" | grep -c '[^[:space:]]'), test list $([ -f "$SLIM/test-pause" ] && echo on || echo off))"
 }
 
+queue_retry() {
+  if [ "$energy_pending" = 0 ] && [ "$power_pending" = 0 ]; then
+    stop_child "$energy_timer"
+    energy_timer=''
+    retry_delay=5
+  elif [ -z "$energy_timer" ]; then
+    post_later "$retry_delay" "$ENERGY_SYNC" < /dev/null > /dev/null 2>&1 & energy_timer=$!
+    retry_delay=$((retry_delay * 2))
+    [ "$retry_delay" -le 60 ] || retry_delay=60
+  fi
+}
+
+cleanup() {
+  stop_child "$notify_pid"
+  stop_child "$energy_timer"
+  stop_child "$slim_timer"
+  if [ "$lock_held" = 1 ]; then unlock; fi
+  if [ -n "$notify_dir" ]; then
+    rm -f "$notify_dir/events"
+    rmdir "$notify_dir"
+  fi
+}
+
 case "${1:-}" in
   '') ;;
   --status)
@@ -418,25 +506,40 @@ case "${1:-}" in
   --start) slim_start; exit $? ;;
   --event)
     case "${2:-}" in
-      lpm|hpm) energy_modes; slim "$2" ;; lid) lid; exit 0 ;; source|session|tick) slim "$2" ;;
+      lpm|hpm|source) energy_modes; slim "$2" ;; lid) lid; exit 0 ;; session|tick) slim "$2" ;;
       *) echo 'usage: piano-policy-agent --event lpm|hpm|lid|source|session|tick' >&2; exit 2 ;;
     esac
     exit $? ;;
   *) echo 'usage: piano-policy-agent [--status [N] | --restore | --start | --event NAME]' >&2; exit 2 ;;
 esac
 
-say "started (pid $$): Low Power Mode -> machdep.piano_policy_lpm; High Power Mode -> machdep.piano_policy_hpm; a cover closed without sleep -> display sleep; the power state of background services (slim)"
-energy_modes
+trap cleanup EXIT
+trap 'exit 0' HUP INT TERM
+say "started (pid $$): Energy Mode -> $ENERGY_SYSCTL; a cover closed without sleep -> display sleep; the power state of background services (slim)"
 slim_start || exit 1
-slim start
-notifyutil -w "$LPM" -w "$HPM" -w "$LID" -w "$SRC" -w "$SESSION" -w "$TICK" | while read -r key _; do
+# notifyutil processes these commands left to right. The initial sync comes after all subscriptions.
+notify_dir=$(mktemp -d "${TMPDIR:-/tmp}/piano-policy.XXXXXXXX") || exit 1
+mkfifo "$notify_dir/events" || exit 1
+notifyutil -w "$LPM" -w "$HPM" -w "$LID" -w "$SRC" -w "$SESSION" -w "$TICK" -w "$ENERGY_SYNC" -p "$ENERGY_SYNC" \
+  < /dev/null > "$notify_dir/events" & notify_pid=$!
+exec 3< "$notify_dir/events"
+rm -f "$notify_dir/events" && rmdir "$notify_dir" && notify_dir=''
+sync_event=start
+while read -r key _ <&3; do
   case "$key" in
+    "$ENERGY_SYNC")
+      stop_child "$energy_timer"
+      energy_timer=''
+      energy_modes
+      slim "$sync_event"
+      sync_event=retry ;;
     "$LPM") energy_modes; slim lpm ;;
     "$HPM") energy_modes; slim hpm ;;
     "$LID") lid ;;
-    "$SRC") slim source ;;
-    "$SESSION") slim session ;;
-    "$TICK") slim tick ;;
+    "$SRC") energy_modes; slim source ;;
+    "$SESSION") [ "$energy_pending" = 0 ] || energy_modes; slim session ;;
+    "$TICK") [ "$energy_pending" = 0 ] || energy_modes; slim tick ;;
   esac
+  queue_retry
 done
 say "notifyutil ended: exiting (launchd starts the agent again)"

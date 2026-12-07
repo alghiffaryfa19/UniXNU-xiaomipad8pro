@@ -6,6 +6,8 @@
 // what an absent function or a provider of another class gives: no function, and classes no object belongs to.
 #include <IOKit/IOService.h>
 #include <libkern/c++/OSSymbol.h>
+#include <mach/kmod.h>
+#include "SymbolBindings.h"
 
 class AppleARMIODevice : public IOService {
     OSDeclareDefaultStructors(AppleARMIODevice)
@@ -43,11 +45,19 @@ const OSSymbol *gAppleARMPEFindCoproviderKey;
 }
 
 namespace {
-struct Symbols {
-    Symbols()
-    {
-        gAppleARMFunctionCall = OSSymbol::withCStringNoCopy("AppleARMFunctionCall");
-        gAppleARMPEFindCoproviderKey = OSSymbol::withCStringNoCopy("AppleARMPEFindCoprovider");
-    }
-} gSymbols;   // OSKext::start runs the constructors before any kext that lists this one as a library starts
+const armplatformstandin::SymbolBinding<OSSymbol> kPlatformSymbols[] = {
+    {gAppleARMFunctionCall, "AppleARMFunctionCall"},
+    {gAppleARMPEFindCoproviderKey, "AppleARMPEFindCoprovider"},
+};
+}
+
+extern "C" kern_return_t native_kext_start(kmod_info_t *, void *)
+{
+    return armplatformstandin::bindSymbols(kPlatformSymbols) ? KERN_SUCCESS : KERN_RESOURCE_SHORTAGE;
+}
+
+extern "C" kern_return_t native_kext_stop(kmod_info_t *, void *)
+{
+    armplatformstandin::unbindSymbols(kPlatformSymbols);
+    return KERN_SUCCESS;
 }

@@ -31,14 +31,14 @@
 namespace {
 using namespace std::chrono_literals;
 constexpr unsigned kBlock = persist::kBlock, kSector = 512, kPages = 32;
-constexpr unsigned kStages = 4, kStagePages = 2, kStageBytes = kStagePages * kBlock;
-constexpr unsigned kReadStages = 0b0011, kWriteStages = 0b1100, kStageMask = kReadStages | kWriteStages;
+constexpr unsigned kStages = DirectAdmission::kDepth, kStageBytes = kDirectLargeStagePages * kBlock;
+constexpr unsigned kReadStages = 0x0f, kWriteStages = 0xf0, kStageMask = kReadStages | kWriteStages;
 constexpr unsigned kWindowBlocks = kPages + 2;  // header, one bitmap block, data
 constexpr uint64_t kEnd = UINT32_MAX, kFirst = kEnd - kWindowBlocks;
 constexpr uint64_t kPhys = 0x10000000;
-constexpr unsigned kDmaSize = kDmaBytes + kStages * kStageBytes;
+constexpr unsigned kStageBase = (kDmaBytes + 16383) & ~16383U, kDmaSize = kStageBase + kStages * kStageBytes;
 using Block = std::array<uint8_t, kBlock>;
-using Image = std::array<Block, kWindowBlocks + 2>;  // includes both neighboring partitions
+using Image = std::vector<Block>;  // includes both neighboring partitions
 
 template<class Predicate>
 void await(std::condition_variable &changed, std::unique_lock<std::mutex> &lock, Predicate ready)
@@ -62,7 +62,7 @@ struct {
   uintptr_t hc;
 } gHost;
 UfsRootDiagnostics gRootDiagnostic;
-alignas(kBlock) uint8_t cpu[kDmaSize];
+alignas(16384) uint8_t cpu[kDmaSize];
 alignas(kBlock) uint8_t device[kDmaSize];
 thread_local uint64_t ticks;
 
@@ -100,7 +100,7 @@ IOReturn recordTransport(IOReturn result, uint32_t ocs)
 uint64_t hostDmaAddress(const void *buffer)
 {
   const auto offset = reinterpret_cast<uintptr_t>(buffer) - reinterpret_cast<uintptr_t>(cpu);
-  return offset >= kDmaBytes && offset < kDmaSize ? kPhys + offset : 0;
+  return offset >= kStageBase && offset < kDmaSize ? kPhys + offset : 0;
 }
 void cacheCivac(const void *buffer, size_t bytes)
 {
@@ -125,15 +125,16 @@ bool gUfsIacrActive = false;
 #include "../../NativeUfs/RootCommands.h"
 #pragma clang diagnostic pop
 
-enum class Fault { None, Timeout, Fatal };
+enum class Fault { None, Timeout, Fatal, Reset };
 
 struct Controller {
   std::mutex lock;
   std::condition_variable changed;
-  Image durable{};
-  std::array<std::optional<Block>, kWindowBlocks + 2> cached{};
+  Image durable = Image(kWindowBlocks + 2);
+  std::vector<std::optional<Block>> cached;
   uint32_t doorbells = 0, interrupt = 0;
-  unsigned submissions = 0, syncs = 0, fuaWrites = 0, cachedWrites = 0;
+  unsigned submissions = 0, dataCommands = 0, syncs = 0, fuaWrites = 0, cachedWrites = 0;
+  int wrongTagEntry = -1;
   bool pauseData = false, pauseSync = false, syncWaiting = false;
   Fault fault = Fault::None;
 
@@ -142,9 +143,10 @@ struct Controller {
   void boot() {
     memset(cpu, 0, sizeof(cpu));
     memset(device, 0, sizeof(device));
-    cached = {};
-    doorbells = interrupt = submissions = syncs = fuaWrites = cachedWrites = 0;
+    cached.assign(durable.size(), std::nullopt);
+    doorbells = interrupt = submissions = dataCommands = syncs = fuaWrites = cachedWrites = 0;
     pauseData = pauseSync = syncWaiting = false;
+    wrongTagEntry = -1;
     fault = Fault::None;
     gHost = {cpu, kPhys, true, false, 0};
     gStoreOpen = gLogOpen = false;
@@ -152,8 +154,12 @@ struct Controller {
     gSlotsBusy = gSlotsPeak = 0;
     gSlotWaitHead = gSlotWaitTail = nullptr;
     hostSlotGeometryRegionA(kStages + 1);
-    hostSlotsInit(kStages + 1, &slotLock);  // four data slots plus the reserved panic slot
+    hostSlotsInit(kStages + 1, &slotLock);  // eight data slots plus the reserved panic slot
   }
+
+  unsigned windowBlocks() const { return static_cast<unsigned>(durable.size() - 2); }
+  unsigned pages() const { return windowBlocks() - 2; }
+  uint64_t first() const { return kEnd - windowBlocks(); }
 
   uint8_t *command(unsigned entry) {
     assert(entry % 2 == 0 && entry / 2 < kStages);
@@ -161,13 +167,23 @@ struct Controller {
   }
 
   uint8_t *dmaBuffer(const uint8_t *cmd, uint32_t bytes) {
-    const auto *table = cmd + kPrdtOffset;
-    uint32_t prd[4];
-    memcpy(prd, table, sizeof(prd));
-    const uint64_t address = uint64_t(prd[1]) << 32 | prd[0];
-    assert(bytes && prd[3] == bytes - 1 && address >= kPhys && address - kPhys < sizeof(device));
-    assert(bytes <= sizeof(device) - (address - kPhys));
-    return device + (address - kPhys);
+    uint32_t geometry;
+    memcpy(&geometry, device + cmd[3] * 32 + 28, sizeof(geometry));
+    const unsigned entries = geometry & 0xffff;
+    assert((geometry >> 16) == kPrdtOffset / 4 && entries && entries <= kMaxPrds);
+    assert(bytes && bytes == loadBe32(cmd + 12));
+    uint64_t base = 0;
+    uint32_t total = 0;
+    for (unsigned i = 0; i < entries; ++i) {
+      uint32_t prd[4];
+      memcpy(prd, cmd + kPrdtOffset + i * sizeof(prd), sizeof(prd));
+      const uint64_t address = uint64_t(prd[1]) << 32 | prd[0];
+      if (!i) base = address;
+      assert(address == base + total && !prd[2] && prd[3] < kPrdMax);
+      total += prd[3] + 1;
+    }
+    assert(total == bytes && base >= kPhys && base - kPhys <= sizeof(device) && bytes <= sizeof(device) - (base - kPhys));
+    return device + (base - kPhys);
   }
 
   void complete(unsigned entry, uint8_t *cmd) {
@@ -183,17 +199,18 @@ struct Controller {
         cached[i].reset();
       }
     } else {
-      const uint64_t first = loadBe32(cdb + 2);
+      const uint64_t lba = loadBe32(cdb + 2);
       const unsigned count = unsigned(cdb[7]) << 8 | cdb[8];
       // Independent CDB check. The outer blocks model adjacent Android data.
-      assert(count > 0 && first >= kFirst && first + count <= kEnd);
+      assert(count > 0 && lba >= first() && lba + count <= kEnd);
+      if (lba >= first() + 2) ++dataCommands;
       auto *data = dmaBuffer(cmd, count * kBlock);
       const bool fua = cdb[1] & 8;
       if (cdb[0] == 0x2a) {
         if (fua) ++fuaWrites; else ++cachedWrites;
       } else assert(cdb[0] == 0x28);
       for (unsigned i = 0; i < count; ++i) {
-        const auto block = first - kFirst + 1 + i;
+        const auto block = lba - first() + 1 + i;
         if (cdb[0] == 0x28) {
           const auto &source = cached[block] ? *cached[block] : durable[block];
           memcpy(data + i * kBlock, source.data(), kBlock);
@@ -211,7 +228,7 @@ struct Controller {
     memset(rsp, 0, 512);
     rsp[0] = 0x21;
     rsp[2] = cmd[2];
-    rsp[3] = cmd[3];
+    rsp[3] = cmd[3] + (int(entry) == wrongTagEntry);
     doorbells &= ~(1U << entry);
   }
 } controller;
@@ -242,9 +259,9 @@ void hostWrite(unsigned reg, uint32_t value)
   await(hc.changed, held, [&] { return !(sync ? hc.pauseSync : hc.pauseData); });
   if (sync) hc.syncWaiting = false;
   if (hc.fault == Fault::None) hc.complete(entry, cmd);
-  // Keep the doorbell set and OCS invalid in both cases. Only the timed-out
-  // thread's clock advances, so another slot cannot inherit its deadline.
-  else if (hc.fault == Fault::Timeout) IODelay(2'000'000);
+  // Timeout and reset leave OCS invalid. A reset clears the doorbells without
+  // supplying a response, which must never become a completion or allow reuse.
+  else if (hc.fault == Fault::Timeout || hc.fault == Fault::Reset) IODelay(2'000'000);
   else hc.interrupt |= 0x20000;
 }
 
@@ -294,16 +311,16 @@ struct Store {
   bool writeRequest = false, writeBack = false, live = false;
 
   bool read(uint64_t first, uint32_t count, void *data) {
-    assert(first < kWindowBlocks && count && count <= kWindowBlocks - first);
-    const bool ok = hostRead4k(0, kFirst + first, count, data, &live, !writeRequest) == kIOReturnSuccess;
+    assert(first < controller.windowBlocks() && count && count <= controller.windowBlocks() - first);
+    const bool ok = hostRead4k(0, controller.first() + first, count, data, &live, !writeRequest) == kIOReturnSuccess;
     if (!ok && (writeRequest || writeBack)) state.fail();
     return ok;
   }
   bool put(uint64_t first, uint32_t count, const void *data, bool fua) {
-    assert(first < kWindowBlocks && count && count <= kWindowBlocks - first);
+    assert(first < controller.windowBlocks() && count && count <= controller.windowBlocks() - first);
     if (state.failed()) return false;
     if (!fua) state.markCached();
-    const bool ok = hostWrite4k(0, kFirst + first, count, data, fua, &live) == kIOReturnSuccess;
+    const bool ok = hostWrite4k(0, controller.first() + first, count, data, fua, &live) == kIOReturnSuccess;
     if (!ok) state.fail();
     return ok;
   }
@@ -322,22 +339,24 @@ struct Disk {
   Queue queue;
   DirectCommitQueue commits;
   DirectWriteState state;
-  SeedDisk seed{kPages * kBlock};
+  SeedDisk seed{controller.pages() * kBlock};
   persist::Overlay overlay;
   Block bitmap{};
   const bool writeBack;
+  const unsigned stagePages;
   unsigned clock = 0, submitted = 0, retired = 0, completed = 0, noRecord = 0;
   unsigned barriers = 0, fenceWaiters = 0;
   std::atomic<unsigned> syncReturns{0};
   bool ending = false;
   std::vector<std::jthread> workers;
 
-  explicit Disk(persist::Open expected, bool cache = false, bool queued = true) : writeBack(cache) {
-    assert(hostStoreOpen(kFirst, kWindowBlocks));
+  explicit Disk(persist::Open expected, bool cache = false, bool queued = true, unsigned pagesPerStage = 2)
+    : writeBack(cache), stagePages(pagesPerStage) {
+    assert(hostStoreOpen(controller.first(), controller.windowBlocks()));
     const uint8_t digest[32] = {0x65};
-    assert(kWindowBlocks == persist::windowBlocks(kPages));
+    assert(controller.windowBlocks() == persist::windowBlocks(controller.pages()));
     Store store{state};
-    assert(overlay.open(store, kPages, digest, false, bitmap.data(), false, 0, kFirst) == expected);
+    assert(overlay.open(store, controller.pages(), digest, false, bitmap.data(), false, 0, controller.first()) == expected);
     // data-store-concurrent=2 arms parallel I/O. The live switch opens it
     // after the initial single-gate mount.
     admission.configure(kStages, false);
@@ -401,7 +420,7 @@ struct Disk {
     assert(!admission.queued && !admission.inflight && !commits.pending && retired >= mustRetire);
     if (kind == Sync::Barrier) ++barriers;
     Store store{state};
-    const bool ok = !state.failed() && (!writeBack || state.flush(store));
+    const bool ok = writeBack ? state.fence(admission.held, [&] { return state.flush(store); }) : !state.failed();
     ++syncReturns;
     admission.endFence(env);
     return ok;
@@ -415,12 +434,12 @@ struct Disk {
     Store store{state, op.write, writeBack};
     uint64_t actual = 0;
     if (slot >= 0 && (!op.write || !state.failed())) {
-      auto *stage = cpu + kDmaBytes + slot * kStageBytes;
+      auto *stage = cpu + kStageBase + slot * kStageBytes;
       bool storeError = false;
       ConcurrentDirect<Env, Store> fua{overlay, commits, env, store, stage};
       CachedOverwrite<Store> cached{overlay, store};
       auto transfer = [&](auto &policy) {
-        return directDiskIOWithPolicy(seed, overlay, store, stage, kStagePages, op.write,
+        return directDiskIOWithPolicy(seed, overlay, store, stage, stagePages, op.write,
                                       op.offset, op.bytes.size(), op, &storeError, policy);
       };
       actual = writeBack && cached.eligible(request) ? transfer(cached) : transfer(fua);
@@ -495,7 +514,7 @@ void checkWindow()
   controller.boot();
   setNeighbors();
   assert(!hostStoreOpen(kFirst, 0));
-  assert(!hostStoreOpen(kFirst, kWindowBlocks + 1));  // 32-bit end wraps
+  assert(!hostStoreOpen(kFirst, kWindowBlocks + 2));  // past READ(10)'s inclusive last LBA
   assert(!hostStoreOpen(kFirst, UINT64_MAX));          // 64-bit end wraps
   assert(!hostStoreOpen(UINT64_MAX, 2));
   assert(hostStoreOpen(kFirst, kWindowBlocks));
@@ -534,11 +553,15 @@ std::vector<Operation> burst(unsigned round, unsigned records = kRecords)
 {
   std::vector<Operation> ops;
   ops.reserve(2 * records);
-  // Four disjoint, already-present ranges fill every stage and command slot.
+  // Eight disjoint, already-present ranges fill every stage and command slot.
   ops.emplace_back(false, 0, 2 * kBlock);
   ops.emplace_back(true, 8 * kBlock, 2 * kBlock, round * 4096 + 1);
   ops.emplace_back(false, 4 * kBlock, kBlock);
   ops.emplace_back(true, 12 * kBlock, kBlock, round * 4096 + 3);
+  ops.emplace_back(false, 2 * kBlock, kBlock);
+  ops.emplace_back(true, 10 * kBlock, kBlock, round * 4096 + 5);
+  ops.emplace_back(false, 6 * kBlock, kBlock);
+  ops.emplace_back(true, 14 * kBlock, kBlock, round * 4096 + 7);
   std::mt19937 random(0xa240 + round);
   for (unsigned i = ops.size(); i < 2 * records; ++i) {
     const unsigned sectors = 1 + random() % 16;
@@ -576,6 +599,7 @@ void releaseData(Fault fault = Fault::None)
 {
   std::lock_guard lock(controller.lock);
   controller.fault = fault;
+  if (fault == Fault::Reset) controller.doorbells = 0;
   controller.pauseData = false;
   controller.changed.notify_all();
 }
@@ -613,7 +637,7 @@ void checkDurable(const std::vector<uint8_t> &reference)
 
 std::vector<uint8_t> stress(bool writeBack)
 {
-  controller.durable = {};
+  controller.durable = Image(kWindowBlocks + 2);
   controller.boot();
   setNeighbors();
   Disk disk(persist::Open::Fresh, writeBack);
@@ -676,8 +700,8 @@ std::vector<uint8_t> stress(bool writeBack)
   } else {
     assert(!controller.cachedWrites && controller.syncs == setupSyncs);
   }
-  printf("PASS %u queued I/Os with four live slots, byte-exact reads and full/barrier drains (%s)\n",
-         2 * kRecords * kRounds, writeBack ? "opt-in write-back" : "default write-through");
+  printf("PASS %u queued I/Os with %u live slots, byte-exact reads and full/barrier drains (%s)\n",
+         2 * kRecords * kRounds, kStages, writeBack ? "opt-in write-back" : "default write-through");
   return reference;
 }
 
@@ -733,7 +757,8 @@ void checkFault(Fault fault, bool writeBack, const std::vector<uint8_t> &referen
     assert(gHost.poisoned && !gHost.ready && disk.state.failed() && disk.state.dirty() == writeBack);
     assert(disk.admission.quarantined == kStageMask && !disk.admission.modeChangeAllowed(true, true));
     assert(controller.submissions == commands && controller.durable == baseline);
-    assert(std::popcount(gOutstanding) == kStages && gOutstanding == controller.doorbells);
+    assert(std::popcount(gOutstanding) == kStages);
+    assert(controller.doorbells == (fault == Fault::Reset ? 0 : gOutstanding));
     for (const auto &op : ops) assert(op.callbacks == 1 && !op.actual);
     assert(!disk.synchronize(Sync::Full, accepted) && !disk.synchronize(Sync::Barrier, accepted));
 
@@ -741,11 +766,11 @@ void checkFault(Fault fault, bool writeBack, const std::vector<uint8_t> &referen
     // may reuse or clean/invalidate one of those stages.
     unsigned lateStages = 0, lateReads = 0;
     for (unsigned entry = 0; entry < 32; ++entry) {
-      if (!(controller.doorbells & (1U << entry))) continue;
+      if (!(gOutstanding & (1U << entry))) continue;
       const auto *cmd = controller.command(entry);
       const auto bytes = loadBe32(cmd + 12);
       auto *data = controller.dmaBuffer(cmd, bytes);
-      const auto offset = data - (device + kDmaBytes);
+      const auto offset = data - (device + kStageBase);
       assert(offset >= 0 && offset % kStageBytes == 0 && offset / kStageBytes < kStages);
       const auto stage = 1U << (offset / kStageBytes);
       assert(!(lateStages & stage));
@@ -755,12 +780,16 @@ void checkFault(Fault fault, bool writeBack, const std::vector<uint8_t> &referen
         memset(data, 0xde, bytes);
       } else {
         assert(cmd[16] == 0x2a);
-        const auto &op = ops[loadBe32(cmd + 18) == kFirst + persist::pageBlock(kPages, 8) ? 1 : 3];
-        assert(bytes == op.bytes.size() && std::equal(op.bytes.begin(), op.bytes.end(), data));
+        const auto lba = loadBe32(cmd + 18);
+        const auto op = std::find_if(ops.begin(), ops.begin() + kStages, [lba](const Operation &candidate) {
+          return candidate.write && lba == kFirst + persist::pageBlock(kPages, candidate.offset / kBlock);
+        });
+        assert(op != ops.begin() + kStages);
+        assert(bytes == op->bytes.size() && std::equal(op->bytes.begin(), op->bytes.end(), data));
       }
     }
     assert(lateStages == kStageMask && lateReads == kReadStages);
-    std::vector<uint8_t> lateImage(device + kDmaBytes, device + kDmaSize);
+    std::vector<uint8_t> lateImage(device + kStageBase, device + kDmaSize);
     std::vector<uint8_t> cpuImage(cpu + kDmaBytes, cpu + kDmaSize);
     auto more = burst(1);
     {
@@ -771,7 +800,7 @@ void checkFault(Fault fault, bool writeBack, const std::vector<uint8_t> &referen
     for (const auto &op : more) assert(op.callbacks == 1 && !op.actual);
     bool live = true;
     assert(hostWrite4k(0, kFirst, 1, more[1].bytes.data(), true, &live) != kIOReturnSuccess && !live);
-    assert(std::equal(lateImage.begin(), lateImage.end(), device + kDmaBytes));
+    assert(std::equal(lateImage.begin(), lateImage.end(), device + kStageBase));
     assert(std::equal(cpuImage.begin(), cpuImage.end(), cpu + kDmaBytes));
     assert(controller.submissions == commands && controller.durable == baseline);
   }
@@ -801,6 +830,38 @@ void checkFault(Fault fault, bool writeBack, const std::vector<uint8_t> &referen
   recovered.submit(restore);
   recovered.drain();
   assert(restore.callbacks == 1 && restore.actual == kBlock && controller.durable == baseline);
+}
+
+void checkAdjacentResponses(const std::vector<uint8_t> &reference)
+{
+  controller.boot();
+  controller.pauseData = true;
+  controller.wrongTagEntry = 0;
+  IOReturn results[kStages]{};
+  bool live[kStages]{};
+  std::vector<std::jthread> callers;
+  // Start each caller after the previous slot is rung, so the bad tag
+  // belongs to request zero and each neighbor has its own known data.
+  for (unsigned i = 0; i < kStages; ++i) {
+    callers.emplace_back([&, i] {
+      results[i] = hostRead4k(0, kFirst + persist::pageBlock(kPages, i), 1,
+                             cpu + kStageBase + i * kStageBytes, &live[i]);
+    });
+    std::unique_lock lock(controller.lock);
+    await(controller.changed, lock, [i] { return std::popcount(controller.doorbells) == int(i + 1); });
+  }
+  releaseData();
+  callers.clear();
+  assert(results[0] == kIOReturnIOError && gHost.poisoned && !gOutstanding);
+  for (unsigned i = 0; i < kStages; ++i) {
+    assert(!live[i]);
+    if (!i) continue;
+    assert(results[i] == kIOReturnSuccess);
+    const auto *stage = cpu + kStageBase + i * kStageBytes;
+    assert(std::equal(stage, stage + kBlock, reference.begin() + i * kBlock));
+  }
+  assert(controller.submissions == kStages);
+  checkDurable(reference);
 }
 
 void checkVolatileBoot()
@@ -847,6 +908,50 @@ void checkVolatileBoot()
   assert(!pool.inUse && !disk.resident && !disk.leaves);
   assert(!gStoreOpen && !controller.submissions && controller.durable == baseline);
 }
+
+void checkLargeRunsAtDepthEight()
+{
+  constexpr unsigned bytes = 4 * 1024 * 1024, pages = bytes / kBlock;
+  std::vector<Operation> writes;
+  for (unsigned i = 0; i < kStages; ++i) writes.emplace_back(true, i * bytes, bytes, i + 1);
+
+  for (unsigned stagePages : {kDirectStagePages, kDirectLargeStagePages}) {
+    const unsigned perRequest = pages / stagePages;
+    controller.durable = Image(persist::windowBlocks(kStages * pages) + 2);
+    setNeighbors();
+    controller.boot();
+    Disk disk(persist::Open::Fresh, false, false, stagePages);
+    auto run = [&](std::vector<Operation> &ops) {
+      const unsigned before = controller.dataCommands;
+      {
+        std::lock_guard lock(controller.lock);
+        controller.pauseData = true;
+      }
+      std::vector<std::jthread> callers;
+      for (auto &op : ops) {
+        op.callbacks = 0;
+        callers.emplace_back([&disk, &op] { disk.serveCaller(op); });
+      }
+      {
+        std::unique_lock lock(controller.lock);
+        await(controller.changed, lock, [] { return std::popcount(controller.doorbells) == kStages; });
+      }
+      releaseData();
+      callers.clear();
+      assert(disk.admission.peak == kStages && gSlotsPeak == kStages);
+      assert(controller.dataCommands - before == kStages * perRequest);
+      for (const auto &op : ops) assert(op.callbacks == 1 && op.actual == bytes);
+    };
+    run(writes);
+    std::vector<Operation> reads;
+    for (const auto &write : writes) reads.emplace_back(false, write.offset, bytes);
+    run(reads);
+    for (unsigned i = 0; i < kStages; ++i) assert(reads[i].bytes == writes[i].bytes);
+    assert(disk.overlay.present == kStages * pages);
+    checkNeighbors();
+  }
+  puts("PASS eight simultaneous 4 MiB reads and writes, byte exact, 256-to-32 data commands per batch");
+}
 }  // namespace
 
 int main()
@@ -856,6 +961,9 @@ int main()
   const auto reference = stress(true);
   checkFault(Fault::Timeout, true, reference);
   checkFault(Fault::Fatal, false, reference);
+  checkFault(Fault::Reset, true, reference);
+  checkAdjacentResponses(reference);
   checkVolatileBoot();
-  puts("PASS timeout/fatal DMA quarantine, fresh-boot recovery, partition edges and volatile budget");
+  puts("PASS timeout/fatal/reset DMA quarantine, fresh-boot recovery, partition edges and volatile budget");
+  checkLargeRunsAtDepthEight();
 }

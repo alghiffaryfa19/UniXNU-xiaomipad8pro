@@ -265,7 +265,7 @@ struct Apply {
 };
 // Stage all DSPPs before the CTL flush at the next frame start, then read back each DSPP.
 template <class Io>
-Apply applyPrograms(Io &io, const LivePath &p, const Program (&programs)[kDsppCount])
+Apply applyPrograms(Io &io, const LivePath &p, const Program (&programs)[kDsppCount], uint32_t timeoutUs = 60000)
 {
   Apply a;
   a.dspps = p.dspps;
@@ -294,7 +294,7 @@ Apply applyPrograms(Io &io, const LivePath &p, const Program (&programs)[kDsppCo
     return a;
   }
   wr(ctlReg(unsigned(p.ctl), kCtlFlush), kFlushDspp);
-  a.latchUs = waitFlush(io, unsigned(p.ctl), kFlushDspp, 60000);
+  a.latchUs = waitFlush(io, unsigned(p.ctl), kFlushDspp, timeoutUs);
   bool same = true;
   for (unsigned d = 0; d < kDsppCount; ++d) {
     if (!((a.dspps >> d) & 1u)) continue;
@@ -307,7 +307,7 @@ Apply applyPrograms(Io &io, const LivePath &p, const Program (&programs)[kDsppCo
       }
   }
   if (a.refused) a.why = "the store guard refused a store";
-  else if (a.latchUs < 0) a.why = "CTL_FLUSH bit 29 did not clear within 60 ms (are the engines running?)";
+  else if (a.latchUs < 0) a.why = "CTL_FLUSH bit 29 did not clear before its deadline (are the engines running?)";
   else if (!same) a.why = "a PCC word did not read back";
   else {
     a.ok = true;

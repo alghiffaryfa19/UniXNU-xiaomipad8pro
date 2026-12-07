@@ -455,10 +455,10 @@ IOReturn A830Smmu::programContext(unsigned cb,const ArmSmmu4KContextImage &image
         read32(off+A830_SMMU_CB_SCTLR,&seen.sctlr) || read32(off+A830_SMMU_CB_FSR,&got.fsr))
         return io(A830SmmuStepReadback,off);
     seen.ttbr1=uint64_t(hi_bits)<<32|lo_bits;
-    const uint32_t mismatch=(seen.cbar!=want.cbar)|(seen.cba2r!=want.cba2r)<<1|(seen.tcr!=want.tcr)<<2|
+    const uint32_t mismatch=uint32_t((seen.cbar!=want.cbar)|(seen.cba2r!=want.cba2r)<<1|(seen.tcr!=want.tcr)<<2|
         ((seen.tcr2&~(A830_SMMU_TCR2_TBI0|A830_SMMU_TCR2_TBI1))!=want.tcr2)<<3|(seen.mair0!=want.mair0)<<4|
         (seen.mair1!=want.mair1)<<5|(seen.ttbr0!=want.ttbr0)<<6|(seen.ttbr1!=want.ttbr1)<<7|
-        ((seen.sctlr|A830_SMMU_SCTLR_ASIDPNE)!=(want.sctlr|A830_SMMU_SCTLR_ASIDPNE))<<8;
+        ((seen.sctlr|A830_SMMU_SCTLR_ASIDPNE)!=(want.sctlr|A830_SMMU_SCTLR_ASIDPNE))<<8);
     got.sctlr=seen.sctlr;got.actlr=b->actlr_read;got.mismatch=mismatch;
     if(readback) {
         *readback=got;

@@ -36,10 +36,10 @@ Run object builds one at a time and only when the checkout is idle.
 ## 2. Native kext host tests and object builds
 
 For tests without kernel inputs, use the suite entry points in the [CI inventory](ci.md#host-test-inventory-2026-11-27).
-The object wrappers below also need the prepared 27.3 tree, its matching relinked kernel, and its matching collection
-base. Set `PIANO_K27_TREE` to the prepared clone, `K27_KERNEL` to the kernel printed by `prepare-k27-tree.sh`, and
-`KC_BASE` to the 27.3 `kc273-mac17j.bin`. Set `KC_BUILDER=k27/kc-build273-piano.py` for the trial links in the driver
-wrappers. Skip the object builds if those inputs are missing. [Kernel preparation](../tooling/k273/prepare-k27-tree.sh) · [Build reference](building.md#kernel-collection-and-staged-userland)
+Set `K27_KERNEL` to the path printed by `prepare-k27-tree.sh` and `K27_RECIPE_DIR` to its parent directory.
+Set `KC_BASE` to the verified mac17j input, `KC_LINE=k273` and `IOMFB_ABI_REFERENCE_KC` to the verified vma2 input.
+Use the native headers from the standalone build input contract.
+[Kernel preparation](../tooling/k273/prepare-k27-tree.sh) · [Build reference](building.md#kernel-collection-and-staged-userland)
 
 Run the wrappers in the default manifest's order. PianoDwc3's trial collection needs the PianoA830 objects. The list
 below covers all **27 native kexts**, including `PianoIR`. Objects go to `out/native-kexts/`, and the PianoDwc3 trial
@@ -70,7 +70,7 @@ check ran and reported `0 problem slots`.
 | DisplayPort PHY tables | `python3 tooling/dp/dp-phy-tables.py check data/dp` | Exit 0 on the table format and manifest checks. [DP provenance](../data/dp/README.md) |
 | Partition safety | `python3 tooling/persist/test-partition-safety.py` | Exit 0 on the GPT and installed-identity fixtures. |
 | Data store | `python3 tooling/persist/test-data-store.py` | Exit 0. Skip if the pinned UniXNU checkout supplying `unixnu.bootimg` is unavailable. |
-| Persistence replay | `python3 tooling/persist/test-persist.py` | Exit 0. Skip if the saved boot and partition-table fixtures are unavailable. [Local-input skips](../scripts/ci/self-tests.skip) |
+| Persistence replay | `python3 tooling/persist/test-persist.py` | Exit 0. The test generates boot and partition-table fixtures. |
 
 ## 4. Existing images and records
 

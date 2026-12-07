@@ -3,7 +3,7 @@
 // channels), Buttons.h's decoding and debounce, PowerKey.h (the power key held back for PianoPolicy, through the debounce at the
 // 10 ms rate, and its reset after a wake), and HidReports.h's buttons descriptor (parsed item by item: the bits it declares are
 // the bits the driver sends).
-//   c++ -std=c++20 -Wall -Wextra -Werror -I.. buttons_host.cpp -o /tmp/buttons_host && /tmp/buttons_host
+//   c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. buttons_host.cpp -o /tmp/buttons_host && /tmp/buttons_host
 #include "SpmiObserver.h"
 #include "Buttons.h"
 #include "HidReports.h"
@@ -14,8 +14,8 @@
 #include <vector>
 
 using namespace pianoinput;
-static int failures;
-#define CHECK(c) do { if (!(c)) { std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++failures; } } while (0)
+static int failures, checks;
+#define CHECK(c) do { ++checks; if (!(c)) { std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++failures; } } while (0)
 
 // The arbiter: PON (PPID 0x013) twice, at APID 4 owned by EE 3 and at APID 9 owned by EE 0; GPIO6 (PPID 0x18d) at APID 200.
 struct Arb {
@@ -169,6 +169,37 @@ static void testIndependentDebounce()
   CHECK(d.update(false, kKeysAll, 208) == 0);
 }
 
+static void testVolumeReadRecovery()
+{
+  constexpr uint64_t d = kDebounceMs;
+  for (const uint8_t key : {kKeyVolumeUp, kKeyVolumeDown}) {
+    const uint8_t readable = key == kKeyVolumeUp ? kKeyPower | kKeyVolumeDown : 0;
+    for (const bool resumed : {false, true}) {
+      Debounce filter;
+      if (resumed) filter.resetAfterSleep();
+      CHECK(filter.updateKeys(readable, 0, 0) == 0);
+      CHECK(filter.updateKeys(readable, 0, d) == 0);
+      CHECK(filter.update(true, key, 2 * d) == 0);
+      CHECK(filter.update(true, key, 3 * d) == 0);   // Held through startup or wake; no valid up yet.
+      CHECK(filter.update(true, 0, 4 * d) == 0);
+      CHECK(filter.update(true, 0, 5 * d) == 0);
+      CHECK(filter.update(true, key, 6 * d) == 0);
+      CHECK(filter.update(true, key, 7 * d) == key);
+      CHECK(filter.updateKeys(readable, key, 8 * d) == key);
+      CHECK(filter.updateKeys(readable, key, 9 * d - 1) == key);
+      CHECK(filter.updateKeys(readable, key, 9 * d) == 0);   // Release HID after a sustained outage.
+      CHECK(filter.update(true, key, 10 * d) == 0);
+      CHECK(filter.update(true, key, 11 * d) == 0);          // The same physical press cannot restart.
+      CHECK(filter.update(true, 0, 12 * d) == 0);
+      CHECK(filter.update(true, 0, 13 * d) == 0);
+      CHECK(filter.updateKeys(readable, 0, 14 * d) == 0);
+      CHECK(filter.updateKeys(readable, 0, 15 * d) == 0);
+      CHECK(filter.update(true, key, 16 * d) == 0);
+      CHECK(filter.update(true, key, 17 * d) == key);        // A previously released key stays armed.
+    }
+  }
+}
+
 // The adaptive poll loop (PollPlan + Debounce) over a press of `length` ms starting at `start`: whether it was reported, when
 // (ms after the press began), the samples in total, and the samples in the idle second before it.
 struct PressRun {
@@ -289,13 +320,13 @@ struct KeyRun {
   uint8_t sent = 0;
   bool policyThere = true, policyTakes = true;
   uint8_t mask = kKeysAll;
-  void sample(uint8_t raw, uint64_t t)
+  void sample(uint8_t raw, uint64_t t, uint8_t valid = kKeysAll)
   {
-    const uint8_t down = d.update(true, raw, t);
+    const uint8_t down = d.updateKeys(valid, raw, t);
     const bool power = down & kKeyPower;
     const bool hold = k.starts(power) && (mask & kKeyPower) && policyThere;
     uint32_t held = 0;
-    const PowerStep step = k.update(power, hold, t, &held);
+    const PowerStep step = k.update(power, hold, t, &held, (valid & kKeyPower) != 0);
     const uint8_t report = k.report(down, mask);
     if (step == PowerStep::ask) {
       asks.push_back({t, held});
@@ -316,6 +347,38 @@ struct KeyRun {
     for (uint64_t t = start; t < until; t += kPollMs) sample(uint8_t(other | (t >= from && t < from + length ? kKeyPower : 0)), t);
   }
 };
+
+static void testPowerHandoff()
+{
+  constexpr uint8_t ponKeys = kKeyPower | kKeyVolumeDown;
+  KeyRun r;
+  r.d.resetAfterSleep();
+  // A failed startup sample says nothing about the wake press.
+  r.sample(0, 0, 0);
+  r.sample(0, 10, ponKeys);
+  // The next distinct press starts before a normal 32 ms startup rearm.
+  for (unsigned t = 20; t <= 80; t += 10) r.sample(kKeyPower, t, ponKeys);
+  CHECK(r.k.holding());
+  for (unsigned t = 90; t <= 130; t += 10) r.sample(0, t, ponKeys);
+  CHECK(r.asks.size() == 1 && r.reports.empty());
+
+  for (unsigned t = 140; t <= 180; t += 10) r.sample(kKeyPower, t);
+  CHECK(r.k.holding());
+  // Losing PON can release HID state. The inferred release cannot request
+  // sleep, and the same held key cannot become a new press when reads return.
+  for (unsigned t = 190; t <= 250; t += 10) r.sample(0, t, kKeyVolumeUp);
+  for (unsigned t = 260; t <= 320; t += 10) r.sample(kKeyPower, t);
+  CHECK(!r.k.holding() && r.asks.size() == 1);
+  for (unsigned t = 330; t <= 370; t += 10) r.sample(0, t);
+  r.press(380, 100, 540, 0, 380);
+  CHECK(r.asks.size() == 2 && r.reports.empty());
+
+  KeyRun longKey;
+  longKey.press(100, 2000, 1750);
+  CHECK(longKey.k.reported() && longKey.k.longPresses() == 1);
+  for (unsigned t = 1750; t <= 1800; t += 10) longKey.sample(0, t, 0);
+  CHECK(!longKey.k.reported() && longKey.asks.empty() && longKey.reports.size() == 2 && longKey.reports.back().second == 0);
+}
 
 static void testPowerKey()
 {
@@ -683,15 +746,17 @@ int main()
   testDecode();
   testDebounce();
   testIndependentDebounce();
+  testVolumeReadRecovery();
   testAdaptivePolling();
   testPowerKey();
+  testPowerHandoff();
   testKeyBurstsAndResume();
   testKeySim();
   testDescriptor();
   if (failures) {
-    std::printf("buttons_host: %d failure(s)\n", failures);
+    std::printf("buttons_host: %d checks, %d failure(s)\n", checks, failures);
     return 1;
   }
-  std::printf("buttons_host: all passed\n");
+  std::printf("buttons_host: %d checks passed\n", checks);
   return 0;
 }

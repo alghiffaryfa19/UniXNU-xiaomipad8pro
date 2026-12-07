@@ -47,8 +47,6 @@ jobs:
       - uses: actions/checkout@v7
       - name: Every unixnu.lock pin (and submodule pin) fetches by its commit
         run: python3 scripts/fetch-pins.py --verify
-      - name: The k27 tree from upstream plus patches/k27-tree has the pinned tree id
-        run: bash tooling/k27/fetch-k27-tree.sh "$RUNNER_TEMP/k27-tree"
 
   self-tests:
     name: self-tests

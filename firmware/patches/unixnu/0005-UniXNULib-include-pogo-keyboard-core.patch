@@ -1,0 +1,12 @@
+diff --git a/package/UniXNUPkg/Library/UniXNULib/UniXNULib.inf b/package/UniXNUPkg/Library/UniXNULib/UniXNULib.inf
+--- a/package/UniXNUPkg/Library/UniXNULib/UniXNULib.inf
++++ b/package/UniXNUPkg/Library/UniXNULib/UniXNULib.inf
+@@ -29,6 +29,8 @@
+   Inject.c
+   Kext.c
+   Logo.c
++  PianoPicker/pogo_uefi_kb.c
++  PianoPicker/pogo_uefi_kb.h
+   Main.c
+   Menu.c
+   Slice.c

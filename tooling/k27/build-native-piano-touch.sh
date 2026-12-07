@@ -25,8 +25,8 @@
 # there. A missing one is left out (with a warning); one that is not the pinned file stops the build.
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
-. "$D/tooling/k27/k27-tree.sh"; K=$PIANO_K27_TREE
-HID=$K/out/x12377/inc-hid
+. "$D/tooling/k27/kext-inputs.sh" headers; K=$K27_KEXT_TREE
+HID=$K27_HEADER_ROOT/inc-hid
 P=$D/package/PianoTouch; O=$D/out/native-kexts/PianoTouch
 [ -f "$HID/IOKit/hid/IOHIDDevice.h" ] || { echo "Error: no IOKit/hid headers at $HID" >&2; exit 1; }
 mkdir -p "$O/host-tests" "$O/gen" "$O/firmware" "$D/out/k27/kext"
@@ -64,20 +64,19 @@ python3 "$P/tests/touch_irq_status_test.py" >&2
 python3 "$D/tooling/k27/gen-touch-calibration.py" --out "$O/host-tests/SyntheticCalibration.h" --name kSynthetic --invert-y none \
   "$P/tests/synthetic-calibration.json" 2> /dev/null
 "$D/package/common/tests/run.sh" >&2   # PianoIrq.h: the TLMM INTR_CFG encoding and the guards the frame loop uses
-"${CC:-cc}" -std=c11 -Wall -Wextra -Werror "$P/tests/geni_spi_host.c" "$P/GeniSpi.c" -o "$O/host-tests/geni_spi_host"
-"$O/host-tests/geni_spi_host" >&2 || { echo "Error: GeniSpi host tests failed" >&2; exit 1; }
-"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" -I "$D/package/PianoDwc3" -I "$O/host-tests" -I "$O/gen" \
+HOST=$O/host-tests
+HOST_FLAGS=(-O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer)
+"${CC:-cc}" -std=c11 "${HOST_FLAGS[@]}" -c "$P/GeniSpi.c" -o "$HOST/GeniSpi.o"
+"${CC:-cc}" -std=c11 "${HOST_FLAGS[@]}" "$P/tests/geni_spi_host.c" "$HOST/GeniSpi.o" -o "$HOST/geni_spi_host"
+"$HOST/geni_spi_host" >&2
+"${CXX:-c++}" -std=c++20 "${HOST_FLAGS[@]}" -I "$P" -I "$D/package/PianoDwc3" -I "$HOST" -I "$O/gen" \
   -DPIANO_TOUCH_SYNTHETIC_HEADER='"SyntheticCalibration.h"' -DPIANO_TOUCH_UNIT_HEADER='"PianoTouchCalibration.h"' \
-  "$P/tests/touch_host.cpp" -o "$O/host-tests/touch_host"
-"$O/host-tests/touch_host" ${STAGED[@]+"${STAGED[@]}"} >&2 || { echo "Error: PianoTouch host tests failed" >&2; exit 1; }
-# The multitouch path (piano-touch-mt=1) and the test-only injection: MtHid.h's descriptor, feature answers and frames, TouchMt.h's
-# routing through the tracker, TouchInject.h's scripts (tests/touch_mt_host.cpp).
-"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" "$P/tests/touch_mt_host.cpp" -o "$O/host-tests/touch_mt_host"
-"$O/host-tests/touch_mt_host" >&2 || { echo "Error: PianoTouch multitouch host tests failed" >&2; exit 1; }
-# The native touch screen (piano-touch-native=1|2): TouchScreenHid.h's descriptor against an independent parser and the SDK's usage
-# constants, TouchNative.h through the tracker and a model of IOHIDEventDriver's digitizer rules (tests/touch_native_host.cpp).
-"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" "$P/tests/touch_native_host.cpp" -o "$O/host-tests/touch_native_host"
-"$O/host-tests/touch_native_host" >&2 || { echo "Error: PianoTouch native touch screen host tests failed" >&2; exit 1; }
+  "$P/tests/touch_host.cpp" -o "$HOST/touch_host"
+"$HOST/touch_host" ${STAGED[@]+"${STAGED[@]}"} >&2
+for SUITE in touch_mt_host touch_native_host stylus_hid_host touch_mt_gesture_stress_host; do
+  "${CXX:-c++}" -std=c++20 "${HOST_FLAGS[@]}" -I "$P" "$P/tests/$SUITE.cpp" "$HOST/GeniSpi.o" -o "$HOST/$SUITE"
+  "$HOST/$SUITE" >&2
+done
 KERNEL=${K27_KERNEL:-$K/out/k27/kernel-k27-0059-native.macho}
 # The CPU latency hold of a read burst (k27 0061's piano_cpuidle_latency_hold, docs/power.md §2) is compiled in only when the kernel
 # the KC links exports it: the KC linker takes no weak imports, so a call into a kernel without it would not link.
@@ -88,7 +87,7 @@ if [ -f "$KERNEL" ] && [ "$("$NM" "$KERNEL" 2>/dev/null | grep -c ' _piano_cpuid
 if [ "$HOLD" = 1 ]; then echo "PianoTouch: CPU latency hold compiled in ($(basename "$KERNEL") exports piano_cpuidle_latency_hold)" >&2
 else echo "PianoTouch: no CPU latency hold ($(basename "$KERNEL") has no piano_cpuidle_latency_hold; K27_KERNEL=... a 0061+ kernel)" >&2; fi
 python3 "$D/tooling/k27/build-native-kext.py" PianoTouch "$P/PianoTouch.cpp" "$P/GeniSpi.c" "$D/tooling/k27/NativeKextGlue.cpp" "$GEN" \
-  -I "$P" -I "$O/gen" -I "$D/package/PianoDwc3" -I "$HID" -I "$K/out/x12377/inc-gfx" -I "$K/out/x12377/storage-abi/include" \
+  -I "$P" -I "$O/gen" -I "$D/package/PianoDwc3" -I "$HID" -I "$K27_HEADER_ROOT/inc-gfx" -I "$K27_HEADER_ROOT/storage-abi/include" \
   -D U:TARGET_OS_OSX -D TARGET_OS_OSX=1 -D PIANO_TOUCH_LATENCY_HOLD=$HOLD --obj "${K27_OBJ:-k27-native-obj}" >&2
 # IOHIDDevice's symbols come from IOHIDFamily, the GCC lock word from PianoA830 (both libraries of the descriptor), resolved by the KC link.
 [ ! -f "$KERNEL" ] || python3 "$D/tooling/k27/check-kext-imports.py" "$O/objects.json" "$KERNEL" --library-prefix __ZN11IOHIDDevice \

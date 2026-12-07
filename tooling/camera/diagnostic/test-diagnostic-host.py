@@ -91,9 +91,21 @@ class DiagnosticHost(unittest.TestCase):
         self.assertIn("VOID pattern-32 incomplete CPU capture files", result.stdout)
         self.assertNotIn("OBSERVED pattern", result.stdout)
 
+    def test_active_format_receipt_is_independent_of_index(self):
+        files = observations()
+        name = "pattern-capture.json"
+        receipt = json.loads(files[name])
+        receipt["activeFormatStayed"] = receipt.pop("activeIndex1")
+        files[name] = json.dumps(receipt).encode()
+        archive(self.archive, files)
+        result = self.evaluate()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("OBSERVED pattern-32 only imported A corrupt", result.stdout)
+
     def test_invalid_numeric_evidence(self):
         cases = (
-            ("pattern-capture.json", {"activeIndex1": "false"}, "INCONCLUSIVE pattern index 1"),
+            ("pattern-capture.json", {"activeIndex1": "false"}, "INCONCLUSIVE pattern active VGA format"),
+            ("pattern-capture.json", {"activeFormatStayed": "false"}, "INCONCLUSIVE pattern active VGA format"),
             ("pattern-1-frame.json", {"surface": {"id": True}}, "INCONCLUSIVE pattern-1 no valid immutable"),
             ("pattern-1-frame.json", {"presentationTime": {"value": 1, "scale": 2**31}},
              "INCONCLUSIVE pattern retained first/frame-32 time"),

@@ -94,7 +94,8 @@ static void layouts()
         fixture.prepare_fail_at=2;
         const uint64_t failed=native_adreno_wire_stats[3];
         OK(m.allocateUser(8u<<20,40,8u<<20,true)==kIOReturnIOError && !m.backed() && !m.quarantined() && !m.spans());
-        OK(native_adreno_wire_stats[3]==failed+1 && fixture.completed==3 && fixture.live.empty() && !fixture.multi_live);
+        OK(native_adreno_wire_stats[3]==failed+1 && fixture.completed+1==fixture.prepared &&
+           fixture.live.empty() && !fixture.multi_live);
         fixture.prepare_fail_at=0;
         OK(!m.allocateUser(8u<<20,40,8u<<20,true) && m.partCount()==4 && !m.release());
     }
@@ -126,6 +127,61 @@ static unsigned together()
     fixture.prepare_ns_per_page=0;
     clean();
     return good;
+}
+
+static std::atomic<unsigned> stalledParts,closingParts,pressureParts;
+static std::atomic<bool> unblock,finishClosingPart;
+static void waitUntil(const auto &ready)
+{
+    const double deadline=nowMs()+10000;
+    while(!ready()) {
+        CHECK(nowMs()<deadline);
+        std::this_thread::yield();
+    }
+}
+static IOReturn pressurePrepare(size_t bytes)
+{
+    if(bytes==1u<<20) {
+        ++stalledParts;
+        waitUntil([] {return unblock.load();});
+    } else if(bytes==2u<<20) {
+        ++closingParts;
+        waitUntil([] {return finishClosingPart.load();});
+    } else if(bytes==4u<<20) {
+        ++pressureParts;
+        return kIOReturnNoMemory;
+    }
+    return kIOReturnSuccess;
+}
+static void cancellationUnderPressure()
+{
+    fixture.mode=ScatterUnlessContiguous;
+    fixture.prepare_hook=pressurePrepare;
+    native_adreno_wire_workers=3;
+    std::thread blocker([] {
+        NativeAdrenoMemory memory;
+        CHECK(!memory.allocateUser(4u<<20,40,4u<<20,true) && !memory.release());
+    });
+    waitUntil([] {return stalledParts==4;});   /* all three workers and the caller are in prepare */
+    uint32_t closing=0;
+    std::thread client([&] {
+        NativeAdrenoMemory memory;
+        CHECK(memory.allocateUser(8u<<20,40,8u<<20,true,&closing)==kIOReturnAborted);
+        CHECK(!memory.backed() && !memory.quarantined() && !memory.spans());
+    });
+    waitUntil([] {return closingParts==1;});
+    __atomic_store_n(&closing,1u,__ATOMIC_RELEASE);
+    {
+        NativeAdrenoMemory memory;
+        OK(memory.allocateUser(16u<<20,40,16u<<20,true)==kIOReturnNoMemory && !memory.backed());
+    }
+    finishClosingPart=true;
+    client.join();
+    unblock=true;
+    blocker.join();
+    OK(closingParts==1 && pressureParts==1 && fixture.prepared==6 && fixture.completed==5);
+    OK(fixture.created==12 && fixture.released==12);
+    clean();
 }
 /* The micro-benchmark: BoAlloc's allocation path (descriptor, wiring, physical walk, view) at 1 us of wiring per 4 KiB page. */
 static void bench(unsigned ns)
@@ -159,6 +215,7 @@ static void bench(unsigned ns)
 
 int main(int argc,char **argv)
 {
+    cancellationUnderPressure();
     layouts();
     const unsigned both=together();
     const bool full=argc>1 && !strcmp(argv[1],"--bench");
@@ -167,6 +224,7 @@ int main(int argc,char **argv)
     if(full)bench(3000);
     std::printf("PASS: split user BOs (GPU-PAGED P1b): %u checks: no workers = one named entry; >= 1 MiB in up to workers+1 parts on 64 KiB "
         "boundaries, spans in order over every byte, one IOMultiMemoryDescriptor view holding every part, released whole; a failed part "
-        "fails the BO and leaves nothing; %u BOs from 4 threads at once; at 1 us per page 16 and 64 MiB wire >= 1.8x faster split\n",checks,both);
+        "fails the BO and leaves nothing; close under memory pressure drains started parts and skips the rest; "
+        "%u BOs from 4 threads at once; at 1 us per page 16 and 64 MiB wire >= 1.8x faster split\n",checks,both);
     return 0;
 }

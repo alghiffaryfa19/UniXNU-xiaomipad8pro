@@ -60,6 +60,7 @@ struct Sim {
   // Faults.
   bool deafAfterBaud = false, hwErrorInPatch = false, resetFails = false, badVersion = false, noBoardId = false;
   bool romIgnoresReset = false;   // no answer to HCI_Reset before the rampatch
+  uint16_t boardId = 0x2e;        // what EDL 0x23 answers (the piano unit answers 0x0000)
   bool forgetsAddress = false;    // an HCI_Reset after an address write brings back the NVM's default (once)
   bool addressWritten = false;
   // The byte stream (BtBoardSim.h): a framer for what arrives, the junk it could not frame.
@@ -119,7 +120,7 @@ struct Sim {
       }
       case kEdlBoardId:
         phase = kNvm;
-        if (!noBoardId) reply(op, {0x00, 0x23, 0x02, 0x00, 0x2e});
+        if (!noBoardId) reply(op, {0x00, 0x23, 0x02, uint8_t(boardId >> 8), uint8_t(boardId)});
         else reply(op, {0x01});
         break;
       case kEdlBuildInfo: reply(op, {0x00, 0x20, 0x05, 'B', 'T', 'F', 'W', '1'}); break;

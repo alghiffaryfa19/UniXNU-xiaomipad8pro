@@ -103,13 +103,15 @@ class ButtonRun {
       const uint8_t raw = levels.valid ? uint8_t(decodeKeys(levels.pon, levels.gpio) | simulated) : 0;
       const uint8_t down = filter_.update(levels.valid, raw, nextPoll_);
       const bool power = down & kKeyPower;
+      const bool hold = power_.starts(power) && policyPresent_;
+      if (hold) startedDark_ = policyInputs.screen == pianopolicy::Screen::off;
       uint32_t duration = 0;
-      const PowerStep step = power_.update(power, power_.starts(power) && policyPresent_, nextPoll_, &duration);
+      const PowerStep step = power_.update(power, hold, nextPoll_, &duration, levels.valid);
       const uint8_t report = power_.report(down, kKeysAll);
       if (step == PowerStep::ask) {
         pianopolicy::Actions actions;
         const char *why = nullptr;
-        const auto decision = policy_.powerKey(policyInputs, duration, actions, &why);
+        const auto decision = policy_.powerKey(policyInputs, duration, actions, &why, startedDark_);
         asks.push_back({nextPoll_, duration, decision, actions.n});
         if (decision == pianopolicy::Key::passThrough) {
           send(uint8_t(report | kKeyPower));
@@ -124,7 +126,7 @@ class ButtonRun {
   void suspend(Levels baseline, uint32_t sources = PIANO_SRC_POWER)
   {
     parked_ = true;
-    piano_pm_wake_arm(&wake_, sources, baseline.valid, baseline.pon, false, 0, false, 0, 0, false, 0);
+    piano_pm_wake_arm(&wake_, sources, true, baseline.valid, baseline.pon, false, 0, false, 0, false, 0);
   }
 
   int wakePoll(Levels levels)
@@ -136,13 +138,14 @@ class ButtonRun {
   void resume()
   {
     parked_ = false;
-    filter_ = Debounce();
+    filter_.resetAfterSleep();
     power_.reset();
     sim.reset();
     // The last sent byte survives sleep so the next sample can release it.
   }
 
  private:
+  bool startedDark_ = false;
   void send(uint8_t report)
   {
     reports.push_back({nextPoll_, report});
@@ -275,6 +278,19 @@ void testPowerAndVolumeDownChord()
   CHECK(shortPress.asks == std::vector<PolicyAsk>{{340, 200, pianopolicy::Key::passThrough, 0}});
   CHECK(shortPress.reports == std::vector<Report>{{140, 0x04}, {340, 0x05}, {340, 0x04}, {640, 0x00}});
   CHECK(shortPress.repeat.take() == 0);
+
+  ButtonRun settle(true);
+  settle.policyInputs.sleepOn = true;
+  settle.policyInputs.screen = pianopolicy::Screen::off;
+  settle.runUntil(100);
+  settle.runUntil(200, kPower);
+  settle.policyInputs.screen = pianopolicy::Screen::on;   // The lid or resume supplied display-on during the press.
+  settle.runUntil(300);
+  CHECK(settle.asks == std::vector<PolicyAsk>{{240, 100, pianopolicy::Key::wakeDisplay, 1}});
+  CHECK(settle.reports.empty());
+  settle.runUntil(400, kPower);
+  settle.runUntil(500);
+  CHECK(settle.asks.size() == 2 && settle.asks.back().decision == pianopolicy::Key::sleep);
 }
 
 void testSuspendWakeAndStuckRelease()
@@ -367,9 +383,12 @@ void testSimulationIsolation()
   failedRead.runUntil(230, {kDown.pon, kDown.gpio, false});   // Brief bus fault preserves the reported volume.
   failedRead.runUntil(240, kDown);
   failedRead.runUntil(400, {kDown.pon, kDown.gpio, false});   // Sustained fault releases it, with no simulated edge.
-  failedRead.runUntil(500, kDown);
+  failedRead.runUntil(500, kDown);   // The held key stays suppressed until a real release.
   failedRead.runUntil(600);
-  CHECK(failedRead.reports == std::vector<Report>{{140, 0x04}, {280, 0x00}, {440, 0x04}, {540, 0x00}});
+  CHECK(failedRead.reports == std::vector<Report>{{140, 0x04}, {280, 0x00}});
+  failedRead.runUntil(700, kDown);
+  failedRead.runUntil(800);
+  CHECK(failedRead.reports == std::vector<Report>{{140, 0x04}, {280, 0x00}, {640, 0x04}, {740, 0x00}});
 }
 }  // namespace
 

@@ -76,6 +76,7 @@ static void check_percentiles_and_stalls(void)
     const double stalls[] = {0.0625, 0.1125, 0.175, 0.3};
     assert(ft_analyze(stalls, 4, 0, 1, 60, &result));
     assert(result.histogram[11] == 1 && result.histogram[12] == 1 && result.histogram[13] == 1);
+    assert(result.stalls_gt_50_ms == 2);
 }
 
 static void check_numeric_limits(void)

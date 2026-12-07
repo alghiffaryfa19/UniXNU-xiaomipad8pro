@@ -8,7 +8,7 @@
 // PianoPower's one worker through the software I2C of Gauge.h (open drain, ~80 kHz); nothing else touches the pins.
 //
 // Safety model (every rule below is enforced in the driver, not left to the session):
-//   - Arming: no SC8541 register is ever written unless the boot argument piano-power-cp=1 AND the per-boot root arm
+//   - Forward arming: no forward charging register is written unless the boot argument piano-power-cp=1 AND the per-boot root arm
 //     (sysctl machdep.piano_power_cp_arm=1) are both set. Unarmed, the driver only reads (device id, status, CTRL2, ADC if on).
 //   - Allowlist: a write must match one row of kCpAllowed (register, mask, value range); anything else is refused before the bus.
 //   - Read-back: every write is followed by a read of the same register; a masked mismatch is a fault: CHG_EN off, CP lost for this
@@ -31,7 +31,7 @@ extern "C" {
 #define PIANO_CP_REG_BATOVP     0x00u   /* bit7 disable, [6:0] 3840 + 10 mV */
 #define PIANO_CP_REG_BATOVP_ALM 0x01u
 #define PIANO_CP_REG_BATOCP     0x02u   /* bit7 disable, [6:0] 100 mA steps */
-#define PIANO_CP_REG_REVERSE    0x05u   /* never written */
+#define PIANO_CP_REG_REVERSE    0x05u   /* excluded from forward writes */
 #define PIANO_CP_REG_BUSOVP     0x06u   /* [7:0] 7000 + 50 mV */
 #define PIANO_CP_REG_BUSOVP_ALM 0x07u
 #define PIANO_CP_REG_BUSOCP     0x08u   /* bit7 disable, [4:0] 1000 + 250 mA */
@@ -70,6 +70,7 @@ extern "C" {
 #define PIANO_CP_KICK_LATE_MS    2500u   /* a kick later than this is a fault (CHG_EN off) */
 #define PIANO_CP_GUARD_MS         500u   /* CHG_EN read-back latency after a stop */
 #define PIANO_CP_MAX_BUS_ERRORS     3u
+#define PIANO_CP_TDIE_START_MAX_C  115   /* with the session's conservative round-up */
 
 /* encoders (the register value of a threshold) */
 #define PIANO_CP_ENC_BATOVP(mv)  ((uint8_t)(((mv) - 3840u) / 10u))
@@ -110,6 +111,8 @@ struct piano_cp_in {
     uint8_t  present;            /* probe read the device id 0x41 */
     uint8_t  lost;               /* the driver gave up on the CP for this boot (no more writes) */
     uint8_t  switching;          /* CHG_EN reads set */
+    uint8_t  ctrl2_valid;        /* this poll observed CHG_EN */
+    uint8_t  stop_proven;        /* clear CHG_EN confirmed after the stop guard */
     uint32_t faults;             /* piano_cp_fault bits since the last cycle */
     uint8_t  stat[PIANO_CP_STAT_BYTES];   /* 0x13..0x1c as last read (valid when stat_valid) */
     uint8_t  stat_valid;
@@ -154,6 +157,9 @@ struct piano_cp_out {
 
 namespace pianopower {
 
+// Protection status/latched flag bits, excluding alarms and presence indications.
+constexpr uint8_t kCpProtectionMask[] = {0xb2, 0xa4, 0xc0, 0x5d, 0x18};
+
 // One allowed write: (value & mask) must lie in [lo, hi] (equal for fixed values), the bits outside mask keep what the register reads.
 struct CpAllowedWrite { uint8_t reg, mask, lo, hi; };
 constexpr CpAllowedWrite kCpAllowed[] = {
@@ -192,6 +198,7 @@ class Sc8541 {
   explicit Sc8541(Clock clock) : clock_(clock) {}
 
   CpArm arm;                                     // set by PianoPower from the boot argument and the sysctl
+  bool verifyHardware = false;                  // the MCA-backed lifecycle requires physical enable and stop evidence
 
   // Read only: the device id (0x22 == 0x41) and the VAC OVP field (must be the stock value before any enable).
   bool probe(I2cBus &bus);
@@ -199,6 +206,7 @@ class Sc8541 {
   bool readCtrl2(I2cBus &bus, uint8_t *ctrl2);
   bool readStatus(I2cBus &bus, uint8_t stat[PIANO_CP_STAT_BYTES]);
   bool readAdc(I2cBus &bus, piano_cp_adc *adc);
+  void pollSwitching(I2cBus &bus);
 
   // Writes (armed, present, not lost; every one allowlisted and read back):
   bool start(I2cBus &bus, uint32_t busocpMa);    // the watchdog, the protections, the ADC, then CHG_EN
@@ -218,6 +226,7 @@ class Sc8541 {
   bool present() const { return present_; }
   bool lost() const { return lost_; }
   bool switching() const { return switching_; }
+  bool stopPending() const { return guardAtMs_ != 0; }
   uint32_t takeFaults() { const uint32_t f = faults_; faults_ = 0; return f; }
   uint32_t busOcpMa() const { return busocpMa_; }
   uint64_t lastKickMs() const { return lastKickMs_; }
@@ -233,6 +242,7 @@ class Sc8541 {
   bool ctrl2ShadowValid_ = false;
   uint8_t stat_[PIANO_CP_STAT_BYTES] = {};   // 0x13..0x1c as read at the last falling CHG_EN
   bool statValid_ = false;
+  bool ctrl2Valid_ = false, chgEn_ = false, enabledSeen_ = false, stopProven_ = false;
 
   bool writeChecked(I2cBus &bus, uint8_t reg, uint8_t mask, uint8_t value);
   bool readReg(I2cBus &bus, uint8_t reg, uint8_t *value);

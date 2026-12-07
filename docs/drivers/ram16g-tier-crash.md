@@ -74,10 +74,12 @@ pseudo-random pattern from a Shared buffer, makes the staged copy, and reads bot
 CPU-mapped. A control mismatch points at upload/readback, a staged mismatch with a clean control at the staging copy. Phases:
 `warm` (first copy per size and path, with a tier read after each), `hold` (`--seconds`, the whole working set copied and
 verified round robin, `--pairs` texture pairs per size and path), `linger` (`--linger` seconds alive without GPU work). The tool
-reads `machdep.piano_gpu_tier` in-process at each step. `--require-tier` checks for `mode=1 state=ready` before opening Metal and
-again at the start of linger. This is the state for `piano-gpu-tier=1`. Exit 0 pass, 1 mismatch, Metal error, or interruption,
-2 usage, 4 tier requirement failed. `--tier-report BEFORE DURING AFTER` checks three saved lines offline and requires
-`mode=1 state=ready` in all three.
+reads `machdep.piano_gpu_tier` in-process at each step. Use `--require-tier --expect-mode N` to require
+`mode=N state=ready` before opening Metal and again at the start of linger, along with the expected
+counter deltas. `--expect-mode` accepts literal 1 or 2 and defaults to 1. Exit 0 means pass, exit 1
+covers a readback mismatch, Metal error or interruption, exit 2 means usage error, and exit 4
+means the tier requirement failed. `--tier-report BEFORE DURING AFTER --expect-mode N` applies the same
+mode and residency checks offline, including the selected mode in the after-exit sample and the slab-return check.
 
 Expected counters for the default sizes (the tool prints `expect-private-bos` and `expect-tier-mib` for other lists): while the
 tool lingers, `private-req` and `allocs` up by at least 6 and `used-mib` by at least 126 over the pre-run read; `refusals` should not
@@ -93,10 +95,11 @@ mismatches. Apple's own driver corrupts the `r8g8` copy sporadically (4 of 156 h
 contract, not a tool fault. Vulkan defines a raw copy between size-compatible formats, so on the tablet every path must be
 exact. Host smokes use `--paths swap,ubwc`.
 
-For the GPU-only RAM profile, opt into kernel patch 0077 with `PIANO_K27_GPU_TIER_WC=1` during 27.3 kernel preparation.
-Use the resulting clone as `K273_TREE` and the printed kernel as `K273_KERNEL` for the RAM image build. Stage the
-image with `PIANO_EXTRA_RAM=1` to publish the reservation property. Boot with
-`piano-gpu-tier=1 piano-extra-ram=0 piano-video-extra-ram=0`. The daily profile keeps all three boot switches at 0. [Kernel patch](../../patches/k27/README.md)
+For the GPU-only RAM profile, opt into kernel patch 0077 with `PIANO_K27_GPU_TIER_WC=1 PIANO_K27_ARMDT_OPTIONS=0` during 27.3 kernel preparation.
+Use the standalone relink path as `K273_KERNEL` for the RAM image build. Stage the
+image with `--extra-ram` to publish the reservation property. Boot with
+`piano-gpu-tier=1 piano-extra-ram=0 piano-video-extra-ram=0`, then repeat with `piano-gpu-tier=2`.
+The daily profile keeps all three boot switches at 0. [Kernel patch](../../patches/k27/README.md) · [Current fix-image gate](ram-extra.md#fix-image-gate)
 
 Spec fragment (runner helper `rsudo`, `$RESULTS` on the host; the binary staged at
 `/usr/local/libexec/piano-tier-workload`; run after the desktop-login gate, as the console user inside the GUI session like
@@ -104,19 +107,21 @@ piano-frametime). Budget about 190 s:
 
 ```sh
 prefix="$RESULTS/tier-workload"
+tier_mode=${TIER_MODE:-1}
+case "$tier_mode" in 1|2) ;; *) exit 2 ;; esac
 rc=0
 rsudo '/usr/sbin/sysctl -n machdep.piano_gpu_tier' > "$prefix.before" 2> "$prefix.before.stderr" || rc=1
 rsudo '
     u=$(/usr/bin/stat -f %u /dev/console)
     test "$u" -gt 0 || exit 1
     exec /bin/launchctl asuser "$u" /usr/bin/sudo -n -u "#$u" -- \
-        /usr/local/libexec/piano-tier-workload --paths all --seconds 120 --linger 10 --require-tier
+        /usr/local/libexec/piano-tier-workload --paths all --seconds 120 --linger 10 --require-tier --expect-mode '"$tier_mode"'
 ' > "$prefix.out" 2> "$prefix.stderr" || rc=$?
 sed -n 's/^tier linger //p' "$prefix.out" > "$prefix.during"
 sleep 5   # connection teardown retires the scratch slabs after their fences
 rsudo '/usr/sbin/sysctl -n machdep.piano_gpu_tier' > "$prefix.after" 2> "$prefix.after.stderr" || rc=1
 out/piano-tier-workload/piano-tier-workload --tier-report "$prefix.before" "$prefix.during" "$prefix.after" \
-    > "$prefix.verdict" || rc=1
+    --expect-mode "$tier_mode" > "$prefix.verdict" || rc=1
 test "$(awk '/^config / { n++ } END { print n+0 }' "$prefix.out")" -eq 1 || rc=1
 test "$(awk '/^RESULT pass / { n++ } END { print n+0 }' "$prefix.out")" -eq 1 || rc=1
 if grep -q '^mismatch' "$prefix.out"; then rc=1; fi

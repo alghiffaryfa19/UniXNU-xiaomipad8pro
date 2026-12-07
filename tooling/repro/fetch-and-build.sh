@@ -16,7 +16,7 @@
 #             (tooling/repro/volume-manifest.py --compare, sudo): the image bytes are not reproducible, the tree is
 #   root      tooling/k273/make-root-image.sh -> root.img, root.json, trust bundle, seed; tooling/repro/verify-root.py (pins)
 #             needs out/inputs/kernel.macho.trustcache and a Data seed (K273_SEED or out/inputs/scratch-data.img): Known gaps G2, G3
-#   kernel    tooling/k273/prepare-k27-tree.sh: the k27 kernel relinked at the 27.3 KC's addresses (PIANO_K27_TREE: Known gap G1)
+#   kernel    tooling/k273/prepare-k27-tree.sh: the k27 kernel relinked at the 27.3 KC's addresses (verified standalone inputs)
 #   fd        tooling/firmware/build-fd.sh: the UEFI FD from the unixnu.lock checkouts (UNIXNU_RESEARCH)
 #   image     tooling/k273/build-k273-image.sh -> out/ram (KC, ADT, RAM images), verified by its own checks
 #             K273_ROOT_PART (default linux_data: a second unit's first root write keeps Ubuntu's root) and PIANO_* as documented there
@@ -30,6 +30,9 @@ if [ "$#" -eq 0 ]; then set -- host inputs systemos root kernel fd image; fi
 I=${K273_INPUTS:-$D/out/inputs/k273}
 M=$I/26C5035r
 R=$I/root
+export K27_BUILD_ROOT=${K27_BUILD_ROOT:-$D/out/kernel-build}
+export K273_KC=${K273_KC:-$I/kc/kc273-mac17j.bin}
+export K27_KC=${K27_KC:-$D/out/inputs/k27/kc27.bin}
 read -r -a SUDO_CMD <<< "${SUDO:-sudo}"
 PY=(python3 -I)
 die() { echo "FAIL: $*" >&2; exit 1; }
@@ -87,7 +90,7 @@ for s; do
       if [ -f "$R/systemos.manifest.json" ]; then root_args+=(--manifest-json "$R/systemos.manifest.json"); fi
       if [ "$MODE" = check ]; then "${PY[@]}" tooling/repro/verify-root.py "${root_args[@]}"
       else
-        [ -f out/inputs/kernel.macho.trustcache ] || [ "$MODE" = dry ] || die "no out/inputs/kernel.macho.trustcache (Known gap G2)"
+        [ -f "${K273_BASE_TRUST:-out/inputs/kernel.macho.trustcache}" ] || [ "$MODE" = dry ] || die "no base trust bundle: set K273_BASE_TRUST (Known gap G2)"
         [ -n "${K273_SEED:-}" ] || [ -f out/inputs/scratch-data.img ] || [ "$MODE" = dry ] || die "no Data seed: K273_SEED or out/inputs/scratch-data.img (Known gap G3)"
         run bash tooling/k273/make-root-image.sh "$R"
         run "${PY[@]}" tooling/repro/verify-root.py "${root_args[@]}"
@@ -96,12 +99,20 @@ for s; do
     kernel)
       say "kernel: the k27 kernel relinked at the 27.3 collection's addresses"
       if [ "$MODE" = check ]; then
-        T=${K273_TREE:-$D/out/k273/k27-tree}
-        ls "$T"/out/k27/kernel-k273-*-native.macho > /dev/null 2>&1 || die "no relinked kernel in $T/out/k27"
-        for k in "$T"/out/k27/kernel-k273-*-native.macho; do echo "kernel $(basename "$k") $(shasum -a 256 "$k" | cut -c1-16)..."; done
+        K=${K273_KERNEL:-$(bash tooling/k273/prepare-k27-tree.sh --kernel-path)}
+        [ -f "$K" ] || die "no standalone relinked kernel at $K"
+        shasum -a 256 "$K"
       else
-        # shellcheck disable=SC1091 # The checkout helper is sourced only for the real build.
-        [ "$MODE" = dry ] || (. tooling/k27/k27-tree.sh) || die "PIANO_K27_TREE is not set (Known gap G1)"
+        run "${PY[@]}" tooling/repro/k27-inputs.py fetch-k27 "$K27_KC"
+        if [ -z "${K27_REFERENCE_KERNEL:-}" ]; then
+          if [ "$MODE" = dry ]; then
+            run bash tooling/ci/k27-kernel.sh
+          else
+            K27_REFERENCE_KERNEL=$(bash tooling/ci/k27-kernel.sh)
+            export K27_REFERENCE_KERNEL K27_REFERENCE_KERNEL_SHA256
+            K27_REFERENCE_KERNEL_SHA256=$(shasum -a 256 "$K27_REFERENCE_KERNEL" | cut -d' ' -f1)
+          fi
+        fi
         run bash tooling/k273/prepare-k27-tree.sh
       fi
       ;;

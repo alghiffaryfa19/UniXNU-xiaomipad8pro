@@ -1,0 +1,320 @@
+diff --git a/package/UniXNUPkg/Library/UniXNULib/Config.c b/package/UniXNUPkg/Library/UniXNULib/Config.c
+index ce46e98..7e6c29d 100644
+--- a/package/UniXNUPkg/Library/UniXNULib/Config.c
++++ b/package/UniXNUPkg/Library/UniXNULib/Config.c
+@@ -8,6 +8,7 @@
+ **/
+
+ #include "Internal.h"
++#include "PianoPicker/uefi_picker_disk_detect.h"
+
+ #include <Library/FdtLib.h>
+
+@@ -1365,6 +1366,58 @@ AddFallbackLoaders (
+   return Found;
+ }
+
++//
++// A configured, usable Ubuntu entry takes precedence. Otherwise add the
++// standard ARM64 loader from a GPT ESP so it shares the regular boot path.
++//
++STATIC
++VOID
++AddUbuntuLoader (
++  IN OUT UNIXNU_CONFIG  *Config
++  )
++{
++  UINTN         Index;
++  EFI_HANDLE    Volume;
++  CONST CHAR16  *Path;
++  UNIXNU_ENTRY  *Entry;
++
++  for (Index = 0; Index < Config->EntryCount; ++Index) {
++    Entry = &Config->Entries[Index];
++    if ((Entry->Id != NULL) && (AsciiStrCmp (Entry->Id, "ubuntu") == 0) &&
++        ((Entry->Type == UniXNUEntryEfi) || (Entry->Type == UniXNUEntryLinux)) &&
++        uefi_picker_has_file (Entry->Volume, Entry->Path))
++    {
++      return;
++    }
++  }
++
++  Path = uefi_picker_find_ubuntu (Config->Volume, &Volume);
++  if (Path == NULL) {
++    return;
++  }
++
++  Entry = GrowArray ((VOID **)&Config->Entries, &Config->EntryCount, sizeof (UNIXNU_ENTRY));
++  if (Entry != NULL) {
++    Entry->Id     = AsciiDup ("ubuntu");
++    Entry->Title  = AllocateCopyPool (sizeof (L"Ubuntu"), L"Ubuntu");
++    Entry->Type   = UniXNUEntryEfi;
++    Entry->Volume = Volume;
++    Entry->Path   = AllocateCopyPool (StrSize (Path), Path);
++    if ((Entry->Id == NULL) || (Entry->Title == NULL) || (Entry->Path == NULL)) {
++      if (Entry->Id != NULL) {
++        FreePool (Entry->Id);
++      }
++      if (Entry->Title != NULL) {
++        FreePool (Entry->Title);
++      }
++      if (Entry->Path != NULL) {
++        FreePool (Entry->Path);
++      }
++      Config->EntryCount--;
++    }
++  }
++}
++
+ // ---------------------------------------------------------------------------
+ // Top level
+ // ---------------------------------------------------------------------------
+@@ -1626,6 +1679,9 @@ UniXNUConfigLoad (
+   }
+
+   if (Loaded) {
++    if (Config->Error[0] == '\0') {
++      AddUbuntuLoader (Config);
++    }
+     UnicodeSPrint (Label, sizeof (Label), L"config: %s", (CONST CHAR16 *)PcdGetPtr (PcdUniXNUConfigPath));
+   } else {
+     //
+@@ -1645,7 +1701,10 @@ UniXNUConfigLoad (
+       TomlFree (Root);
+     }
+
+-    if (AddFallbackLoaders (Config, ImageHandle) == 0) {
++    Count = AddFallbackLoaders (Config, ImageHandle);
++    Index = Config->EntryCount;
++    AddUbuntuLoader (Config);
++    if ((Count == 0) && (Config->EntryCount == Index)) {
+       //
+       // Only the actions are left. Say so instead of showing a menu that
+       // looks complete.
+diff --git a/package/UniXNUPkg/Library/UniXNULib/Internal.h b/package/UniXNUPkg/Library/UniXNULib/Internal.h
+index 7894621..db4bf14 100644
+--- a/package/UniXNUPkg/Library/UniXNULib/Internal.h
++++ b/package/UniXNUPkg/Library/UniXNULib/Internal.h
+@@ -587,6 +587,14 @@ UniXNULogoRender (
+
+   @param[in] Countdown  FALSE disables the timeout (after a failed boot).
+ **/
++BOOLEAN
++UniXNUPickerMenuRun (
++  IN     UNIXNU_UI      *Ui,
++  IN     UNIXNU_CONFIG  *Config,
++  IN OUT BOOLEAN        *Countdown,
++  OUT    UINTN          *Selected
++  );
++
+ UINTN
+ UniXNUMenuRun (
+   IN UNIXNU_UI      *Ui,
+diff --git a/package/UniXNUPkg/Library/UniXNULib/Main.c b/package/UniXNUPkg/Library/UniXNULib/Main.c
+index c54a57a..c2abbaa 100644
+--- a/package/UniXNUPkg/Library/UniXNULib/Main.c
++++ b/package/UniXNUPkg/Library/UniXNULib/Main.c
+@@ -59,6 +59,7 @@ UniXNURun (
+   UNIXNU_INJECT_STATS  Stats;
+   UINTN            Index;
+   BOOLEAN          Countdown;
++  BOOLEAN          Picker;
+   UNIXNU_ENTRY         *Entry;
+   UNIXNU_ENTRY         BootCopy;
+
+@@ -120,12 +121,20 @@ UniXNURun (
+
+   Countdown = TRUE;
+   for ( ; ;) {
+-    Index  = UniXNUMenuRun (&Ui, &Config, Countdown);
++    Picker = UniXNUPickerMenuRun (&Ui, &Config, &Countdown, &Index);
++    if (!Picker) {
++      Index = UniXNUMenuRun (&Ui, &Config, Countdown);
++    }
+     Entry  = &Config.Entries[Index];
+     BootCopy = *Entry;
+     if (Entry->Confirm != NULL) {
+       UINTN  Choice;
+
++      if (Picker) {
++        UniXNUUiDrawFrame (&Ui, &Config);
++        UniXNUUiDrawEntry (&Ui, &Config, Index, TRUE);
++      }
++
+       if (!UniXNUMenuConfirm (&Ui, Entry, &Choice)) {
+         UniXNULog ("menu: entry %u not confirmed", (UINT32)Index);
+         UnicodeSPrint (Ui.Notice, sizeof (Ui.Notice), L"'%s' cancelled", Entry->Title);
+diff --git a/package/UniXNUPkg/Library/UniXNULib/Menu.c b/package/UniXNUPkg/Library/UniXNULib/Menu.c
+index e3e4619..b135a39 100644
+--- a/package/UniXNUPkg/Library/UniXNULib/Menu.c
++++ b/package/UniXNUPkg/Library/UniXNULib/Menu.c
+@@ -12,6 +12,8 @@
+ **/
+
+ #include "Internal.h"
++#include "PianoPicker/uefi_picker_disk_detect.h"
++#include "PianoPicker/uefi_picker_glue.h"
+
+ #define TICK_MS             100
+ #define DEFAULT_ROTATE_SEC  2
+@@ -57,6 +59,133 @@ CountInputDevices (
+   return Physical;
+ }
+
++//
++// Bind tiles to real entries so launch, confirmation, Tools and return
++// handling all go through Main.c. Escape exposes the complete config menu.
++//
++BOOLEAN
++UniXNUPickerMenuRun (
++  IN     UNIXNU_UI      *Ui,
++  IN     UNIXNU_CONFIG  *Config,
++  IN OUT BOOLEAN        *Countdown,
++  OUT    UINTN          *Selected
++  )
++{
++  UINTN                Targets[PICKER_RESTART + 1];
++  UINTN                Index;
++  unsigned             Available;
++  unsigned             Options;
++  unsigned             Bound;
++  INTN                 Seconds;
++  enum picker_item     Preferred;
++  enum picker_item     Default;
++  enum picker_action   Action;
++  EFI_STATUS           Status;
++  UNIXNU_ENTRY         *Entry;
++
++  if ((Ui->Mode != UniXNUUiGraphics) || (Ui->Notice[0] != L'\0') ||
++      (Config->Error[0] != '\0') ||
++      (gST->ConIn == NULL))
++  {
++    return FALSE;
++  }
++
++  Bound = 0;
++  for (Index = 0; Index < Config->EntryCount; ++Index) {
++    Entry = &Config->Entries[Index];
++    Action = PICKER_NO_ACTION;
++    if (Entry->Type == UniXNUEntryAction) {
++      switch (Entry->Action) {
++        case UniXNUActionAndroid:  Action = PICKER_BOOT_ANDROID; break;
++        case UniXNUActionTools:    Action = PICKER_TOOLS;        break;
++        case UniXNUActionShutdown: Action = PICKER_SHUTDOWN;     break;
++        case UniXNUActionReset:    Action = PICKER_RESTART;      break;
++        default: break;
++      }
++    } else if (Entry->Id != NULL) {
++      if (AsciiStrCmp (Entry->Id, "fastboot") == 0) {
++        Action = PICKER_FASTBOOT;
++      } else if ((AsciiStrCmp (Entry->Id, "ubuntu") == 0) &&
++                 ((Entry->Type == UniXNUEntryLinux) || (Entry->Type == UniXNUEntryEfi)))
++      {
++        if (uefi_picker_has_file (Entry->Volume, Entry->Path)) {
++          Action = PICKER_BOOT_UBUNTU;
++        }
++      } else if ((Entry->Type == UniXNUEntryXnu) &&
++                 ((AsciiStrCmp (Entry->Id, "macos") == 0) || (AsciiStrnCmp (Entry->Id, "macos-", 6) == 0)))
++      {
++        if (uefi_picker_has_macos (Entry->Volume, Entry->Path)) {
++          Action = PICKER_BOOT_MACOS;
++        }
++      }
++    }
++
++    if ((Action != PICKER_NO_ACTION) &&
++        (((Bound & (1u << Action)) == 0) || (Index == Config->DefaultIndex)))
++    {
++      Targets[Action] = Index;
++      Bound |= 1u << Action;
++    }
++  }
++
++  for (Preferred = PICKER_MACOS; Preferred < PICKER_OPTIONS; ++Preferred) {
++    Action = (enum picker_action)(PICKER_BOOT_MACOS + Preferred);
++    if (((Bound & (1u << Action)) != 0) && (Targets[Action] == Config->DefaultIndex)) {
++      break;
++    }
++  }
++
++  Available = (Bound >> PICKER_BOOT_MACOS) & PICKER_AVAIL_ALL;
++  Options   = Bound & PICKER_ALL_OPTIONS;
++  Default   = picker_default_item (Preferred, Available);
++  Seconds   = *Countdown ? Config->Timeout : -1;
++
++  if (Default != PICKER_OPTIONS) {
++    Index = Targets[PICKER_BOOT_MACOS + Default];
++    if (Config->Entries[Index].Confirm != NULL) {
++      Seconds = -1;
++    } else if (Seconds == 0) {
++      *Selected = Index;
++      return TRUE;
++    }
++  }
++
++  // An unattended boot uses the existing headless timeout for verified targets.
++  // Keep a confirmation entry and the Options-only picker interactive.
++  if ((Seconds < 0) && (Default != PICKER_OPTIONS) &&
++      (Config->Entries[Targets[PICKER_BOOT_MACOS + Default]].Confirm == NULL) &&
++      (CountInputDevices () == 0))
++  {
++    Seconds = Config->FallbackTimeout;
++  }
++
++  UniXNULog ("picker: detected OS mask 0x%x", Available);
++#ifdef PICKER_PRIVATE_SPRITES
++  UniXNULog ("picker: private sprites");
++#else
++  UniXNULog ("picker: neutral sprites");
++#endif
++  Status = uefi_picker_run (
++             Ui->Gop,
++             Preferred,
++             Available,
++             Options,
++             (UINT32)(Seconds > 0 ? MIN (Seconds, PICKER_MAX_COUNTDOWN_MS / 1000) * 1000 : 0),
++             &Action
++             );
++  if (Status == EFI_ABORTED) {
++    *Countdown = FALSE;
++    return FALSE;
++  }
++
++  if ((Status != EFI_SUCCESS) || ((Bound & (1u << Action)) == 0)) {
++    return FALSE;
++  }
++
++  *Selected = Targets[Action];
++  return TRUE;
++}
++
+ STATIC
+ VOID
+ DrawCountdown (
+diff --git a/package/UniXNUPkg/Library/UniXNULib/UniXNULib.inf b/package/UniXNUPkg/Library/UniXNULib/UniXNULib.inf
+index 279b5ac..6f0d5a8 100644
+--- a/package/UniXNUPkg/Library/UniXNULib/UniXNULib.inf
++++ b/package/UniXNUPkg/Library/UniXNULib/UniXNULib.inf
+@@ -15,6 +15,14 @@
+
+ [Sources]
+   Internal.h
++  PianoPicker/uefi_picker_disk_detect.c
++  PianoPicker/uefi_picker_disk_detect.h
++  PianoPicker/apple_picker.c
++  PianoPicker/apple_picker.h
++  PianoPicker/picker_font.h
++  PianoPicker/picker_sprites.h
++  PianoPicker/uefi_picker_glue.c
++  PianoPicker/uefi_picker_glue.h
+   Boot.c
+   Config.c
+   Font.c
+@@ -43,6 +51,7 @@
+   MemoryAllocationLib
+   PcdLib
+   PrintLib
++  TimerLib
+   UefiBootServicesTableLib
+   UefiLib
+   UefiRuntimeServicesTableLib

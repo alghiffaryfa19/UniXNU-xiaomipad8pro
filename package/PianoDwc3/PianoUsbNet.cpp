@@ -40,10 +40,21 @@ ncm::TxGate gTxGate;            // under gNetLock
 const ncm::NetStats *gGadget;
 pianonet::Counters gCount;
 bool gTxFlow;                  // immutable after init
-bool gLinkUp, gLinkChanged;     // under gNetLock
+bool gLinkUp, gLinkChanged, gCarrierLost;  // under gNetLock
+uint64_t gRxEpoch;                         // under gNetLock
 uint32_t gLinkBps;
 bool gEnabled;                  // written under gNetLock, read atomically outside it
 uint8_t *gFrame;                // the receive thread's frame buffer
+
+void freeBuffers()
+{
+  if (gFrame) IOFreeData(gFrame, ncm::kMaxFrame);
+  if (gFromHost.buf) IOFreeData(gFromHost.buf, kQueueBytes);
+  if (gToHost.buf) IOFreeData(gToHost.buf, kQueueBytes);
+  if (gNetLock) IOLockFree(gNetLock);
+  gFrame = gFromHost.buf = gToHost.buf = nullptr;
+  gNetLock = nullptr;
+}
 
 uint64_t nowNs()
 {
@@ -68,11 +79,12 @@ class PianoUsbNet : public IOEthernetController {
   IOWorkLoop *fWorkLoop = nullptr;
   IONetworkMedium *fMedium = nullptr;
   IOBasicOutputQueue *fQueue = nullptr;   // retained by IONetworkController
+  bool fQueueStarted = false;             // controller work loop only
 
   UInt32 sendFrame(mbuf_t packet, bool flow);
   UInt32 outputQueuedPacket(mbuf_t packet, void *) { return sendFrame(packet, true); }
   void startTxQueue();
-  void resetTxQueue();
+  void resetTxQueue(uint64_t epoch);
   static IOReturn serviceTxAction(OSObject *, void *, void *, void *, void *);
 
 protected:
@@ -103,7 +115,7 @@ public:
     IOLockLock(gNetLock);
     __atomic_store_n(&gEnabled, true, __ATOMIC_RELAXED);
     IOLockUnlock(gNetLock);
-    startTxQueue();
+    serviceTxAction(this, nullptr, nullptr, nullptr, nullptr);
     return kIOReturnSuccess;
   }
   IOReturn disable(IONetworkInterface *) override
@@ -112,8 +124,11 @@ public:
     __atomic_store_n(&gEnabled, false, __ATOMIC_RELAXED);
     gToHost.clear();
     gFromHost.clear();
+    ++gRxEpoch;
+    if (fQueue) gTxGate.requestReset();
+    const uint64_t epoch = gTxGate.resetEpoch();
     IOLockUnlock(gNetLock);
-    resetTxQueue();
+    resetTxQueue(epoch);
     return kIOReturnSuccess;
   }
   // The thread that starts us waited for IOBSD already; the family's own wait would only cost the same check again.
@@ -129,7 +144,7 @@ public:
   {
     setLinkStatus(up ? kIONetworkLinkValid | kIONetworkLinkActive : kIONetworkLinkValid, up ? fMedium : nullptr, up ? bps : 0);
   }
-  void deliver(const uint8_t *frame, uint32_t length);
+  void deliver(const uint8_t *frame, uint32_t length, uint64_t epoch);
   void serviceTx() { fWorkLoop->runAction(&PianoUsbNet::serviceTxAction, this); }
   UInt32 queueDrops() const { return fQueue ? oqDropCount(fQueue) : 0; }
   IOEthernetInterface *interface() const { return fInterface; }
@@ -172,32 +187,39 @@ void PianoUsbNet::startTxQueue()
   // Start at zero capacity after creation or a flush so start() cannot drain on this thread.
   oqStart(fQueue);
   oqSetCapacity(fQueue, kOutputPackets);
+  fQueueStarted = true;
 }
 
-void PianoUsbNet::resetTxQueue()
+void PianoUsbNet::resetTxQueue(uint64_t epoch)
 {
   if (fQueue) {
     oqSetCapacity(fQueue, 0);
     oqStop(fQueue);
     oqFlush(fQueue);
+    fQueueStarted = false;
   }
   IOLockLock(gNetLock);
-  gTxGate.resetDone();
+  gTxGate.resetDone(epoch);
   IOLockUnlock(gNetLock);
 }
 
 IOReturn PianoUsbNet::serviceTxAction(OSObject *owner, void *, void *, void *, void *)
 {
   auto *net = static_cast<PianoUsbNet *>(owner);
+  if (!net->fQueue) return kIOReturnSuccess;
   IOLockLock(gNetLock);
-  const bool reset = gTxGate.needsReset(), restart = gTxGate.takeRestart(), enabled = gEnabled;
-  if (restart && !reset && enabled) ++gCount.txRestarts;
+  const bool reset = gTxGate.needsReset();
+  const uint64_t epoch = gTxGate.resetEpoch();
   IOLockUnlock(gNetLock);
-  if (reset) {
-    // A down/up pair can arrive before the net thread sees it. Flush the old mbufs before reopening TX.
-    net->resetTxQueue();
-    if (enabled) net->startTxQueue();
-  } else if (restart && enabled) {
+  if (reset) net->resetTxQueue(epoch);
+
+  IOLockLock(gNetLock);
+  const bool ready = gEnabled && gLinkUp && !gTxGate.needsReset();
+  const bool restart = ready && gTxGate.takeRestart();
+  if (restart) ++gCount.txRestarts;
+  IOLockUnlock(gNetLock);
+  if (ready && !net->fQueueStarted) net->startTxQueue();
+  else if (restart) {
     // Let the family drain TX on its callout thread so this thread can keep delivering RX.
     // Service still invalidates a stall from an in-flight callback.
     oqService(net->fQueue, IOBasicOutputQueue::kServiceAsync);
@@ -239,13 +261,21 @@ UInt32 PianoUsbNet::sendFrame(mbuf_t packet, bool flow)
 }
 
 // The receive thread only (inputPacket calls must be serialized).
-void PianoUsbNet::deliver(const uint8_t *frame, uint32_t length)
+void PianoUsbNet::deliver(const uint8_t *frame, uint32_t length, uint64_t epoch)
 {
   if (!fInterface || !__atomic_load_n(&gEnabled, __ATOMIC_RELAXED)) { ++gCount.notUp; return; }
   mbuf_t m = allocatePacket(length);
   if (!m || mbuf_copyback(m, 0, length, frame, MBUF_DONTWAIT) != 0) {
     if (m) freePacket(m);
     ++gCount.receiveDrops;
+    return;
+  }
+  IOLockLock(gNetLock);
+  const bool current = epoch == gRxEpoch && gEnabled && gLinkUp;
+  IOLockUnlock(gNetLock);
+  if (!current) {
+    freePacket(m);
+    ++gCount.notUp;
     return;
   }
   fInterface->inputPacket(m, length);
@@ -293,12 +323,12 @@ void counts(char *line, unsigned size)
   const ncm::NetStats z = {}, &g = gGadget ? *gGadget : z;
   snprintf(line, size, "link %s, %s %s; to the Mac %llu frames %llu bytes (%u NTBs), from the Mac %llu frames %llu bytes (%u NTBs); "
            "NTB errors %u%s%s, bad datagrams %u; drops: send %llu (+%llu bad length), receive %u (queue) %llu (no mbuf) %llu (not up); "
-           "TX stalls %llu, restarts %llu, queue drops %u",
+           "TX stalls %llu, restarts %llu, queue drops %u, IN start drops %u",
            g.alt == 1 ? "up" : "down", bsdName() ? bsdName() : "(no name yet)",
            __atomic_load_n(&gEnabled, __ATOMIC_RELAXED) ? "up" : "down", gCount.sent, gCount.sentBytes,
            g.txNtbs, gCount.received, gCount.receivedBytes, g.rxNtbs, g.ntbErrors, g.lastError ? ", last: " : "",
            g.lastError ? g.lastError : "", g.badDatagrams, gCount.sendDrops, gCount.sendRefused, g.rxDrops, gCount.receiveDrops, gCount.notUp,
-           gCount.txStalls, gCount.txRestarts, gNet ? gNet->queueDrops() : 0);
+           gCount.txStalls, gCount.txRestarts, gNet ? gNet->queueDrops() : 0, g.txStartDrops);
 }
 
 // Publishes the controller once IOBSD is up (the family's interface needs BSD), then: link changes and received frames to macOS,
@@ -311,32 +341,39 @@ void netThread(void *arg, wait_result_t)
     matching->release();
   }
   gNet = publish(owner);
-  bool named = false, first = true;
+  bool named = false, first = true, publishedUp = false;
   uint64_t reported = 0, last[3] = {};
   for (;;) {
     IOLockLock(gNetLock);
     if (!gFromHost.used() && !gLinkChanged && !(gNet && gTxGate.needsService()) && !first) {
-      uint64_t deadline = 0;
-      clock_interval_to_deadline(1000, kMillisecondScale, &deadline);
-      IOLockSleepDeadline(gNetLock, &gFromHost, deadline, THREAD_UNINT);
+      if (gLinkUp) {
+        uint64_t deadline = 0;
+        clock_interval_to_deadline(1000, kMillisecondScale, &deadline);
+        IOLockSleepDeadline(gNetLock, &gFromHost, deadline, THREAD_UNINT);
+      } else {
+        IOLockSleep(gNetLock, &gFromHost, THREAD_UNINT);
+      }
     }
-    const bool changed = gLinkChanged || first, up = gLinkUp;
-    const bool serviceTx = gTxGate.needsService();
+    const bool changed = gLinkChanged || first, up = gLinkUp, lost = gCarrierLost;
+    const bool serviceTx = gTxFlow && (changed || gTxGate.needsService());
     const uint32_t bps = gLinkBps;
-    gLinkChanged = first = false;
+    gLinkChanged = gCarrierLost = first = false;
     IOLockUnlock(gNetLock);
     if (serviceTx && gNet) gNet->serviceTx();
     if (changed && gNet) {
+      if (publishedUp && lost && up) gNet->applyLink(false, 0);
       gNet->applyLink(up, bps);
+      publishedUp = up;
       IOLog("PianoDwc3: net: link %s%s\n", up ? "up: the Mac runs the NCM data interface" : "down", up ? (bps > 100000000 ? " (480 Mb/s)" : " (12 Mb/s)") : "");
     }
     unsigned taken = 0;
     for (unsigned k = 0; k < 256; ++k, ++taken) {   // a batch, then the link again
       IOLockLock(gNetLock);
-      const uint32_t n = gFromHost.get(gFrame, ncm::kMaxFrame);
+      const uint64_t epoch = gRxEpoch;
+      const uint32_t n = gLinkChanged ? 0 : gFromHost.get(gFrame, ncm::kMaxFrame);
       IOLockUnlock(gNetLock);
       if (!n) break;
-      if (gNet) gNet->deliver(gFrame, n);
+      if (gNet) gNet->deliver(gFrame, n, epoch);
       else ++gCount.notUp;
     }
     if (taken) pianonet::usbKick();   // room for the next NTB from the Mac
@@ -368,13 +405,18 @@ bool init(const ncm::NetStats *gadget, bool txFlow)
   gFromHost.buf = static_cast<uint8_t *>(IOMallocData(kQueueBytes));
   gFrame = static_cast<uint8_t *>(IOMallocData(ncm::kMaxFrame));
   gToHost.size = gFromHost.size = kQueueBytes;
-  return gNetLock && gToHost.buf && gFromHost.buf && gFrame;
+  if (gNetLock && gToHost.buf && gFromHost.buf && gFrame) return true;
+  freeBuffers();
+  return false;
 }
 
 bool startThread(IOService *owner)
 {
   thread_t thread = nullptr;
-  if (kernel_thread_start(netThread, owner, &thread) != KERN_SUCCESS) return false;
+  if (kernel_thread_start(netThread, owner, &thread) != KERN_SUCCESS) {
+    freeBuffers();
+    return false;
+  }
   thread_deallocate(thread);
   return true;
 }
@@ -421,6 +463,8 @@ void link(bool up, uint32_t bitsPerSecond)
   gLinkBps = bitsPerSecond;
   gLinkChanged = true;
   if (!up) {
+    gCarrierLost = true;
+    ++gRxEpoch;
     gToHost.clear();   // nothing stale for the next session
     gFromHost.clear();
     if (gTxFlow) gTxGate.requestReset();

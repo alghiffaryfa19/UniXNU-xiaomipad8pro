@@ -25,6 +25,8 @@ measure idle wakeups, since `wakeups/s` reflects the last completed counting win
 - `piano-bt=4`: the controller: HCI_Reset, the QCA version, 3.2 Mbit/s, the rampatch and NVM read at run time from the tablet's own
   `bluetooth_a`, logging off, HCI_Reset, the build label, the unit's address from the locally built ADT (private, never logged),
   HCI_Reset again, Read Local Version. The controller then idles (no host stack yet).
+  The NVM is the board's (`gngbtnv20.bXX` by the reported board id); this unit reports 0x0000, so `piano-bt-nvm-bid` (default
+  0x2e) picks `gngbtnv20.b2e` instead of the generic `.bin` (`=0` restores it; docs/drivers/bluetooth.md §8.8).
 - `piano-bt=5`: the level-4 controller at fixed 3.2 Mbit/s, IBS disabled, followed by a persistent byte-stream worker and
   `/dev/cu.BLTH` (root:wheel 0600, one open). The daemon's termios/IOSSIOSPEED calls record line settings; the worker owns the
   actual hardware configuration. RX backpressure retains bytes and leaves the hardware FIFO untouched when full. BlueTool's

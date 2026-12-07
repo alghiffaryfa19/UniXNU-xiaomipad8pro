@@ -8,6 +8,7 @@
 // Governor.h to its CPU caps, and machdep.piano_sleep's parse and its read resolved (EPERM: the boot arguments; ENOENT: absent).
 //   c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. policy_host.cpp -o /tmp/policy_host && /tmp/policy_host
 #include "Policy.h"
+#include "../../PianoA830/board/PianoGpuCeiling.h"
 #include "../../PianoThermal/Governor.h"   // PianoThermal's profile modes and caps: the end-to-end check of 5.2
 #include <cstdio>
 #include <cstring>
@@ -160,6 +161,40 @@ static void coverOnBattery()
   CHECK(run(e, in) == "");
 }
 
+static void rapidReopenAndReclose()
+{
+  for (const Power power : {Power::battery, Power::external}) {
+    for (const bool coalesced : {false, true}) {
+      Config config = actLid();
+      config.lidSleepAC = true;
+      Engine e(config);
+      Inputs in = base();
+      in.power = power;
+      e.step(in, 0);
+      in.lid = Lid::closed;
+      const Actions first = e.step(in, 1);
+      CHECK(first.n == (power == Power::battery ? 1u : 2u));
+      CHECK(first.n > 0 && first.a[0].value == kClamshellClosed);
+      if (power == Power::external) CHECK(first.n > 1 && first.a[1].value == kLidSleepNow);
+      ++in.lidOpens;
+      if (!coalesced) {
+        in.lid = Lid::open;
+        CHECK(str(e.step(in, 2)) == "root:kIOPMClamshellOpened user");
+      }
+      in.lid = Lid::closed;
+      const Actions second = e.step(in, 3);
+      const unsigned closeIndex = coalesced ? 1 : 0;
+      CHECK(second.n == first.n + closeIndex);
+      if (coalesced) {
+        CHECK(second.n > 1 && second.a[0].value == kClamshellOpened && second.a[1].kind == Kind::root);
+      }
+      CHECK(second.n > closeIndex && second.a[closeIndex].value == kClamshellClosed);
+      if (power == Power::external) CHECK(second.n > closeIndex + 1 && second.a[closeIndex + 1].value == kLidSleepNow);
+      CHECK(e.step(in, 4).n == 0);
+    }
+  }
+}
+
 static void bootClosed()
 {
   // A boot with the cover closed on battery: lock only until the cover has been open once.
@@ -196,6 +231,10 @@ static void coverRecovery()
   CHECK(e.powerKey(in, kLongPressMs, a, &why) == Key::passThrough && a.n == 0);
   in.screen = Screen::on;
   CHECK(e.powerKey(in, kLongPressMs - 1, a, &why) == Key::sleep && a.n == 1 && a.a[0].value == kSleepNow);
+  a.n = 0;
+  CHECK(e.powerKey(in, kLongPressMs - 1, a, &why, true) == Key::wakeDisplay && str(a) == "user");
+  a.n = 0;
+  CHECK(e.powerKey(in, kLongPressMs, a, &why, true) == Key::passThrough && a.n == 0);
 
   // Keep clamshell sleep disabled through an unplug while disarmed, then re-arm as the cover opens.
   in.power = Power::external;
@@ -267,6 +306,8 @@ static void keyboard()
   // Display off at t = 1000: within the hold-off, then a wake once.
   in.screen = Screen::off;
   run(e, in, 1000);
+  CHECK(!e.keyboardHoldoffPassed(in, 999) && !e.keyboardHoldoffPassed(in, 1999));
+  CHECK(e.keyboardHoldoffPassed(in, 2000));
   CHECK(!e.keyboardRise(in, 1500, out, &why) && out.n == 0);
   CHECK(e.keyboardRise(in, 2000, out, &why) && str(out) == "user");
   Actions again;
@@ -290,6 +331,18 @@ static void keyboard()
   run(e, in, 22000);
   Actions next;
   CHECK(e.keyboardRise(in, 23500, next, &why) && str(next) == "user");
+  // A display-on and another display-off may share one worker kick.
+  in.displayChanges += 2;
+  CHECK(!e.keyboardHoldoffPassed(in, 24000));
+  run(e, in, 24000);
+  CHECK(!e.keyboardHoldoffPassed(in, 24999) && e.keyboardHoldoffPassed(in, 25000));
+  Actions coalesced;
+  CHECK(!e.keyboardRise(in, 24999, coalesced, &why, in.displayChanges) && coalesced.n == 0);
+  CHECK(!e.keyboardRise(in, 25000, coalesced, &why, in.displayChanges - 2) && coalesced.n == 0);
+  CHECK(e.keyboardRise(in, 25000, coalesced, &why, in.displayChanges) && str(coalesced) == "user");
+  run(e, in, 26000);
+  Actions repeat;
+  CHECK(!e.keyboardRise(in, 26000, repeat, &why, in.displayChanges) && repeat.n == 0);
   // Display state unknown: never (nothing to time the hold-off by).
   Engine u(actLid());
   Inputs un = base();
@@ -571,6 +624,71 @@ static void highPowerMode()
   CHECK(pg(run(late, l)) == "profile:2");
   l.thermalProfiles = kThermalPerformance;
   CHECK(pg(run(late, l)) == "profile:3");
+}
+
+static void energySnapshotTransitions()
+{
+  struct Mode {
+    uint32_t flags, profile, gpuKhz;
+  };
+  const Mode modes[] = {
+      {0, kThermalBalanced, 0}, {kEnergyLow, kThermalSaver, 342000}, {kEnergyHigh, kThermalPerformance, 0},
+      {kEnergyMask, kThermalSaver, 342000},
+  };
+  Config c = actLid();
+  c.lid = false;
+  c.lpmOnly = true;
+  c.gpuNeeded = true;
+  c.thermalOwnsGpu = true;
+  for (Power power : {Power::battery, Power::external}) {
+    for (Thermal thermal : {Thermal::normal, Thermal::warm, Thermal::passive, Thermal::critical, Thermal::unknown}) {
+      for (bool sensorFault : {false, true}) {
+        const uint32_t protection = sensorFault || thermal >= Thermal::passive ? 160000 : 0;
+        for (const Mode &before : modes) {
+          for (const Mode &after : modes) {
+            Engine e(c);
+            Inputs in = base();
+            in.power = power;
+            in.thermal = thermal;
+            in.thermalProfiles = kThermalPerformance;
+            in.gpuClients = pianogpu::kCeilingClients;
+            pianogpu::CeilingSlots slots;
+            uint32_t profile = kThermalAuto;
+            auto apply = [&](const Mode &mode, uint64_t ms) {
+              in.setEnergyFlags(mode.flags);
+              const Actions a = e.step(in, ms);
+              CHECK(a.n <= 2);
+              for (unsigned i = 0; i < a.n; ++i) {
+                const Action &x = a.a[i];
+                if (x.kind == Kind::thermalProfile) {
+                  CHECK(x.value == mode.profile);
+                  profile = x.value;
+                  e.profileDone(x.value, Result::taken);
+                } else {
+                  CHECK(x.kind == Kind::gpuCeiling && x.client == pianogpu::kCeilingPolicy && x.value == mode.gpuKhz);
+                  CHECK(slots.set(x.client, x.value, nullptr));
+                  CHECK(x.client == kGpuClientPolicy && e.gpuDone(x.value, Result::taken, in.thermal, x.client).n == 0);
+                }
+              }
+              CHECK(profile == mode.profile && slots.khz[pianogpu::kCeilingPolicy] == mode.gpuKhz);
+            };
+            apply(before, 0);
+            // Policy and thermal can write concurrently on the real GPU. Check the result of both orderings.
+            for (bool tripFirst : {false, true}) {
+              if (tripFirst) CHECK(slots.set(pianogpu::kCeilingThermal, protection, nullptr));
+              apply(after, 1);
+              CHECK(slots.effective == (tripFirst && protection ? protection : after.gpuKhz));
+              if (!tripFirst) CHECK(slots.set(pianogpu::kCeilingThermal, protection, nullptr));
+              CHECK(slots.effective == (protection ? protection : after.gpuKhz));
+              CHECK(slots.set(pianogpu::kCeilingThermal, 0, nullptr));
+              CHECK(slots.effective == after.gpuKhz);
+              apply(before, 2);
+            }
+          }
+        }
+      }
+    }
+  }
 }
 
 static void profileUnsupported()
@@ -1202,6 +1320,7 @@ static void settingsSequences()
 int main()
 {
   table();
+  rapidReopenAndReclose();
   acDemandSleep();
   acRuntimeSwitch();
   acDemandEpochs();
@@ -1216,6 +1335,7 @@ int main()
   profile();
   lpmOnly();
   highPowerMode();
+  energySnapshotTransitions();
   profileUnsupported();
   thermalSharedSlot();
   ownGpuSlot();

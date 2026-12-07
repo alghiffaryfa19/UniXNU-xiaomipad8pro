@@ -108,30 +108,31 @@ piano_pm_llcc_island_ok(uint32_t reserved_ways, uint32_t bonus_ways)
 /* What each source read before the suspend. */
 struct piano_pm_wake {
 	uint32_t src;                   /* the sources armed */
-	bool     power_down, volume_down, usb_attached;
+	bool     pon_known, power_down, volume_down, usb_attached;
 	uint32_t open_samples;
 };
 
 /* Arm the wanted sources from their first readings (an *_ok false: that source did not read). The cover wakes by opening only
  * (armed when it reads closed: the hall line low); the keyboard's status line only with the cover open and its owner latching
- * rising edges (raw status) with nothing latched yet; USB on any attach change. */
+ * rising edges (raw status), after clearing the previous epoch's latch; USB on any attach change. */
 static inline void
-piano_pm_wake_arm(struct piano_pm_wake *b, uint32_t wanted, bool pon_ok, uint8_t pon, bool hall_ok, uint32_t hall_io,
-    bool kbd_ok, uint32_t kbd_cfg, uint32_t kbd_status, bool usb_ok, uint8_t typec_misc)
+piano_pm_wake_arm(struct piano_pm_wake *b, uint32_t wanted, bool pon_present, bool pon_ok, uint8_t pon, bool hall_ok, uint32_t hall_io,
+    bool kbd_ok, uint32_t kbd_cfg, bool usb_ok, uint8_t typec_misc)
 {
 	b->src = wanted;
 	b->open_samples = 0;
+	b->pon_known = pon_ok;
 	b->power_down = pon_ok && (pon & PIANO_PON_KPDPWR) != 0;
 	b->volume_down = pon_ok && (pon & PIANO_PON_RESIN) != 0;
 	b->usb_attached = usb_ok && (typec_misc & 1) != 0;
-	if (!pon_ok) {
+	if (!pon_present) {
 		b->src &= ~(uint32_t)(PIANO_SRC_POWER | PIANO_SRC_VOLUME_DOWN);
 	}
 	bool closed = hall_ok && (hall_io & 1) == 0;
 	if (!closed) {
 		b->src &= ~(uint32_t)PIANO_SRC_LID;
 	}
-	if (!hall_ok || closed || !kbd_ok || (kbd_cfg & PIANO_TLMM_RAW_STATUS) == 0 || (kbd_status & 1) != 0) {
+	if (!hall_ok || closed || !kbd_ok || (kbd_cfg & PIANO_TLMM_RAW_STATUS) == 0) {
 		b->src &= ~(uint32_t)PIANO_SRC_KEYBOARD;
 	}
 	if (!usb_ok) {
@@ -154,11 +155,12 @@ piano_pm_wake_check(struct piano_pm_wake *b, bool pon_ok, uint8_t pon, uint32_t 
 	if ((b->src & (PIANO_SRC_POWER | PIANO_SRC_VOLUME_DOWN)) && pon_ok) {
 		bool power = (pon & PIANO_PON_KPDPWR) != 0, volume = (pon & PIANO_PON_RESIN) != 0;
 		int r = 0;
-		if ((b->src & PIANO_SRC_POWER) && power && !b->power_down) {
+		if (b->pon_known && (b->src & PIANO_SRC_POWER) && power && !b->power_down) {
 			r = PIANO_PM_WAKE_POWER_KEY;
-		} else if ((b->src & PIANO_SRC_VOLUME_DOWN) && volume && !b->volume_down) {
+		} else if (b->pon_known && (b->src & PIANO_SRC_VOLUME_DOWN) && volume && !b->volume_down) {
 			r = PIANO_PM_WAKE_VOLUME_DOWN;
 		}
+		b->pon_known = true;
 		b->power_down = power;
 		b->volume_down = volume;
 		if (r != 0) {

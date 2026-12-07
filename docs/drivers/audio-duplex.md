@@ -1,12 +1,34 @@
-# B2 full-duplex audio: static analysis and RAM measurement plan
+# B2 full-duplex audio: cold speaker-open mic FIFO gap
 
 2026-11-27. Target: Xiaomi Pad 8 Pro (`piano`, SM8750). Source baseline:
-`d2ec099f0bfab762002187eebbadeb7f04bb4be8`, branch
-`codex/b2-audio-duplex-ana`. Analysis only: no driver changes, image build,
-tablet access, deployment or push. The protocol below proposes a later attended
-RAM session; it does not report measurements performed by this task.
+`48e17698db6439cb4c1f343157b40ceb3340a225`, branch
+`codex/b2-audio-duplex-gap-ana`. The [opt-in amplifier fix](#opt-in-amplifier-transitions)
+and its host validation follow the cold-open analysis. Installed `v13.1y12u` and its
+daily defaults stay unchanged. OWNER-1037's push hold runs until
+**2026-11-30 10:37 SGT**. The RAM protocol requires a separately scheduled session.
 
-The reported failure is occasional playback dips/stutters when microphone
+The specific transition under analysis is the installed `v13.1y12q`
+[inst-y12q-obs6 Capture 2](../results-2026-11-27.md#installed-microphone-and-active-duplex-inst-y12q-obs6):
+one **1,776-frame / 37 ms** mic FIFO deficit at cold speaker graph open with
+`duplex-hold=0`, then **+0 further missing frames over seven seconds** and
+zero reported ADSP/HAL faults. Capture lasted 11.60 s / 556,800 frames;
+speaker `underruns=0`, `spk_starts=1`, `failed=0`, `fallbacks=0`, with clean
+GLINK and mic release. This is existing installed evidence, not a new run on
+`v13.1y12u` or a new measurement by this analysis.
+
+**Finding:** the exact host starvation path is the speaker plan's terminal
+local **"amplifiers on"** action, after graph START, on the same worker that
+copies mic READ_DONE and reposts READs. Four sequential FS19xx starts request
+**40 ms of sleep plus I²C/service time** while the independent input engine
+continues draining its FIFO. The new clean-room model reproduces a one-time
+1,776-frame shortage with zero faults and a clean seven-second tail under
+explicit synthetic starting conditions. `duplex-hold` does not remove this
+path. The installed summary lacks the action timestamps and FIFO fill needed
+to attribute its exact event uniquely; a concurrent firmware clock/graph stall
+remains `unknown`. **37 ms is the missing-sample duration, not a measured
+37 ms lock hold, graph command latency or DMA outage.**
+
+The earlier analysis also covers occasional playback dips/stutters when microphone
 capture starts or runs alongside playback. Independent functional passes do
 not close sustained duplex continuity. The
 [calibrated AVFoundation result](../results-2026-11-27.md#calibrated-microphone-and-c920-playback)
@@ -17,10 +39,12 @@ That provides limited acoustic overlap evidence, not a long duplex stress or
 input-open transition test against uninterrupted output. The
 [installed idle baseline](../results-2026-11-27.md#audio-duplex-baseline)
 reports `timing=0`, protection request 3, MIPLAY request 1, gain 243 and healthy
-idle GLINK. It explicitly leaves the active concurrent ledger pending.
+idle GLINK. That earlier idle observation left the active concurrent ledger
+pending; the later installed Capture 2 above supplies bounded active evidence.
 
-**Finding:** input startup does not explicitly restart Speaker in our code.
-Apple HAL/VirtualAudio may reconfigure its duplex route; that behavior remains
+For that reciprocal playback symptom, input startup does not explicitly
+restart Speaker in our code. Apple HAL/VirtualAudio may reconfigure its
+duplex route; that behavior remains
 unobserved for the failing window. There is a concrete shared-worker stall
 exposure at VA startup, despite separate host engine threads and buffers.
 Signed sound age and the default `period240` speaker burst reserve are already
@@ -31,7 +55,8 @@ audible failure without synchronized active evidence.
 ## Evidence boundaries and reference pin
 
 Source citations use repo-relative `file:symbol` references at the source
-baseline. To keep the tables readable:
+baseline; the cold-open table adds exact production line numbers. To keep
+the tables readable:
 
 - `A/` expands to `package/PianoAudio/`.
 - `N/` expands to `package/PianoMicNS/`.
@@ -39,8 +64,8 @@ baseline. To keep the tables readable:
 - `K/` denotes a path relative to the **Linux** repository at
   `7f8d6bedde479a01f4a05d6d0581b43c7fd20a01`.
 
-The Linux comparison was read using `git show` at that exact commit, including
-the board DTS, PCM, GPR, GLINK, VA and FS19xx sources. The reference checkout's
+The earlier Linux comparison was read using `git show` at that exact commit,
+including the board DTS, PCM, GPR, GLINK, VA and FS19xx sources. The reference checkout's
 HEAD differs; it is not substituted for the pin. Linux is a behavioral
 specification; no GPL implementation is copied.
 
@@ -52,6 +77,210 @@ revisions. Current source resolves differences: the DSP transport exists,
 Mic is mono at the HAL, the shared worker sleeps 5 ms while running, and the
 default reader requires current-epoch PCM before unmute. Historical narrative
 or a passing host assertion is not installed acceptance.
+
+## Cold speaker-open gap: exact path and causal limit
+
+### End-to-end host path
+
+The relevant order is **Mic already primed -> cold Speaker joins**. Input
+startup's VA sleeps are the reverse transition and cannot explain this path
+as a fresh VA-on action. With request `spk=3`, the protection variant is
+endpoint-owned TDM clocks; MIPLAY request 1 inserts its graph. Both protected
+and passthrough plans end with the same synchronous amplifier action.
+
+| Boundary | Production evidence at the baseline | Consequence |
+| --- | --- | --- |
+| Speaker StartIO and first nonzero PCM | `A/PianoAudioDevice.cpp:485,543–555`; `A/AudioLive.c:180–228` (`audio_live_running`, `audio_live_play`) | Output intent/epoch changes; input intent, priming and FIFO are retained. First sound while not accepting sets the wake flag. |
+| Worker drains replies, then ticks | `A/AudioDsp.cpp:676–703,725–726` (`liveRun`); `A/AudioLive.c:1985–1987` | One worker drains the inbox, runs speaker before mic, then sleeps. The input engine is a separate thread. |
+| Cold speaker plan selection | `A/AudioLive.c:873–954,1376–1392` (`spk_begin`, `spk_tick`) | Hold gate, speaker DMA zero, protection/MIPLAY staging, then `plan_send(&splan)`. Mic DMA lives at a separate offset. |
+| OPEN / configuration / PREPARE / START | `A/AudioSpkProt.c:767–805` (`spk_plan_init`) | Map -> speaker OPEN -> MIPLAY OPEN -> stream OPEN -> V/I OPEN/START -> speaker/MIPLAY/stream PREPARE/START -> **local amplifiers on**. Request 3 omits the CPU TDM PRM request at 767. |
+| Asynchronous control serialization | `A/AudioLive.c:506–550,1727–1754` (`others_busy`, `plan_send`, `capture_tick`) | One outstanding plan command; pending OPEN/START returns to the loop. Mic PCM READs bypass `others_busy`. There is no host mutex held for the remote answer. |
+| Blocking local dispatch | `A/AudioLive.c:538,663–677`; `A/AudioSequence.c:40–54`; `A/AudioSpkProt.c:636,805` | `plan_send -> ar_seq_next -> st->local -> amps_on -> base.amps_on -> live_amps_on -> audio_amps_start_capped`. This call cannot return to either mic service boundary until all four starts finish. |
+| Four physical amp starts | `A/AudioAmps.c:168–181`; `A/Fs19xx.c:262–285`; `A/AudioBoard.cpp:193–196` | Sequential register reads/writes and **four × `sleep_us(10000)`**, implemented by `IOSleep(10)`. Sleeps release CPU time but retain this worker's execution. Requested sleep is a lower contribution, not an upper wall-time bound. |
+| Completions wait outside the FIFO | `A/AudioDsp.cpp:46,697`; `A/AudioDspLink.c:64–85`; `A/AudioLive.c:2027–2037,1618–1687` | PianoPower may still receive READ_DONE into the copy-only inbox. Only this worker validates the slot and mixes/copies stereo DMA into the mono FIFO. Receipt alone supplies no HAL PCM. `onReceive` does not wake the worker. |
+| Input keeps consuming | `A/PianoAudioDevice.cpp:533–545,558–559`; `A/AudioDsp.cpp:268–278`; `A/AudioLive.c:231–262`; `A/AudioSafety.c:245–257` | Every 240 frames / 5 ms: `dspCapture -> audio_live_capture -> audio_ring_read`. Once primed, exhaustion returns fewer frames, increments both FIFO underruns and HAL missing, and writes zeros to the mapped ring. It does not set `input_fault` or re-prime. |
+| Recovery and timeout | `A/AudioLive.c:1744–1754,2000`; `A/AudioSequence.c:367–383,426–430`; `A/AudioSession.h:45` | After the local action, mic tick can repost only slots whose DONE was processed. Next inbox drain copies pending PCM; normal READ delivery resumes. A tens-of-ms deficit can stay below the **250 ms** late guard and leave errors/faults at zero. |
+| Speaker close is another exposure | `A/AudioSequence.c:58–65`; `A/AudioAmps.c:224–230`; `A/Fs19xx.c:234–240` | Reverse undo runs local amp-off before graph STOP/CLOSE: four × 35 ms plus I²C on the same worker. Hold also does not isolate this longer stop transition. It is separate from the reported cold-open event. |
+
+For navigation: [worker](../../package/PianoAudio/AudioDsp.cpp),
+[live state machine](../../package/PianoAudio/AudioLive.c),
+[protected graph plan](../../package/PianoAudio/AudioSpkProt.c),
+[sequencer](../../package/PianoAudio/AudioSequence.c),
+[amp group](../../package/PianoAudio/AudioAmps.c),
+[FS19xx](../../package/PianoAudio/Fs19xx.c).
+
+### Why 1,776 frames does not identify a 37 ms stall
+
+Let `F0` be readable mono FIFO frames at the last delivery, `C` the frames
+requested by the input engine before delivery resumes, and `P` any frames
+actually copied into that FIFO in between. For one continuous exhaustion
+interval with no overflow or trim, missing frames are `max(0, C - F0 - P)`.
+Queued READs, DSP DMA storage and already-received inbox packets do not count
+as `P`. Four queued 480-frame READs provide at most 40 ms of remote lead;
+they cannot refill the host FIFO during the local action. Delayed reposting
+can also exhaust that remote lead; DSP continuity then remains unobserved.
+
+`A/AudioLive.h:59–68` declares an 8192-frame capacity, 1920-frame controller
+center and nominal **960-frame / 20 ms trough**. The trough is a design budget,
+not an enforced minimum at every action boundary. Controller slips and poll/
+consumer phase change `F0`; capacity is not guaranteed ready PCM. A 37 ms
+missing total can therefore result from a longer delivery blackout after the
+reserve drains. A nonmultiple of 240 is legal: `audio_ring_read` consumes the
+last partial batch and counts only its deficit. Intentional single-frame
+`mic_drops`/`mic_repeats` are distinct from `fifo-missing`/HAL `missing`.
+
+The software defect is established: **unbounded local speaker transition work
+shares the only capture completion-copy/repost owner, without a reserve gate
+or independent capture service**. It is a sufficient cause in the model.
+The retained installed summary has no per-command/action/READ_DONE timeline
+or starting fill, so it does not prove the gap began during the terminal amp
+action. If detailed timestamps put the gap entirely inside an earlier OPEN,
+that would require another cause. The phrase "cold graph open" in a phase
+summary cannot establish an OPEN opcode interval.
+
+### Cold-open check table
+
+`ours-OK` means an inspected source invariant or the explicitly bounded
+observation; `ours-missing` means a missing protection/measurement. Neither
+status asserts that firmware behavior was measured.
+
+| Check / competing explanation | Status | Result and remaining evidence |
+| --- | --- | --- |
+| Installed active duplex after the transition | `ours-OK` | Existing Capture 2: +0 missing over remaining 7 s, speaker underruns 0, reported faults 0. This closes only that bounded tail. |
+| FIFO shortage accounted separately from capture fault | `ours-OK` | Short FIFO reads only increment missing; the 250 ms pump guard is separate. Zero faults is compatible with this starvation path. |
+| OPEN/START answer gate leaves mic PCM service available | `ours-OK` | Only control plans use `others_busy`. The graph test verifies mic completions advance during plan setup before the local action. |
+| Host GPR enqueue lock released before remote round trip | `ours-OK` | `P/PianoAdsp.cpp:1002–1043,1323–1356`: enqueue mutex covers copy/count; `pumpSends` releases it before GLINK send. No round-trip host lock hold is present. |
+| Amp local actions isolated from capture copy/repost | `ours-missing` | Exact call chain above; >=40 ms requested start sleeps and >=140 ms requested stop sleeps, plus bus/scheduler work. |
+| FIFO reserve checked before local speaker transition | `ours-missing` | `live_amps_on`/`plan_send` inspect no input reserve and provide no capture service yield. A nominal trough does not bound this action. |
+| Firmware GPR/SPF lock, TDM/DMA reconfigure or shared LPASS root pause | `unknown` | Firmware internals and clock/XRUN events are absent. VA codec DMA TX0 and secondary TDM are distinct endpoints; shared ADSP resources could still interfere. Host reproduction needs no such pause, but cannot exclude one in Capture 2. |
+| Mic ring drain accounting | `ours-OK` | Ring accounts readable/short frames correctly; timer continues at 240/5 ms. Drain explains how missing is exposed, without identifying why producer delivery stopped. Existing healthy-supply FIFO tests pass. |
+| `duplex-hold` bounds this amp-start stall | `ours-missing` | Values 1/3 retain the same speaker plan/local action; all three values reproduce the modeled gap. This is not a fix for host blocking. |
+| Exact installed-event boundary attribution | `unknown` | Need FIFO fill + next HAL deadline, last copy/repost, amp entry/exit and OPEN/START/READ_DONE timestamps on one clock. Current `gTickMaxUs` updates only if speaker was already unmuted (`A/AudioDsp.cpp:699–703`), excluding this cold start. |
+
+### Clean-room reproduction and conditional service bound
+
+[duplex_cold_open_host.c](../../package/PianoAudio/tests/duplex_cold_open_host.c)
+includes production `AudioLive.c` and reuses `live_host.c`'s synthetic DSP,
+register and private-file fixtures. It does not copy firmware/vendor data.
+The inherited bus models each transfer as **300 µs**; the new adapter lets
+the independent HAL keep consuming throughout every bus operation and sleep.
+The unmodified fixture's `sleep_us` just advances simulated time, which is
+why its passing duplex test alone did not test continuous drain during amp
+sleeps. The new test also confirms capture completions stop advancing inside
+the local action while continuing during asynchronous graph setup.
+
+| Synthetic starting condition, same real speaker plan | Result for hold 0 / 1 / 3 |
+| --- | --- |
+| Mic already primed, fixture's 2400-frame ready fill at amp entry | 48 bus transfers × 300 µs + four × 10 ms sleeps = **54.4 ms** worker occupancy; one 240-frame deficit; +0 over the following 7 s. |
+| Explicitly select 864 ready frames at that same boundary | Same 54.4 ms action; eleven 240-frame reads consume 2640 frames, leaving **2640 − 864 = 1776 missing**, zero capture faults/late/errors/timeouts/fallbacks; +0 over the following 7 s. |
+| Independent FIFO arithmetic witness: 1104 ready frames and twelve reads during a 60 ms delivery blackout | **2880 − 1104 = 1776**; healthy supply resumes for 7 s with no further missing or overrun. A different blackout/reserve pair gives the same counter. |
+| Separate capture-service schedule at completion/FIFO boundary, 960 initial frames, healthy 480-frame/10 ms DSP supply | All phases of 1/5/10/15 ms service intervals pass seven seconds with zero missing/overrun/full drops, and at most four pending returns. This models the scheduling proposal; it does not implement another kernel worker. |
+
+The selected 864-frame fill is an injected test condition, **not measured
+installed fill**. The fixture eagerly delivers replies outside the local
+action, rather than modeling PianoPower's 20 ms polling or all worker sleeps;
+54.4 ms is a synthetic occupancy, not an installed upper bound. The 697
+additional reserve/read-count combinations check the deficit equation.
+The suite passes **67,617 checks** under ASan/UBSan. Matching 1,776 is a
+counterexample establishing sufficiency and non-uniqueness, not a fitted
+hardware timing trace.
+
+`duplex-hold=1` moves the two LPASS votes to a first-path/last-path hold;
+`3` also holds VA MCLK. It skips only the first two/three mic plan steps
+(`A/AudioSequence.c:250–257,313–320`). With Mic already up under hold 0,
+its own votes/MCLK already span the speaker start. A late hold request is
+not applied to that run (`A/AudioLive.c:609–611`). No hold value removes
+speaker TDM endpoint START, amp starts or their sleeps, and no host evidence
+establishes a firmware clock-stall bound from holding these resources.
+
+## Opt-in amplifier transitions
+
+`piano-audio-async-amps=1` enables the stepped path at live levels 8–10.
+The default `piano-audio-async-amps=0` selects the original synchronous
+start and stop calls and relative worker sleep. The protection, MIPLAY,
+`duplex-hold`, gain caps, PCM priming, and level 4–7 setup keep their
+existing policies.
+
+At level 10, setting the speaker to 0% enables stepped transitions for the
+rest of the boot. This lets the owner service capture during speaker shutdown
+and during restart when volume rises.
+
+`AudioLive.c:amp_tick` executes one bus phase on each worker pass, after
+capture reposting. The start phase programs I²S and PLL, then powers up
+the muted amp and sets gain. A deadline at least 10 ms after those writes
+gates temperature-sense enable. All four amps finish before speaker
+priming, with the existing test, passthrough, and protected caps of 160,
+231, and 243. Shutdown mutes the group first, then powers each slot down
+and waits at least 35 ms before disabling its internal blocks. The
+[pinned Linux contract](#pinned-linux-comparison) supplies the per-amp waits.
+The driver keeps the same slot and register order as the synchronous path
+and uses monotonic microsecond deadlines measured after the bus writes.
+
+The speaker sequence owns its pending local step through completion.
+Other control plans wait at `others_busy` while capture READs can still
+be copied and reposted. `liveRun` anchors its wait to the iteration start
+during the amplifier action, so bus work uses part of the 5 ms running
+interval. Startup or teardown wall time can increase because a deadline
+is serviced on a worker pass. The 5 ms target depends on bus, scheduler,
+and transport service.
+
+StopIO or a new output epoch can cancel a partial start. The reverse
+sequence powers down every touched amp while the speaker graph and clock
+remain up. A startup NACK takes that same undo path. A shutdown NACK
+causes hardware reset before graph release. Sleep takes any outstanding
+graph reply before unwinding and preserves the configured amps for rearm.
+Local shutdown can progress during sleep under charger quiet. A terminal
+guard-off or unsafe sleep asserts reset and discards the unfinished amp
+steps. Capture, graph, and DMA ownership remain on the original worker.
+
+The extended [duplex host test](../../package/PianoAudio/tests/duplex_cold_open_host.c)
+polls the real live state machine and models a 240-frame HAL consumer and
+healthy 480-frame DSP supply. Both variants start each measured action with
+864 ready frames and the same consumer phase. The synchronous worker
+occupancy includes 300 µs per transaction. Missing frames are counted
+through the first following completion poll.
+
+| Speaker transition with Mic primed | Synchronous worker occupancy | Stepped capture poll gap | Missing frames, synchronous → stepped |
+| --- | ---: | ---: | ---: |
+| Cold startup | 54.4 ms | ≤5 ms | **1,776 → 0** |
+| Shutdown | 144.8 ms | ≤5 ms | **6,096 → 0** |
+
+The test checks every bus transfer for identical order and values, all
+four minimum waits for each direction, and capture reposts on each pass.
+It also covers a third-slot NACK during startup and teardown, rapid
+StopIO/StartIO, sleep and rearm with and without charger quiet, terminal
+guard-off during shutdown, and the three gain caps. The shutdown deficit
+and the selected FIFO reserve are host model inputs and results. Installed
+Capture 2 measured only the cold-open deficit.
+
+The kernel logs up to 16 `audio-amp-transition` records per boot in both
+modes. Each records the selected mode, direction, result, monotonic start
+and duration, maximum amp step time, minimum sampled primed Mic FIFO
+fill (`-1` when unprimed), and the number of capture periods delivered
+during the action. Compare these fields with `mic HAL` and `mic frames`
+counters across the amp boundary. The synchronous action counts as one
+step for this measurement.
+
+### Existing host-suite coverage audit
+
+All existing `A/tests/` host suites were inspected; the wrapper runs its 20
+C/C++ suites with ASan/UBSan (plus the new suite). Two standalone C++ stress
+suites are separately discovered by `scripts/ci/self-tests.py`.
+
+| Existing suite(s) | Relevant coverage and limit |
+| --- | --- |
+| `audio_host.cpp`, `level_dictionary_host.cpp`, `control_host.c`, `timing_host.c` | Device role/controls, ABI, fixed ring and batching contracts; no actual HAL scheduler or amp occupancy. |
+| `gpr_host.c`, `audioreach_host.c`, `dsplink_host.c` | GPR wire format, graph packets, inbox and guard behavior; no firmware execution-time or SPF lock model. |
+| `sequence_host.c`, `spkprot_host.c` | Plan order, reverse undo, pump validation, protection/MIPLAY graph/clock variants and held prefixes; local success is synchronous, not a mic service deadline. |
+| `fs19xx_host.c`, `amps_host.c`, `preset_host.c`, `va_host.c` | Register ordering, real requested sleeps, group safety, synthetic preset/FAT and VA/pin sequencing; no concurrent HAL during amp waits. |
+| `pcm_host.c`, `tap_host.c`, `prime_host.c`, `mic_fifo_host.c` | Ring capacity, PCM/fades, tap publication, speaker ledger replay and sparse recorded mic byte/count replay; supply schedules do not reconstruct this cold-open event. |
+| `session_host.c`, `live_host.c` | Full initialization, graph lifetime/fault/unwind, hold A/B, clocks and duplex; default amp sleeps advance model time without continuous consumer drain. |
+| `duplex_schedule_host.c` | Real FIFO and speaker refill boundaries; wake-counter ambiguity and batch480 reserve defect, not this amp action. |
+| `duplex_timing_model_host.cpp`, `audio_glink_spkprot_stress_host.cpp` | Synthetic dual engine timing, output/input transitions, transport pressure, protection, thermal/fallback/sleep cases; still synthetic firmware/clock behavior, and inherit the base amp-sleep adapter. |
+
+Baseline required command: `python3 scripts/ci/self-tests.py --only package/PianoAudio/`
+passed **3 runners, 0 failures, 20 wrapper-owned skips, 0 undiscoverable tests**.
+The final run/check results are recorded at the fix-image gate below.
 
 ## Paths, clocks and period240
 
@@ -185,9 +414,10 @@ guards a wake flag and condition sleep; sleeping releases the lock. There is
 no evidence of a shared speaker/mic device-lock deadlock.
 
 The shared execution owner is `A/AudioDsp.cpp:liveRun`: health read -> inbox
-drain -> `audio_live_tick` -> registry work -> relative sleep. `audio_live_tick`
-services speaker, mic, then clock hold; running paths return 5 ms, transitions
-2 ms, both down 2000 ms. Work time, scheduler delay and sleep are additive.
+drain -> `audio_live_tick` -> registry work -> sleep. `audio_live_tick`
+services speaker, mic, then clock hold and any stepped amp action. Running
+paths return 5 ms, transitions 2 ms, both down 2000 ms. The default uses
+relative sleep, so work time, scheduler delay and sleep are additive.
 `onReceive` only copies a packet into the 16 × 512-byte SPSC inbox
 (`A/AudioDspLink.c:audio_inbox_put`); **it does not wake this worker**.
 Completion drain includes capture DMA loads, mixing, statistics and optional
@@ -198,8 +428,8 @@ across speaker, microphone, protection monitor and hold plans. A 2000 ms
 answer deadline is asynchronous state-machine time, not a mutex held while
 waiting. PCM READ/WRITE loops in `spk_stream_tick` and `capture_tick` do not
 use `others_busy`; they can enqueue while a control answer is pending.
-`A/AudioSequence.c:ar_seq_next` executes **local actions synchronously**,
-blocking both pumps even when they sleep rather than consume CPU.
+`A/AudioSequence.c:ar_seq_next` runs local actions inline. The amp callbacks
+can yield with a pending step when `piano-audio-async-amps=1`.
 
 `A/AudioDsp.cpp:sessionSend` enqueues on PianoPower's `adsp_apps` channel.
 `P/PianoAdsp.cpp:piano_adsp_send_keep` holds `gClientLock` around a bounded
@@ -221,8 +451,8 @@ Host `in_flight` includes consumed buffers whose DONE is not yet processed.
 | Shared-worker occupancy | Exact source, bound and implication |
 | --- | --- |
 | VA power-up while speaker plays | `A/AudioVa.c:decimator_up`, `audio_va_on` call 1 + optional 1 + 1 + 6 ms sleeps for each of two decimators: **16–18 ms requested sleeps**, plus mapping/MMIO/logging and scheduler delay. `A/AudioBoard.cpp:vaSleep` uses `IOSleep`. The suggested 16–21 ms interval is a measurement hypothesis; 21 ms is not a source-proven upper bound. |
-| Amp startup while capture runs | `A/AudioAmps.c:audio_amps_start_capped` calls `A/Fs19xx.c:fs19xx_start` sequentially: four × 10 ms sleeps = at least 40 ms requested sleep plus I2C. Capture completion processing/reposting pauses during this local action. |
-| Amp shutdown while capture runs | `audio_amps_off` -> `fs19xx_shutdown`: four × 35 ms = at least 140 ms requested sleep plus I2C. Speaker idle/fallback teardown can exceed input's nominal 20 ms trough and four posted READ periods. This is a transition exposure, not proof of recurring steady dips. |
+| Amp startup while capture runs, default mode | `A/AudioAmps.c:audio_amps_start_capped` calls `A/Fs19xx.c:fs19xx_start` sequentially: four × 10 ms sleeps = at least 40 ms requested sleep plus I2C. Capture completion processing/reposting pauses during this local action. |
+| Amp shutdown while capture runs, default mode | `audio_amps_off` -> `fs19xx_shutdown`: four × 35 ms = at least 140 ms requested sleep plus I2C. Speaker idle/fallback teardown can exceed input's nominal 20 ms trough and four posted READ periods. |
 | Amp status/gain service | `A/AudioLive.c:spk_stream_tick`, `status_sample`; `A/AudioAmps.c:audio_amps_poll`: refill first, then one register read or one amp gain write per pass. A full group has 24 reads, now spread across passes; diagnosing a current monolithic 24-read stall would be incorrect. Default status interval is 500 ms; actual bus/stretch/service cost is unmeasured. |
 | Protection/VBAT monitor | `A/AudioLive.c:mon_tick`, `live_report`; `A/AudioSpkProt.c:spk_monitor_plan`: every 2000 ms, battery registry lookup, optional DAP pregain SET, VBAT SET and live-data GET; first monitor starts immediately after stream-up. Waits are asynchronous; lookup, staging, parsing and four log lines occupy the worker. Monitor parameters do not overlap PCM. |
 | Logging / health / publication | `A/AudioDsp.cpp:micHalReport`, `dspCapture`, `liveRun`; `A/AudioLive.c:audio_live_mic_report`: synchronous input-engine reports about every second under its device lock, worker reports about every second, registry updates, health lock and completion mixing. Bounds/correlation are missing. Local mutexes, global logging resources or preceding iterations can delay service. |
@@ -344,7 +574,7 @@ RNNoise as its cause.
 | `K/drivers/soc/qcom/apr.c:apr_callback`, `apr_rxwq`, `gpr_do_rx_callback`, `pkt_router_send_svc_pkt` | RX queues a single-thread workqueue and invokes graph callbacks outside the service-list lock; TX uses a per-service lock and `rpmsg_trysend`. Our RX callback only copies, with no immediate audio-worker wake. |
 | `K/drivers/rpmsg/qcom_glink_native.c:qcom_glink_tx`, `qcom_glink_trysend` | Shared TX spinlock protects FIFO writes; blocking waits drop it. Linux also shares FIFO/intents, so sharing alone does not explain why one platform stutters. |
 | `K/sound/soc/codecs/lpass-va-macro.c:va_macro_enable_dec`, `va_dmic_clk_enable`, `va_macro_runtime_resume` | Same decimator/HPF/DMIC sequencing class, including 1/1/1/6 ms waits per decimator and runtime clock management. Linux DAPM operations are not inline local actions in `apr_rxwq`; ours run on the common audio worker. |
-| `K/sound/soc/codecs/fs19xx.c:fs19xx_start_work`, `fs19xx_dai_trigger`, `fs19xx_start_up`, `fs19xx_shut_down` | Per-amp mutex and delayed startup work, 10–11 ms startup and 35 ms shutdown sleep. Our common audio worker executes four starts/shutdowns sequentially. |
+| `K/sound/soc/codecs/fs19xx.c:fs19xx_start_work`, `fs19xx_dai_trigger`, `fs19xx_start_up`, `fs19xx_shut_down` | Per-amp mutex and delayed startup work, 10–11 ms before temperature-sense enable and 35 ms between power-down and internal-block disable. Both PianoAudio modes execute the four slots sequentially. |
 | `K/arch/arm64/boot/dts/qcom/sm8750-xiaomi-piano-desktop.dts:/sound`, `&q6apmbedai`, `&lpass_vamacro`; `K/sound/soc/qcom/sc8280xp.c:sc8280xp_tdm_hw_params` | Relevant board endpoints, TDM slot geometry and VA clocks agree. No board V/I/MIPLAY concurrent performance evidence is provided. Generic `audioreach_speaker_protection*` helpers do not prove those graphs run on this board. |
 
 ## Path & Check Matrix
@@ -374,7 +604,7 @@ behavior. Shared ownership is explicit instead of being a fourth status.
 | VBAT/live-data/pregain monitor isolation | `ours-OK` | `A/AudioLive.c:mon_tick`; `A/AudioSpkProt.c:spk_monitor_plan`, `spk_plan_init`: separate parameters and asynchronous answers; worker cost remains unmeasured. |
 | Shared-worker worst-case occupancy bound | `ours-missing` | `A/AudioDsp.cpp:liveRun`; `A/AudioSequence.c:ar_seq_next`: synchronous VA/amp actions, logging, relative sleeps; tick max excludes inbox drain/sleep. |
 | Refill-first sliced amplifier status | `ours-OK` | `A/AudioLive.c:spk_stream_tick`, `status_sample`; `A/AudioAmps.c:audio_amps_poll`: one field per pass. Bus duration is `unknown`. |
-| Amp transitions isolated from capture repost | `ours-missing` | `A/AudioAmps.c:audio_amps_start_capped`, `audio_amps_off`; `A/Fs19xx.c:fs19xx_start`, `fs19xx_shutdown`: common-worker sleeps block both pumps. |
+| Amp transitions yield to capture repost | `ours-OK` with opt-in | `A/AudioLive.c:amp_tick` and `A/AudioAmps.c:audio_amps_step` separate bus phases with deadlines. Default synchronous sleeps still block both pumps. |
 | Control serialization separate from PCM pumps | `ours-OK` | `A/AudioLive.c:others_busy`, `plan_send`, `spk_stream_tick`, `capture_tick`: PCM independent of control-answer gate. |
 | Completion inbox bounds / copy-only receive | `ours-OK` | `A/AudioDsp.cpp:onReceive`; `A/AudioDspLink.c:audio_inbox_put`, `audio_inbox_get`: 16 × 512 bytes with overflow/oversize counts. |
 | Completion wake and live inbox-loss export | `ours-missing` | `onReceive` does not call `liveWake`; no steady live sysctl exports `gInbox.dropped`/`too_long`. Do not invent an inbox sysctl. |
@@ -396,7 +626,7 @@ behavior. Shared ownership is explicit instead of being a fourth status.
 | NS timestamps and cached sample-time reads | `ours-OK` | `N/PianoMicNS.c:GetZeroTimeStamp`, `produce`, `DoIOOperation`, `propertyData`: host-derived 16384-frame anchors, 70 ms latency, domain 0. |
 | NS worst-case callback time / HAL serialization | `unknown` | Same functions and shared `gCore`/`gRing`; StartIO/StopIO use `gLock`, IO callback does not. Need route/client-count and deadline evidence. |
 | Failure/quiet/sleep lifecycle | `ours-OK` | `A/AudioDspLink.c:adg_observe`; `A/AudioLive.c:stream_fault`, `mic_fault`, `go_off`, `audio_live_sleep`; `A/PianoAudioDevice.cpp:piano_audio_devices_power`: explicit guard stops/reanchor confounders. |
-| Sustained acoustic duplex and coded continuity | `unknown` | Reported symptom, short calibrated result and idle baseline above. Requires active protocol; absent evidence remains unknown. |
+| Longer acoustic duplex and coded continuity | `unknown` | Installed Capture 2 establishes seven clean seconds after its cold-open deficit; a coded 60-second continuity run and reciprocal transitions remain future work. |
 
 ## One-boot RAM measurement protocol
 
@@ -487,7 +717,7 @@ insufficient.
 | Observable, exact producer | Required fields / interpretation |
 | --- | --- |
 | `A/PianoAudioDevice.cpp:startIO`, `run` | `HAL ring: output/input` mode, ring, period, seed; `HAL ring read` periods/sound/frames/write-end; `mic HAL stop`; per-direction `HAL wake` late-periods/max-us. Pair stop reports to starts. Do not invent sysctls for `piano_audio_dev_*` globals. |
-| `A/AudioDsp.cpp:dspRunning` | `IO window start: warm`; `IO window stop`: sound, underruns, skips, fifo-dropped, polls, tick-max-us, slice-tick-max-us. Tick max excludes inbox drain/health/sleep. |
+| `A/AudioDsp.cpp:dspRunning`, `A/AudioLive.c:amp_trace_end` | `IO window start: warm`; `IO window stop`: sound, underruns, skips, fifo-dropped, polls, tick-max-us, slice-tick-max-us. Tick max excludes inbox drain/health/sleep. The bounded `audio-amp-transition` records cover cold on and off in both modes. |
 | `A/AudioLive.c:dx_report` | `duplex-obs1`: elapsed ms, refill/Mic-up ticks, minimum host in-flight depth, depth-0/≤1 ticks, largest WRITE-send gap, queue-full delta, signed/OLD policy, ahead stamps, fades and fades-as-silent. Depth 0 is a host observation, not a DSP XRUN event. |
 | `A/AudioDsp.cpp:ledgerRead`; `A/AudioLedger.h` | Keep header `written`, `overwritten`, `capacity=128` and all CSV columns. Events: 1 refill anomaly, 2 start, 3 stop, 4 park, 5 rearm, 6 prime, 7 initial lead. Fields: `ms`, epoch, mode, want_out, fill_before/after, want/got/missing, producer_ms/frames/late_us, sent/returned/inflight/done_batch, monitor_start/end/field, skips/drops/repeats/slip, hal_sample/host/writeEnd, missing_total, boundary_ms, sleep_gen, state, U. |
 | Ledger caveats | It records anomalies/boundaries, not every healthy refill. Sequence gaps/overwrite or EAGAIN make reconstruction incomplete; permit one immediate retry, otherwise mark unavailable. A Start row can contain the previous epoch snapshot before worker epoch assignment; align with following rows/HAL seed. `producer_late_us=4294967295` means concurrent/unavailable context. `hal_host` is mach ticks; other event times are milliseconds. Monitor fields describe amp-status slices, not protection GET duration. |
@@ -587,26 +817,43 @@ root cause from counters without per-event timestamps. If same-boot evidence
 is ambiguous, preserve `unknown`; do not infer DSP underrun from queue depth
 or workloop contention from a late input wake.
 
-Missing discriminators are bounded timestamps before/after engine wait,
-lock and body; worker drain/tick/sleep and VA/amp action boundaries; audio
-enqueue-to-GLINK-publish/DONE latency; and firmware-supported underrun/clock
-events with a defined timebase. Existing authorized scheduler traces, if
-available, may distinguish timer expiry, runnable delay and lock holders.
-Adding tracepoints, firmware commands or a RAM instrumentation image is
-separate future work, not performed here. Static analysis cannot recover
-missing timestamps retrospectively.
+The amp transition records supply local action boundaries for the RAM A/B.
+Remaining discriminators include engine wait/lock/body timestamps, worker
+drain and capture repost timestamps, VA action boundaries, audio
+enqueue-to-GLINK-publish/DONE latency, and firmware underrun/clock events
+with a defined timebase. Existing authorized scheduler traces may distinguish
+timer expiry, runnable delay and lock holders.
 
 ## Fix-image gate
 
 ```text
-Status: HOLD
-Scope: B2 full-duplex audio static analysis only; no code or image change.
-Evidence: independent functional passes, short calibrated acoustic overlap,
-          idle installed baseline and source invariants; active failure unclassified.
-Required: one-boot synchronized raw duplex transitions/60-second steady window,
-          latched mode + age + seed/epoch, ledger, input health and external audio.
-Unknowns: HAL restart behavior, actual worker/transport delay and DSP/clock XRUNs.
-Next decision: select one causal layer from the observed signature before proposing
-               a minimal change and matching validation; ambiguity keeps HOLD.
-Deployment: none; installed profile and hardware untouched; never push.
+Status: HOLD for attended tablet A/B qualification.
+Default: piano-audio-async-amps=0. Protection, MIPLAY and duplex-hold defaults
+         stay as before.
+Evidence: installed inst-y12q-obs6 Capture 2 has one 1776-frame deficit, then seven
+          seconds with +0 missing and zero reported faults. Host A/B with
+          async-amps=1 gives 1776 -> 0 frames on cold open and 6096 -> 0 on close.
+Required: separately schedule RAM work and run the same protocol in two boots
+          with identical settings except piano-audio-async-amps=0 versus =1.
+          Align amp records, graph replies, READ_DONE copy/repost, FIFO fill and
+          input deadlines. Validate both cold start orders, speaker stop with
+          Mic retained, warm reuse, sleep/teardown and >=60 s steady coded duplex.
+Unknowns: installed initial FIFO fill, transport/scheduler timing, firmware
+          GPR/SPF serialization and TDM/VA clock/XRUN behavior.
+Deployment: none. Installed v13.1y12u daily audio behavior remains unchanged.
+Push: never in this task; OWNER-1037 hold until 2026-11-30 10:37 SGT.
 ```
+
+Host and compile validation for the stepped implementation
+
+| Required check | Result |
+| --- | --- |
+| `python3 scripts/ci/self-tests.py --only package/PianoAudio/tests/` | PASS: 3 runners, 0 failed, 21 wrapper-owned skips, 0 C/C++ tests without a build line. |
+| Direct Clang build and run with `-fsanitize=address,undefined` | PASS: `duplex_cold_open_host` completed 81,794 checks. |
+| `tooling/k27/build-native-piano-audio.sh` | PASS: 25 objects, verified as arm64e for the changed driver sources. Compile-only with private calibration omitted. |
+| `python3 scripts/ci/test-doc-links.py` | PASS: 0 errors. |
+| `python3 scripts/ci/privacy-scan.py` | PASS: 0 hits, 0 refused files. |
+| `git diff --check` | PASS. |
+
+The source change is ready for host-based review. The fix image remains
+**HOLD** for the separately scheduled RAM A/B.

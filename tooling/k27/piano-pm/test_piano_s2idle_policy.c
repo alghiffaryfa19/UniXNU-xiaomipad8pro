@@ -138,40 +138,48 @@ test_cancel(void)
 	CHECK(piano_cancel_request(&c, true, "PianoX", "busy") == PIANO_CANCEL_NONE && c.refused == 1, "no sleep in progress: none");
 	CHECK(!piano_cancel_pending(&c), "nothing pending");
 	/* The argument off: refused whatever the window. */
-	piano_cancel_open(&c, 1, true);
+	piano_cancel_open(&c, 1, true, false);
 	CHECK(piano_cancel_request(&c, false, "PianoX", "busy") == PIANO_CANCEL_OFF && !piano_cancel_pending(&c) && c.refused == 2,
 	    "piano-sleep-cancel=0: off, the sleep goes on");
-	CHECK(!piano_cancel_shut(&c) && c.total == 0, "not cancelled at the freeze");
+	CHECK(!piano_cancel_consume(&c, false) && c.window == PIANO_WINDOW_OPEN, "no veto at entry: leave the window open");
+	CHECK(!piano_cancel_consume(&c, true) && c.window == PIANO_WINDOW_SHUT && c.total == 0, "no veto at freeze: close the window");
 	piano_cancel_close(&c);
 	/* A cancel in a driver's kOff survives IOCPUSleepKernel's re-open and is the one kept. */
-	piano_cancel_open(&c, 2, true);
+	piano_cancel_open(&c, 2, true, false);
 	CHECK(piano_cancel_request(&c, true, "NativeUfs", "the link did not enter Hibern8") == PIANO_CANCEL_TAKEN, "kOff: taken");
-	piano_cancel_open(&c, 2, false);
+	piano_cancel_open(&c, 2, false, false);
 	CHECK(piano_cancel_pending(&c) && !strcmp(c.who, "NativeUfs") && !strcmp(c.why, "the link did not enter Hibern8"),
 	    "PreSleep's re-open keeps it");
 	CHECK(piano_cancel_request(&c, true, "PianoA830", "busy") == PIANO_CANCEL_TAKEN && c.callers == 2 && !strcmp(c.who, "NativeUfs"),
 	    "a second caller: taken, the first one's reason kept");
-	CHECK(piano_cancel_shut(&c) && c.total == 1, "the freeze: cancelled, counted once");
-	CHECK(!piano_cancel_pending(&c), "shut: no longer pending");
-	CHECK(piano_cancel_request(&c, true, "late", "x") == PIANO_CANCEL_LATE, "after the freeze: late");
+	CHECK(piano_cancel_consume(&c, false) && c.total == 1, "entry consumes the early veto");
+	CHECK(!piano_cancel_consume(&c, false) && c.window == PIANO_WINDOW_SHUT && c.total == 1, "early veto is consumed once");
 	piano_cancel_close(&c);
 	CHECK(piano_cancel_request(&c, true, "after", "x") == PIANO_CANCEL_NONE, "after the wake: none");
+	/* Leave the window open until the park finishes, then close and consume together. */
+	piano_cancel_open(&c, 3, true, false);
+	CHECK(!piano_cancel_consume(&c, false) && c.window == PIANO_WINDOW_OPEN, "park begins with the window open");
+	CHECK(piano_cancel_request(&c, true, "PianoA830", "busy") == PIANO_CANCEL_TAKEN && piano_cancel_pending(&c), "park veto accepted");
+	CHECK(piano_cancel_consume(&c, true) && c.window == PIANO_WINDOW_SHUT && c.total == 2, "freeze boundary consumes park veto");
+	CHECK(!piano_cancel_consume(&c, true) && c.total == 2, "park veto is consumed once");
+	piano_cancel_close(&c);
 	/* The next sleep starts clean: nothing of the last one, no stale cancel. */
-	piano_cancel_open(&c, 3, true);
-	CHECK(!piano_cancel_pending(&c) && c.callers == 0 && c.who[0] == '\0' && c.attempt == 3, "the next sleep: a fresh window");
-	CHECK(!piano_cancel_shut(&c) && c.total == 1, "not cancelled");
+	piano_cancel_open(&c, 4, true, false);
+	CHECK(!piano_cancel_pending(&c) && c.callers == 0 && c.who[0] == '\0' && c.attempt == 4, "the next sleep: a fresh window");
+	CHECK(!piano_cancel_consume(&c, true) && c.total == 2, "clean freeze without a veto");
+	CHECK(piano_cancel_request(&c, true, "late", "x") == PIANO_CANCEL_LATE, "after the freeze: late");
 	piano_cancel_close(&c);
 	/* A request between a sleep that never reached the kernel and the next one: forgotten at the next fresh open. */
-	piano_cancel_open(&c, 4, true);
+	piano_cancel_open(&c, 5, true, false);
 	CHECK(piano_cancel_request(&c, true, "stale", "x") == PIANO_CANCEL_TAKEN, "taken in an open window");
-	piano_cancel_open(&c, 4, true);
+	piano_cancel_open(&c, 5, true, false);
 	CHECK(!piano_cancel_pending(&c), "the next sleep's fresh open forgets it");
 	/* PreSleep without the root domain's open (a path that skipped it): its own window. */
 	piano_cancel_close(&c);
-	piano_cancel_open(&c, 5, false);
-	CHECK(c.window == PIANO_WINDOW_OPEN && c.attempt == 5 && piano_cancel_request(&c, true, "PianoA830", "x") == PIANO_CANCEL_TAKEN,
+	piano_cancel_open(&c, 6, false, false);
+	CHECK(c.window == PIANO_WINDOW_OPEN && c.attempt == 6 && piano_cancel_request(&c, true, "PianoA830", "x") == PIANO_CANCEL_TAKEN,
 	    "PreSleep opens a closed window");
-	CHECK(piano_cancel_shut(&c), "cancelled");
+	CHECK(piano_cancel_consume(&c, false), "cancelled");
 	/* The strings: bounded, printable, terminated. */
 	char who[PIANO_CANCEL_WHO];
 	memset(who, 'x', sizeof(who));

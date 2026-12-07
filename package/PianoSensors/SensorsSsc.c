@@ -161,13 +161,14 @@ int ssc_qmi_report(const SscQmi *m, int *has_client, uint64_t *client_id, const 
 }
 
 /* ---- events ---- */
-static int read_suid(const uint8_t *p, uint32_t n, SscSuid *suid, unsigned *parts)
+static int read_suid(const uint8_t *p, uint32_t n, SscSuid *suid, unsigned *parts, int strict)
 {
     SpbIn in;
     uint32_t field, wire;
     int r;
     spb_in(&in, p, n);
     while ((r = spb_next(&in, &field, &wire)) == 1) {
+        if (strict && field <= 2 && (wire != SPB_I64 || (*parts & (1u << (field - 1))))) return -1;
         if ((field == 1 || field == 2) && wire == SPB_I64) {
             if (spb_fixed64_value(&in, wire, field == 1 ? &suid->low : &suid->high)) return -1;
             *parts |= 1u << (field - 1);
@@ -176,28 +177,40 @@ static int read_suid(const uint8_t *p, uint32_t n, SscSuid *suid, unsigned *part
     return r;
 }
 
-int ssc_events_open(SscEvents *e, const uint8_t *message, uint32_t length)
+static int events_open(SscEvents *e, const uint8_t *message, uint32_t length, int strict)
 {
     SpbIn in;
     uint32_t field, wire;
     int r;
     unsigned parts = 0;
     e->has_suid = 0;
+    e->strict = strict;
     e->suid = (SscSuid){0, 0};
     spb_in(&in, message, length);
     while ((r = spb_next(&in, &field, &wire)) == 1) {
+        if (strict && ((field <= 2 && wire != SPB_LEN) || (field == 1 && e->has_suid))) return -1;
         if (field == 1 && wire == SPB_LEN) {
             const uint8_t *p = 0;
             uint32_t n = 0;
-            if (spb_bytes_value(&in, wire, &p, &n) || read_suid(p, n, &e->suid, &parts)) return -1;
+            if (spb_bytes_value(&in, wire, &p, &n) || read_suid(p, n, &e->suid, &parts, strict)) return -1;
             e->has_suid = 1;
         } else if (spb_skip(&in, wire)) {
             return -1;
         }
     }
-    if (r < 0 || (e->has_suid && parts != 3)) return -1;
+    if (r < 0 || (e->has_suid && parts != 3) || (strict && !e->has_suid)) return -1;
     spb_in(&e->in, message, length);
     return 0;
+}
+
+int ssc_events_open(SscEvents *e, const uint8_t *message, uint32_t length)
+{
+    return events_open(e, message, length, 0);
+}
+
+int ssc_events_open_strict(SscEvents *e, const uint8_t *message, uint32_t length)
+{
+    return events_open(e, message, length, 1);
 }
 
 int ssc_events_next(SscEvents *e, SscEvent *ev)
@@ -216,16 +229,22 @@ int ssc_events_next(SscEvents *e, SscEvent *ev)
         *ev = (SscEvent){0, 0, 0, 0};
         spb_in(&in, p, n);
         int s;
-        int has_id = 0;
+        unsigned seen = 0;
         while ((s = spb_next(&in, &field, &wire)) == 1) {
+            if (e->strict && field <= 3) {
+                static const uint32_t types[] = {SPB_I32, SPB_I64, SPB_LEN};
+                const unsigned bit = 1u << (field - 1);
+                if (wire != types[field - 1] || (seen & bit)) return -1;
+                seen |= bit;
+            }
             if (field == 1 && wire == SPB_I32) {
                 if (spb_fixed32_value(&in, wire, &ev->msg_id)) return -1;
-                has_id = 1;
+                seen |= 1;
             } else if (field == 2 && wire == SPB_I64) {if (spb_fixed64_value(&in, wire, &ev->timestamp)) return -1;}
             else if (field == 3 && wire == SPB_LEN) {if (spb_bytes_value(&in, wire, &ev->payload, &ev->length)) return -1;}
             else if (spb_skip(&in, wire)) return -1;
         }
-        return s < 0 || !has_id ? -1 : 1;
+        return s < 0 || seen != (e->strict ? 7u : 1u) ? -1 : 1;
     }
     return r;
 }
@@ -301,7 +320,7 @@ int ssc_parse_suid_event(const uint8_t *p, uint32_t n, SscSuidEvent *ev)
         } else if (field == 2 && wire == SPB_LEN) {
             SscSuid suid = {0, 0};
             unsigned parts = 0;
-            if (spb_bytes_value(&in, wire, &bytes, &size) || read_suid(bytes, size, &suid, &parts) || parts != 3) return -1;
+            if (spb_bytes_value(&in, wire, &bytes, &size) || read_suid(bytes, size, &suid, &parts, 0) || parts != 3) return -1;
             if (ev->count < SSC_MAX_SUIDS) ev->suid[ev->count++] = suid;
             else ev->more++;
         } else if (spb_skip(&in, wire)) {

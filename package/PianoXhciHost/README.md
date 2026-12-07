@@ -20,7 +20,7 @@ anyway.
   headers and thunks are build outputs under `out/native-kexts/PianoXhciHost/`, never committed.
 - `Reg64.h` holds the two accesses, templated on a register file, so the same code runs in the kext and in
   `tests/reg64_host.cpp` (the hi-lo order, the barriers, addresses above 4 GiB, the round trips).
-- The build (`tooling/k27/build-native-piano-xhcihost.sh`) **fails closed on ABI drift**: the gate self-test, the host test,
+- The build (`tooling/k27/build-native-piano-xhcihost.sh`) **fails closed on ABI drift**: the gate self-test, the sanitized host tests,
   the collection check (SHA-256, all 427 slot targets and diversities, IA + address diversification, the instance size
   `0xf88`), then the compiled object's own vtable slot by slot, with only these three entries ours.
 - Linked only with `PIANO_USBHOST_A2=1 tooling/k27/build-native-image.sh` (descriptor `tooling/k27/kext/PianoXhciHost.json`,

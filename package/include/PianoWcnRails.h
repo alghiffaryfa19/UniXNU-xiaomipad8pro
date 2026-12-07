@@ -15,7 +15,7 @@
 // each user defined for itself would split):
 //   piano_wcn_rails_state   bits 7:0 the owners (PIANO_WCN_WLAN, PIANO_WCN_BT); bits 15:8 the rails whose enable this helper added
 //                           (they read disabled before its vote; bit 8 + the rail's index); bit 31 the rails are up (voted and read
-//                           back). Changed only with piano_wcn_pmu_owner held; read in any context.
+//                           back). Bit 16 is a verified WLAN sleep park that lets BT finish the release. Read in any context.
 //   piano_wcn_pmu_owner     0 free, else the holder's tag (PianoWcnTagWifi "WIFI", PianoWcnTagBt "BTH1").
 //
 // The protocol (this file implements it; nothing else writes the words):
@@ -55,8 +55,11 @@ enum {
     PIANO_WCN_BT = 1u << 1,
     PIANO_WCN_CLIENTS = 0xffu,
     PIANO_WCN_RELEASE = 1u << 8,              // put(): when no owner is left, withdraw the enables this helper added
+    PIANO_WCN_DEFER_WLAN_RELEASE = 1u << 9,   // WLAN put(): off pins verified, BT may finish a sleep release
+    PIANO_WCN_FINISH_WLAN_RELEASE = 1u << 10, // BT put(): allow release only with the verified WLAN park
     PIANO_WCN_ADDED_SHIFT = 8,
     PIANO_WCN_ADDED = 0xff00u,
+    PIANO_WCN_WLAN_PARKED = 1u << 16,
 };
 #define PIANO_WCN_UP 0x80000000u
 
@@ -107,8 +110,29 @@ static inline uint8_t piano_wcn_ldo_page_alt(unsigned n) { return (uint8_t)(0x40
 static inline int piano_wcn_type_is_ldo(uint8_t type) { return type == 0x04; }
 static inline int piano_wcn_type_is_smps(uint8_t type) { return type == 0x03 || type == 0x1c || type == 0x21 || type == 0x22; }
 
+// BT_EN is an LV/MV PMIC GPIO. Require a normal enabled output driving low (registers 0x40..0x46).
+static inline int piano_wcn_bt_en_low(uint8_t type, uint8_t subtype, const uint8_t regs[7])
+{
+    return type == 0x10 && subtype >= 0x10 && subtype <= 0x15 && (regs[0] & 3u) == 1u &&
+           !(regs[4] & 0x8fu) && (regs[6] & 0x80u);
+}
+
+// LV/MV GPIO mode 2 keeps the low output driven and enables the RT_STS pad sample.
+static inline int piano_wcn_bt_en_sampled_low(uint8_t type, uint8_t subtype, const uint8_t regs[7], uint8_t rt_sts)
+{
+    return type == 0x10 && subtype >= 0x10 && subtype <= 0x15 && (regs[0] & 3u) == 2u &&
+           !(regs[4] & 0x8fu) && (regs[6] & 0x80u) && !(rt_sts & 1u);
+}
+
+// WLAN_EN and PERST# park as TLMM GPIO outputs with pull-down and 2 mA drive.
+static inline int piano_wcn_wlan_gpio_low(uint32_t cfg, uint32_t io)
+{
+    return (cfg & 0x3ffu) == 0x201u && !(io & 3u);
+}
+
 // A VRM resource: the set point in mV at +0, the enable at +4, the mode at +8 (7 = NPM). Same layout as PianoWifi's VrmCmd.
 typedef struct PianoWcnVrmCmd { uint32_t reg, value; } PianoWcnVrmCmd;
+typedef int (*PianoWcnVrm)(void *context, const char *resource, const PianoWcnVrmCmd *cmds, unsigned count);
 enum { PianoWcnVrmVoltage = 0, PianoWcnVrmEnable = 4, PianoWcnVrmMode = 8, PianoWcnVrmModeNpm = 7 };
 
 // What the report hook is told: (event, a, b).
@@ -131,7 +155,7 @@ typedef struct PianoWcnRailsOps {
     void *context;
     // One VRM transaction of `count` (1..3) commands for the resource called `resource` in cmd-db, on apps DRV-2 under the DRV-2
     // lock. 0, or negative.
-    int (*vrm)(void *context, const char *resource, const PianoWcnVrmCmd *cmds, unsigned count);
+    PianoWcnVrm vrm;
     // One regulator over the SPMI observer channel (reads only): STATUS1 (0x08), the set point (0x40/0x41, mV), MODE (0x45), EN_CTL
     // (0x46). Exactly PianoWifi's Hw::pmic. 0, or negative.
     int (*pmic)(void *context, uint16_t ppid, uint8_t *status, uint8_t *enable, uint8_t *mode, uint16_t *millivolts);
@@ -300,13 +324,13 @@ static inline int piano_wcn_rails_verify(PianoWcnRails *r, unsigned *bad)
 }
 
 // Withdraws the enable of every rail in `mask` (rail bits); the bits whose transaction went through are returned.
-static inline uint32_t piano_wcn_rails_withdraw(PianoWcnRails *r, uint32_t mask)
+static inline uint32_t piano_wcn_rails_withdraw(PianoWcnRails *r, uint32_t mask, PianoWcnVrm vrm)
 {
     uint32_t done = 0;
     for (unsigned i = 0; i < PIANO_WCN_VOTED_RAILS; ++i) {
         if (!(mask & (1u << i))) continue;
         const PianoWcnVrmCmd off = {PianoWcnVrmEnable, 0};
-        r->rail[i].rc = r->ops->vrm(r->ops->context, piano_wcn_rail_table[i].cmd_db, &off, 1);
+        r->rail[i].rc = vrm(r->ops->context, piano_wcn_rail_table[i].cmd_db, &off, 1);
         if (!r->rail[i].rc) done |= 1u << i;
     }
     return done;
@@ -372,6 +396,14 @@ static inline int piano_wcn_rails_vote(PianoWcnRails *r, uint32_t *added)
     for (unsigned i = 0; i < PIANO_WCN_RAIL_COUNT; ++i) piano_wcn_rail_read(r, i, 1);
     for (unsigned i = 0; i < PIANO_WCN_RAIL_COUNT; ++i) {
         const PianoWcnRailRecord *x = &r->rail[i];
+        if (piano_wcn_rail_table[i].order && !x->read_after && !r->blind) {
+            r->step = -PianoWcnStepCheck;
+            return r->error = PianoWcnRailRead;
+        }
+        if (piano_wcn_rail_table[i].order && x->read_after && !(x->enable_after & 0x80u)) {
+            r->step = -PianoWcnStepCheck;
+            return r->error = PianoWcnRailDropped;
+        }
         if (!x->read || !x->read_after) continue;
         if (x->millivolts_after < x->millivolts || ((x->enable & 0x80u) && !(x->enable_after & 0x80u))) {
             r->step = -PianoWcnStepCheck;
@@ -393,6 +425,9 @@ static inline int piano_wcn_rails_get(PianoWcnRails *r, unsigned client)
         return rc;
     }
     uint32_t s = piano_wcn_load(r->state);
+    // WLAN must acquire before raising either pin. Retire its park proof even if the vote or verification fails.
+    if ((client & PIANO_WCN_WLAN) && (s & PIANO_WCN_WLAN_PARKED))
+        s = __atomic_and_fetch(r->state, ~(uint32_t)PIANO_WCN_WLAN_PARKED, __ATOMIC_ACQ_REL);
     if (s & PIANO_WCN_UP) {
         unsigned bad = 0;
         r->step = PianoWcnStepVerify;
@@ -413,7 +448,7 @@ static inline int piano_wcn_rails_get(PianoWcnRails *r, unsigned client)
         // recorded. With an owner present, keep all the added enables for the last owner's release.
         s = __atomic_and_fetch(r->state, ~PIANO_WCN_UP, __ATOMIC_ACQ_REL);
         if (added && !(s & PIANO_WCN_CLIENTS)) {
-            const uint32_t withdrawn = piano_wcn_rails_withdraw(r, added);
+            const uint32_t withdrawn = piano_wcn_rails_withdraw(r, added, r->ops->vrm);
             added &= ~withdrawn;
             __atomic_fetch_and(r->state, ~(withdrawn << PIANO_WCN_ADDED_SHIFT), __ATOMIC_RELEASE);
         }
@@ -430,15 +465,18 @@ static inline int piano_wcn_rails_get(PianoWcnRails *r, unsigned client)
 }
 
 // Drops the client's ownership (flags: the client's bit, PIANO_WCN_RELEASE). Returns the owners left. Without the lock (busy past
-// the bound) only the owner bit is dropped, atomically, and nothing is withdrawn.
-static inline unsigned piano_wcn_rails_put(PianoWcnRails *r, unsigned flags)
+// the bound) only the owner bit is dropped, atomically, and nothing is withdrawn. The optional release check runs under the
+// PMU lock, and only when the caller is the last one to put and there are enables to withdraw. The WLAN caller can also confirm
+// that both its pins are off by setting DEFER_WLAN_RELEASE. BT can use that confirmation on its own sleeping put. Any later
+// WLAN get or non-deferred put retires the confirmation. An optional VRM callback can use a shorter transaction admission bound.
+static inline unsigned piano_wcn_rails_put_with_vrm(PianoWcnRails *r, unsigned flags, int (*can_release)(void *), PianoWcnVrm vrm)
 {
     const unsigned client = flags & PIANO_WCN_CLIENTS;
     if (!piano_wcn_valid(r) || !client) return 0;
     r->withdrawn = 0;
     r->puts++;
     if (piano_wcn_pmu_lock(r, 1)) {
-        const uint32_t s = __atomic_and_fetch(r->state, ~(uint32_t)client, __ATOMIC_ACQ_REL);
+        const uint32_t s = __atomic_and_fetch(r->state, ~(uint32_t)(client | PIANO_WCN_WLAN_PARKED), __ATOMIC_ACQ_REL);
         return s & PIANO_WCN_CLIENTS;
     }
     const uint32_t before = piano_wcn_load(r->state);
@@ -447,24 +485,59 @@ static inline unsigned piano_wcn_rails_put(PianoWcnRails *r, unsigned flags)
         piano_wcn_report(r, PianoWcnRailsPutUnbalanced, client, before);
     }
     const uint32_t s = piano_wcn_load(r->state) & ~(uint32_t)client;
-    uint32_t clear = client;
-    if (!(s & PIANO_WCN_CLIENTS) && (flags & PIANO_WCN_RELEASE) && (s & PIANO_WCN_ADDED)) {
+    uint32_t clear = client | PIANO_WCN_WLAN_PARKED;
+    const int defer = client == PIANO_WCN_WLAN && (before & client) && (flags & PIANO_WCN_DEFER_WLAN_RELEASE) &&
+                      (flags & PIANO_WCN_RELEASE) && (s & PIANO_WCN_CLIENTS) == PIANO_WCN_BT && (s & PIANO_WCN_ADDED);
+    const int finish = client == PIANO_WCN_BT && (before & client) && (before & PIANO_WCN_WLAN_PARKED) &&
+                       (flags & PIANO_WCN_FINISH_WLAN_RELEASE) && can_release;
+    if (!(s & PIANO_WCN_CLIENTS) && ((flags & PIANO_WCN_RELEASE) || finish) && (s & PIANO_WCN_ADDED) &&
+        (!can_release || can_release(r->ops->context))) {
         r->step = PianoWcnStepRelease;
         const uint32_t mask = (s & PIANO_WCN_ADDED) >> PIANO_WCN_ADDED_SHIFT;
-        r->withdrawn = piano_wcn_rails_withdraw(r, mask);
-        // The rails are no longer known to be up: a later get votes again (and finds which ones still are). A withdrawal that did
-        // not go through keeps its bit, for the next release.
-        if (r->withdrawn)
-            clear |= PIANO_WCN_UP | (r->withdrawn << PIANO_WCN_ADDED_SHIFT);
+        r->withdrawn = piano_wcn_rails_withdraw(r, mask, vrm ? vrm : r->ops->vrm);
+        // Even a timed-out withdrawal can reach the PMIC. A later get must vote again. Keep failed bits for the next release.
+        clear |= PIANO_WCN_UP | (r->withdrawn << PIANO_WCN_ADDED_SHIFT);
         if (r->withdrawn != mask) r->step = -PianoWcnStepRelease;
     }
-    const uint32_t after = __atomic_and_fetch(r->state, ~clear, __ATOMIC_ACQ_REL);
+    uint32_t after = __atomic_and_fetch(r->state, ~clear, __ATOMIC_ACQ_REL);
+    if (defer && (after & PIANO_WCN_BT)) {
+        // BT may atomically drop its bit on PMU contention, even while this lock is held. Publish the proof only while it owns.
+        const uint32_t parked = after | PIANO_WCN_WLAN_PARKED;
+        if (__atomic_compare_exchange_n(r->state, &after, parked, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) after = parked;
+    }
     piano_wcn_report(r, PianoWcnRailsPut, after, r->withdrawn);
     piano_wcn_pmu_lock(r, 0);
     return after & PIANO_WCN_CLIENTS;
 }
 
+static inline unsigned piano_wcn_rails_put_checked(PianoWcnRails *r, unsigned flags, int (*can_release)(void *))
+{
+    return piano_wcn_rails_put_with_vrm(r, flags, can_release, NULL);
+}
+
+static inline unsigned piano_wcn_rails_put(PianoWcnRails *r, unsigned flags)
+{
+    return piano_wcn_rails_put_checked(r, flags, NULL);
+}
+
 #ifdef __cplusplus
+}
+
+// Under the DRV-2 lock, check the active TCSes for an unfinished write to the enable register.
+// A resume may use another TCS, but it must wait until a timed-out disable can no longer arrive.
+template <typename Read, typename Layout>
+static inline bool piano_wcn_vrm_enable_pending(Read read, const Layout &layout, uint32_t base)
+{
+    for (unsigned t = 0; t < 3; ++t) {
+        const uint32_t at = t * layout.tcsStride;
+        if (read(at + layout.status)) continue;
+        const uint32_t enabled = read(at + layout.cmdEnable);
+        for (unsigned c = 0; c < 16; ++c) {
+            if ((enabled & (1u << c)) && read(at + c * layout.cmdStride + layout.cmdAddr) == base + PianoWcnVrmEnable)
+                return true;
+        }
+    }
+    return false;
 }
 #endif
 

@@ -56,10 +56,12 @@ uint32_t clampArg(uint32_t v, uint32_t lo, uint32_t hi) { return v < lo ? lo : v
 
 void readArgs()
 {
-  gArgs.level = bootArg("piano-torch", kDefaultLevel);
+  uint64_t level = kDefaultLevel;
+  if (!PE_parse_boot_argn("piano-torch", &level, sizeof level)) level = kDefaultLevel;
+  gArgs.level = bootLevelEnabled(level) ? uint32_t(level) : kDefaultLevel;
   gArgs.maxMa = clampMa(bootArg("piano-torch-max-ma", kDefaultMaxMa), kHardMaxMa);
   gArgs.ma = clampMa(bootArg("piano-torch-ma", kDefaultOnMa), gArgs.maxMa);
-  gArgs.timeout = clampArg(bootArg("piano-torch-timeout", 300), 10, 1800);
+  gArgs.timeout = clampArg(bootArg("piano-torch-timeout", 300), 10, kHardMaxSeconds);
   gArgs.test = clampArg(bootArg("piano-torch-test", 0), 0, kProbeMaxSeconds);
   gArgs.delay = clampArg(bootArg("piano-torch-delay", 0), 0, 600);
   gArgs.socMax = clampArg(bootArg("piano-torch-soc-max", 85), 40, 105);
@@ -117,7 +119,12 @@ bool mapRegion(Region &r, uint64_t pa, uint64_t bytes)
   IODeviceMemory *m = IODeviceMemory::withRange(base, length);
   r.map = m ? m->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
   if (m) m->release();
-  r.va = r.map ? uintptr_t(r.map->getVirtualAddress()) + uintptr_t(pa - base) : 0;
+  if (r.map && r.map->getVirtualAddress()) {
+    r.va = uintptr_t(r.map->getVirtualAddress()) + uintptr_t(pa - base);
+    return true;
+  }
+  if (r.map) r.map->release();
+  r = {};
   return r.va != 0;
 }
 void unmapRegion(Region &r)
@@ -147,7 +154,7 @@ Survey gSurvey;
 struct Request {
   bool pending;
   unsigned ma, seconds;
-  const char *source;
+  char source[48];
 };
 IOLock *gLock;
 Request gReq;
@@ -155,6 +162,7 @@ Torch gTorch;          // under gLock
 bool gReady;           // level 2 control is up (under gLock)
 bool gBootDiagnostic;  // the boot diagnostic owns the lamp until its final read-back (under gLock)
 bool gPowerJoined;
+bool gWorker, gStopping;
 char gState[128] = "starting";
 
 // The temperatures other drivers publish, looked up every 10 s until found (they never unload).
@@ -269,15 +277,15 @@ void reportSurvey(const Survey &s)
 Survey gProbeLast;
 Survey probeSnapshot(bool active)
 {
-  // Use a private observer port so this read-only snapshot can coexist with a synchronous power-off.
-  SpmiPort port;
-  port.io = &gIo;
-  port.apid = gApid.apid;
-  Bus bus = portBus(port);
-  if (active) bus.read = [](void *ctx, uint8_t reg, uint8_t *value, unsigned bytes) {
-    const SpmiPort &p = *static_cast<SpmiPort *>(ctx);
-    return pianopower::spmiReadOnce(*p.io, p.apid, reg, value, bytes) == pianopower::ReadResult::ok;
-  };
+  const Bus bus{&active, [](void *ctx, uint8_t reg, uint8_t *value, unsigned bytes) {
+    IOLockLock(gLock);
+    const bool once = *static_cast<bool *>(ctx);
+    const bool ok = gTorch.operational() && (once ?
+        pianopower::spmiReadOnce(gIo, gApid.apid, reg, value, bytes) == pianopower::ReadResult::ok :
+        portRead(&gPort, reg, value, bytes));
+    IOLockUnlock(gLock);
+    return ok;
+  }};
   return survey(bus, active);
 }
 void probeSnapFull(const char *when)
@@ -310,6 +318,7 @@ void probeSnapDiff(const char *label, const Survey &now)
 
 void formatChannels(uint8_t status1, uint8_t status3, uint8_t mask, char *out, unsigned size)
 {
+  if (!out || !size) return;
   unsigned at = 0;
   for (unsigned ch = 0; ch < kChannels4ch; ++ch) {
     if (!(mask & (1u << ch))) continue;
@@ -380,7 +389,7 @@ void queueLocked(unsigned ma, unsigned seconds, const char *source)
   gReq.pending = true;
   gReq.ma = ma;
   gReq.seconds = seconds;
-  gReq.source = source ? source : "?";
+  snprintf(gReq.source, sizeof gReq.source, "%.*s", int(sizeof gReq.source - 1), source ? source : "?");
   IOLockWakeup(gLock, &gReq, false);
 }
 
@@ -391,7 +400,9 @@ enum class ProbeResult { complete, alternate, stopped };
 // ------------------------------------------------------------------------------------------------------------ the service
 class PianoTorch : public IOService {
   OSDeclareDefaultStructors(PianoTorch)
+  bool ownsLock_ = false;
   void run();
+  bool surveyHardware();
   void serve();
   void ladder();
   void probe();
@@ -404,6 +415,8 @@ class PianoTorch : public IOService {
   using IOService::callPlatformFunction;
   IOService *probe(IOService *provider, SInt32 *score) override;
   bool start(IOService *provider) override;
+  void stop(IOService *provider) override;
+  void free() override;
   IOReturn setProperties(OSObject *properties) override;
   IOReturn callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4) override;
   IOReturn setPowerState(unsigned long state, IOService *device) override;
@@ -415,32 +428,46 @@ OSDefineMetaClassAndStructors(PianoTorch, IOService)
 IOService *PianoTorch::probe(IOService *provider, SInt32 *score)
 {
   readArgs();
-  if (!gArgs.level || !OSDynamicCast(IOPlatformExpertDevice, provider)) return nullptr;
+  if (!bootLevelEnabled(gArgs.level) || !OSDynamicCast(IOPlatformExpertDevice, provider)) return nullptr;
   return IOService::probe(provider, score);
 }
 
 bool PianoTorch::start(IOService *provider)
 {
-  if (!IOService::start(provider)) return false;
+  if (gLock || !IOService::start(provider)) return false;
   note("start: piano-torch=%u ma=%u max=%u timeout=%u s test=%u s soc-max=%u C batt-max=%u C delay=%u probe=%u spare=%u flash=%u ladder=%u (PM8550 SID %u flash %#x, PPID %#x)",
        gArgs.level, gArgs.ma, gArgs.maxMa, gArgs.timeout, gArgs.test, gArgs.socMax, gArgs.battMax, gArgs.delay, gArgs.probe,
        gArgs.probeSpare, gArgs.flash, gArgs.ladder, kSid, kBase, kPpid);
-  if (gArgs.level > 2) {
-    note("piano-torch=%u: only levels 1 and 2 exist (docs/drivers/torch.md section 8); running 2", gArgs.level);
-    gArgs.level = 2;
-  }
   if (gArgs.level == 1) note("level 1: loads only, nothing written (the SPMI observer's read command is the only store)");
   setProperty("piano-torch", gArgs.level, 32);
   gLock = IOLockAlloc();
   if (!gLock) {
     stage(-1, "no lock; nothing done");
-    return true;
+    return false;
   }
-  if (gArgs.level >= 2) gPowerJoined = pianopower::join(this) == kIOReturnSuccess;
+  ownsLock_ = true;
+  gStopping = gBootDiagnostic = false;
+  gTorch = {};
+  gReq = {};
+  gPort = {};
+  gNextLookupMs = 0;
+  strlcpy(gState, "starting", sizeof gState);
+  if (gArgs.level == 2) {
+    gPowerJoined = pianopower::join(this) == kIOReturnSuccess;
+    if (!gPowerJoined) PMstop();
+  }
   thread_t t = nullptr;
+  gWorker = true;
+  retain();
   if (kernel_thread_start(&PianoTorch::thread, this, &t) != KERN_SUCCESS) {
+    release();
+    gWorker = false;
+    if (gPowerJoined) {
+      PMstop();
+      gPowerJoined = false;
+    }
     stage(-1, "no thread; nothing done");
-    return true;
+    return false;
   }
   thread_deallocate(t);
   registerService();                               // tooling/native/piano-torch and other drivers find it by class
@@ -450,40 +477,65 @@ bool PianoTorch::start(IOService *provider)
 void PianoTorch::thread(void *self, wait_result_t)
 {
   thread_set_thread_name(current_thread(), "piano-torch");
-  static_cast<PianoTorch *>(self)->run();
+  auto *driver = static_cast<PianoTorch *>(self);
+  driver->run();
+  IOLockLock(gLock);
+  gReady = false;
+  unmapRegion(gChnl);
+  unmapRegion(gObsv);
+  unmapRegion(gCnfg);
+  unmapRegion(gCore);
+  OSSafeReleaseNULL(gBattery);
+  OSSafeReleaseNULL(gThermal);
+  gWorker = false;
+  IOLockWakeup(gLock, &gWorker, false);
+  IOLockUnlock(gLock);
+  driver->release();
+  thread_terminate(current_thread());
 }
 
-void PianoTorch::run()
+bool PianoTorch::surveyHardware()
 {
-  if (gArgs.delay) {
-    note("waiting %u s", gArgs.delay);
-    IOSleep(gArgs.delay * 1000);
-  }
   stage(1, "SPMI: the arbiter and the flash module's APID (read only)");
   using namespace pianopower;
   if (!mapRegion(gCore, kSpmiCore, kSpmiCoreBytes) || !mapRegion(gCnfg, kSpmiCnfg, kSpmiCnfgBytes) ||
       !mapRegion(gObsv, kSpmiObsv, kSpmiObsvBytes)) {
     stage(-1, "the SPMI arbiter windows do not map");
-    return;
+    return false;
   }
   gArbiter = spmiArbiter(gIo);
   if (!gArbiter.v7) {
     note("spmi: arbiter version %#x, %u APIDs: not the v7 layout", gArbiter.version, gArbiter.count);
     stage(-1, "not the SPMI arbiter v7; nothing read");
-    return;
+    return false;
   }
   gApid = spmiFindApid(gIo, gArbiter, kPpid);
   note("spmi: arbiter %#x, %u APIDs; flash PPID %#x: APID %d, owner EE %u%s", gArbiter.version, gArbiter.count, kPpid, gApid.apid,
        gApid.owner, gApid.apid < 0 ? " (NOT in the map)" : gApid.owner == 0 ? " (this processor: writes possible)" : " (another EE: our writes would be refused)");
   if (gApid.apid < 0) {
     stage(-1, "the flash module is not in the APID map");
-    return;
+    return false;
   }
   gPort.io = &gIo;
   gPort.apid = gApid.apid;
 
   stage(2, "the flash module's registers over the observer channel (read only)");
   gSurvey = survey(portBus(gPort));
+  return true;
+}
+
+void PianoTorch::run()
+{
+  uint64_t deadline;
+  clock_interval_to_deadline(gArgs.delay, NSEC_PER_SEC, &deadline);
+  IOLockLock(gLock);
+  while (!gStopping && (!gTorch.operational() || mach_absolute_time() < deadline)) {
+    if (gTorch.operational()) IOLockSleepDeadline(gLock, &gReq, deadline, THREAD_UNINT);
+    else IOLockSleep(gLock, &gReq, THREAD_UNINT);
+  }
+  const bool surveyed = !gStopping && surveyHardware();
+  IOLockUnlock(gLock);
+  if (!surveyed) return;
   reportSurvey(gSurvey);
   const char *refusal = writeRefusal(gSurvey, gApid.apid, gApid.owner);
   if (!refusal && gArgs.level >= 2 && !gPowerJoined) refusal = "could not register for synchronous power-off";
@@ -504,9 +556,6 @@ void PianoTorch::run()
     snprintf(gState, sizeof gState, "unavailable: read-only survey (piano-torch=1)");
     IOLockUnlock(gLock);
     publishState(this);
-    unmapRegion(gCore);
-    unmapRegion(gCnfg);
-    unmapRegion(gObsv);
     return;
   }
 
@@ -527,6 +576,10 @@ void PianoTorch::run()
   g.batteryMaxCenti = int32_t(gArgs.battMax) * 100;
   const bool t4 = !gArgs.ladder && gArgs.probe && gArgs.test;
   IOLockLock(gLock);
+  if (gStopping) {
+    IOLockUnlock(gLock);
+    return;
+  }
   gTorch.configure(portBus(gPort), g, gArgs.maxMa, t4 && gArgs.probeSpare);
   gReady = true;
   gBootDiagnostic = gArgs.ladder || t4;
@@ -774,9 +827,7 @@ void PianoTorch::ladder()
     IOLockLock(gLock);
     const uint64_t start = nowMs();
     Torch::Outcome on;
-    if (gTorch.diagnosticAbort() == Reason::none) on = gTorch.request(start, ma, kLadderWindowSeconds, t0);
-    else on.reason = gTorch.diagnosticAbort();
-    if (on.lit) gTorch.setTestMode(true);
+    on = gTorch.requestLadder(start, ma, t0);
     gTorch.describe(start, gState, sizeof gState);
     IOLockUnlock(gLock);
     note("ladder step %u: request %u mA (2 x %u mA)", step, ma, ma / 2);
@@ -847,7 +898,7 @@ void PianoTorch::serve()
   uint8_t lastStatus[3] = {0, 0, 0};
   for (;;) {
     IOLockLock(gLock);
-    if (!gReq.pending) {
+    if (!gStopping && !gReq.pending) {
       uint64_t deadline = 0;
       const bool active = gTorch.operational() && (gTorch.lit() || gTorch.needsOff());
       const uint64_t now = nowMs();
@@ -856,8 +907,10 @@ void PianoTorch::serve()
       clock_interval_to_deadline(active ? wait : 60000, kMillisecondScale, &deadline);
       IOLockSleepDeadline(gLock, &gReq, deadline, THREAD_UNINT);
     }
+    const bool stopping = gStopping;
     const bool work = gTorch.operational() && (gReq.pending || gTorch.lit() || gTorch.needsOff());
     IOLockUnlock(gLock);
+    if (stopping) return;
     if (!work) continue;
 
     const Temperatures t = readTemperatures(nowMs());
@@ -868,7 +921,7 @@ void PianoTorch::serve()
     Torch::Outcome o;
     bool acted = false, polled = false;
     if (r.pending && gTorch.operational()) {
-      const bool test = r.source && !strcmp(r.source, "the boot test");
+      const bool test = !strcmp(r.source, "the boot test");
       o = gTorch.request(now, r.ma, r.seconds, t);
       if (o.lit) gTorch.setTestMode(test);   // the boot test's end is logged as such; any later request is the user's
       acted = true;
@@ -917,8 +970,14 @@ void PianoTorch::offNow(Reason why, const char *what)
   IOLockLock(gLock);
   gReq.pending = false;
   const bool act = gReady && (gTorch.lit() || gTorch.needsOff());
-  const Torch::Outcome o = gTorch.quiesce(nowMs(), why);
-  if (act) gTorch.describe(nowMs(), gState, sizeof gState);
+  Torch::Outcome o;
+  if (act) {
+    const uint64_t now = nowMs();
+    o = gTorch.quiesce(now, why);
+    gTorch.describe(now, gState, sizeof gState);
+  } else {
+    gTorch.blockPower(why);
+  }
   IOLockUnlock(gLock);
   if (act) {
     if (why == Reason::sleep && !o.steps.ok)
@@ -944,6 +1003,34 @@ void PianoTorch::systemWillShutdown(IOOptionBits specifier)
 {
   offNow(Reason::shutdown, "shutdown or restart");
   IOService::systemWillShutdown(specifier);
+}
+
+void PianoTorch::stop(IOService *provider)
+{
+  if (!ownsLock_) {
+    IOService::stop(provider);
+    return;
+  }
+  offNow(Reason::shutdown, "driver stop");
+  IOLockLock(gLock);
+  gStopping = true;
+  IOLockWakeup(gLock, &gReq, false);
+  while (gWorker) IOLockSleep(gLock, &gWorker, THREAD_UNINT);
+  IOLockUnlock(gLock);
+  if (gPowerJoined) {
+    PMstop();
+    gPowerJoined = false;
+  }
+  IOService::stop(provider);
+}
+
+void PianoTorch::free()
+{
+  if (ownsLock_) {
+    IOLockFree(gLock);
+    gLock = nullptr;
+  }
+  IOService::free();
 }
 
 // An administrator's request (IORegistryEntrySetCFProperties): "piano-torch-set" = mA (0 off) or a boolean, "piano-torch-seconds"

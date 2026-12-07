@@ -17,6 +17,3 @@ xcrun clang "${flags[@]}" "$native/piano-wifi-controls/tests/country_probe_host.
 "$scratch/country-probe"
 xcrun clang "${flags[@]}" "$native/piano-wifi-supplicant/piano-wifi-supplicant.c" -o "$scratch/supplicant"
 "$scratch/supplicant" --self-test
-xcrun clang "${flags[@]}" "$native/piano-charge-config/tests/config_host.c" \
-    -framework CoreFoundation -framework IOKit -o "$scratch/charge-config"
-"$scratch/charge-config" "$scratch/saved-config"

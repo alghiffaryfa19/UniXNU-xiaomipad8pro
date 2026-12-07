@@ -1,0 +1,16 @@
+diff --git a/uefi/pianoPkg/Library/DeviceBootManagerLib/PianoFastboot.c b/uefi/pianoPkg/Library/DeviceBootManagerLib/PianoFastboot.c
+--- a/uefi/pianoPkg/Library/DeviceBootManagerLib/PianoFastboot.c
++++ b/uefi/pianoPkg/Library/DeviceBootManagerLib/PianoFastboot.c
+@@ -746,10 +746,10 @@ PianoFastbootStart (
+   }
+ 
+   if (EFI_ERROR (Status)) {
+-    Print (L"fastboot: not started (%r)\n", Status);
++    DEBUG ((DEBUG_INFO, "fastboot: not started (%r)\n", Status));
+     return;
+   }
+ 
+   gBS->CreateEventEx (EVT_NOTIFY_SIGNAL, TPL_NOTIFY, FbExitBootServices, NULL, &gEfiEventExitBootServicesGuid, &mExitEvent);
+-  Print (L"fastboot: ready as piano-uefi\n");
++  DEBUG ((DEBUG_INFO, "fastboot: ready as piano-uefi\n"));
+ }

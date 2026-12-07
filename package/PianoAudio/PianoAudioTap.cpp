@@ -41,7 +41,6 @@ class PianoMicTapUserClient : public IOUserClient {
 public:
     bool start(IOService *provider) override;
     IOReturn clientClose() override;
-    IOReturn clientDied() override;
     void stop(IOService *provider) override;
     IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory) override;
     IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *arguments, IOExternalMethodDispatch *dispatch,
@@ -79,7 +78,7 @@ bool PianoMicTapUserClient::start(IOService *provider)
 {
     if (!OSDynamicCast(PianoMicTap, provider) || !super::start(provider)) return false;
     const int open = audio_live_tap_client(gTapShared, 1);
-    counted = true;
+    __atomic_store_n(&counted, true, __ATOMIC_RELEASE);
     piano_audio_log("tap1: open: %d client(s); the capture plan is held up", open);
     if (gTapWake) gTapWake();
     return true;
@@ -87,8 +86,7 @@ bool PianoMicTapUserClient::start(IOService *provider)
 
 void PianoMicTapUserClient::release_hold()
 {
-    if (!counted) return;
-    counted = false;
+    if (!__atomic_exchange_n(&counted, false, __ATOMIC_ACQ_REL)) return;
     const int open = audio_live_tap_client(gTapShared, -1);
     piano_audio_log("tap1: close: %d client(s) left", open);
     if (gTapWake) gTapWake();
@@ -100,8 +98,6 @@ IOReturn PianoMicTapUserClient::clientClose()
     if (!isInactive()) terminate();
     return kIOReturnSuccess;
 }
-
-IOReturn PianoMicTapUserClient::clientDied() {return clientClose();}
 
 void PianoMicTapUserClient::stop(IOService *provider)
 {

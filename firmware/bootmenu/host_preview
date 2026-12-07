@@ -1,0 +1,39 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Render the picker and Options submenu at native and half resolution."""
+
+import argparse
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--icon-dir", type=Path, help="Directory of private v4-logo-*.png masters")
+    parser.add_argument("preview_directory", type=Path)
+    args = parser.parse_args()
+
+    firmware = Path(__file__).resolve().parent
+    root = firmware.parents[1]
+    make = ["make", "-C", str(firmware), "previews", f"DEST={args.preview_directory.resolve()}"]
+    if args.icon_dir is None:
+        subprocess.run(make, check=True)
+        return
+
+    out = root / "out/switch-apple-ui/bootmenu"
+    out.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="private-preview-", dir=out) as build:
+        subprocess.run([
+            sys.executable, str(root / "tooling/bootmenu/bake-assets.py"),
+            "--icon-dir", str(args.icon_dir), "--output-dir", build,
+        ], check=True)
+        subprocess.run([*make, f"PRIVATE_SPRITE_DIR={build}", f"OUT={build}"], check=True)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except subprocess.CalledProcessError as error:
+        sys.exit(error.returncode)

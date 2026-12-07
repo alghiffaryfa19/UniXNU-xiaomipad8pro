@@ -13,8 +13,8 @@ import struct
 import sys
 from pathlib import Path
 
-NAME = 'com.apple.driver.usb.AppleUSBHostPlatformProperties'
-SENTINEL = (1 << 63) - 1
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'kc'))
+from kc_prelink import normalize_bluetooth, xml_bytes
 
 
 def normalize(source, output):
@@ -39,24 +39,9 @@ def normalize(source, output):
         raise ValueError('no prelink metadata')
     offset, length = section
     info = plistlib.loads(bytes(data[offset:offset + length]).split(b'\0')[0])
-    rows = [r for r in info['_PrelinkInfoDictionary'] if r['CFBundleIdentifier'] == NAME]
-    changed = False
-    if rows:
-        if len(rows) != 1 or NAME in filesets:
-            raise ValueError('codeless interface layout differs')
-        row = rows[0]
-        if row.get('_PrelinkExecutableLoadAddr') == SENTINEL:
-            if row.get('_PrelinkExecutableSourceAddr') != SENTINEL or row.get('OSBundleLibraries') != {
-                'com.apple.driver.AppleUSBHostMergeProperties': '1.2', 'com.apple.kpi.iokit': '23.0.0'
-            }:
-                raise ValueError('codeless interface dependencies or sentinel differ')
-            del row['_PrelinkExecutableLoadAddr']
-            del row['_PrelinkExecutableSourceAddr']
-            changed = True
-        elif '_PrelinkExecutableLoadAddr' in row:
-            raise ValueError('unexpected executable address on interface')
+    changed = normalize_bluetooth(info, filesets)
     if changed:
-        blob = plistlib.dumps(info, fmt=plistlib.FMT_XML) + b'\0'
+        blob = xml_bytes(info)
         if len(blob) > length:
             raise ValueError('normalized metadata exceeds existing section')
         data[offset:offset + length] = blob + bytes(length - len(blob))

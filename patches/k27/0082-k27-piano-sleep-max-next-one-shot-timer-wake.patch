@@ -1,0 +1,399 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UniXNU-piano <noreply@unixnu-piano.invalid>
+Date: Sun, 29 Nov 2026 11:30:00 +0800
+Subject: [PATCH] k27: machdep.piano_sleep_max_next: a one-shot timer wake for
+ the next suspend (root-writable, default none)
+
+piano-sleep-max (0062) is a boot argument read once. The installed profile has piano-sleep-max=0, so its
+suspends wake only on the power key, the cover or a cover key, and no unattended sleep test can run on it
+(there is no RTC alarm path: pmset schedule/relative wake are never serviced).
+
+machdep.piano_sleep_max_next (int, CTLFLAG_RW, root only as every OID without CTLFLAG_ANYBODY): root writes
+S seconds (10..600) and the next suspend attempt takes S as its timer, 0062's own (the poll loop's limit,
+wake reason "timer", piano.timer), in place of piano-sleep-max for that suspend only. The attempt uses it up
+whatever its outcome (woken, aborted, cancelled by a driver), so it never reaches a later sleep; writing 0
+clears it; an arm no suspend took within 600 s of the write is dropped, so a test that died between its arm
+and its sleep cannot wake the owner's next cover-closed sleep. Out of bounds: EINVAL; a boot without
+piano-sleep=1: ENOTSUP; a refused write changes nothing. Reading gives the seconds armed now (0 none).
+
+Unset, every suspend's limit is piano-sleep-max as before; machdep.piano_sleep's format and the entry line
+are unchanged ("wake on ... timer" names the timer either way). New console lines: the arm, the clear, the
+drop, and at the entry "automatic wake after S s (machdep.piano_sleep_max_next, once: cleared; ...)" in place
+of the piano-sleep-max line. The decisions are in the new osfmk/arm64/piano_sleep_next_policy.h (host-tested:
+UniXNU-piano tooling/k27/piano-pm, byte for byte).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ bsd/dev/arm64/sysctl.c                |  21 ++++
+ osfmk/arm64/piano_pm.c                | 141 +++++++++++++++++++++++++-
+ osfmk/arm64/piano_pm.h                |   7 ++
+ osfmk/arm64/piano_sleep_next_policy.h | 105 +++++++++++++++++++
+ 4 files changed, 271 insertions(+), 3 deletions(-)
+ create mode 100644 osfmk/arm64/piano_sleep_next_policy.h
+
+diff --git a/bsd/dev/arm64/sysctl.c b/bsd/dev/arm64/sysctl.c
+index bb3566f..d6dce59 100644
+--- a/bsd/dev/arm64/sysctl.c
++++ b/bsd/dev/arm64/sysctl.c
+@@ -170,6 +170,27 @@ SYSCTL_PROC(_machdep, OID_AUTO, piano_sleep,
+     0, 0, sysctl_piano_sleep, "A",
+     "piano-sleep: suspend-to-idle state and counters");
+ 
++/* piano (k27 0082): a one-shot timer wake for the next suspend (UniXNU-piano docs/power.md §3.3) */
++extern int piano_sleep_max_next_get(void);
++extern int piano_sleep_max_next_set(int seconds);
++
++static int
++sysctl_piano_sleep_max_next SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2, oidp)
++	int new_value = 0, changed = 0;
++	int error = sysctl_io_number(req, piano_sleep_max_next_get(), sizeof(int), &new_value, &changed);
++	if (error == 0 && changed) {
++		error = piano_sleep_max_next_set(new_value);
++	}
++	return error;
++}
++
++SYSCTL_PROC(_machdep, OID_AUTO, piano_sleep_max_next,
++    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_KERN | CTLFLAG_LOCKED,
++    0, 0, sysctl_piano_sleep_max_next, "I",
++    "piano-sleep: a one-shot timer wake (s) for the next suspend only: 0 none; root writes 10..600, or 0 to clear");
++
+ /* piano (k27 0063): the boot guard: armed or healthy, the restart reason, the watchdog (UniXNU-piano docs/boot-guard.md) */
+ extern size_t piano_boot_guard_format(char *buf, size_t len);
+ 
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+index daed751..5274729 100644
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -59,6 +59,7 @@
+ #include <arm64/piano_pm.h>
+ #include <arm64/piano_pm_policy.h>
+ #include <arm64/piano_s2idle_policy.h>   /* k27 0064 */
++#include <arm64/piano_sleep_next_policy.h>   /* k27 0082 */
+ 
+ #if defined(XNU_VM_GUEST)
+ 
+@@ -828,6 +829,7 @@ static uint32_t piano_sleep_state = 1;            /* piano-sleep-state: the deep
+ static uint32_t piano_sleep_poll_ms = 100;        /* piano-sleep-poll */
+ static uint32_t piano_sleep_wake = PIANO_SRC_POWER; /* piano-sleep-wake */
+ static uint32_t piano_sleep_max_s;                /* piano-sleep-max: wake after S s (0 never) */
++static uint32_t piano_sleep_cur_max_s;            /* k27 0082: this suspend's (piano-sleep-max, or once piano_sleep_max_next) */
+ static uint32_t piano_sleep_wdt = 1;              /* piano-sleep-wdt */
+ static uint32_t piano_sleep_test_s, piano_sleep_test_count = 1;
+ 
+@@ -1279,7 +1281,7 @@ piano_s2idle_loop(struct piano_pm_wake *b, cpu_data_t *cdp, struct piano_idle_cp
+ {
+ 	const uint64_t frq = __builtin_arm_rsr64("CNTFRQ_EL0");
+ 	const uint64_t poll = frq / 1000 * piano_sleep_poll_ms;
+-	const uint64_t limit = (uint64_t)piano_sleep_max_s * frq;
++	const uint64_t limit = (uint64_t)piano_sleep_cur_max_s * frq;   /* k27 0082 */
+ 	uint64_t poll_abs = 0;
+ 	nanoseconds_to_absolutetime((uint64_t)piano_sleep_poll_ms * NSEC_PER_MSEC, &poll_abs);
+ 	uint64_t pinged = start;
+@@ -1435,6 +1437,115 @@ piano_cancel_end(void)
+ }
+ /* ==== k27 0064 end ==== */
+ 
++/*
++ * ==== k27 0082: machdep.piano_sleep_max_next, a one-shot timer wake for the next suspend (arm64/piano_sleep_next_policy.h) ====
++ * Root writes S (10..600): the next suspend attempt takes it as its timer in place of piano-sleep-max, whatever its outcome,
++ * and nothing stays armed after it; 0 clears; an arm no suspend took within PIANO_SLEEP_NEXT_TTL_S of the write is dropped.
++ * Refused (EINVAL, ENOTSUP without piano-sleep=1) it changes nothing. Unset, every suspend has piano-sleep-max's timer as before.
++ */
++static struct piano_sleep_next piano_sleep_next;
++static SIMPLE_LOCK_DECLARE(piano_sleep_next_lock, 0);
++
++static uint64_t
++piano_sleep_next_ttl(void)
++{
++	uint64_t ttl = 0;
++	nanoseconds_to_absolutetime((uint64_t)PIANO_SLEEP_NEXT_TTL_S * NSEC_PER_SEC, &ttl);
++	return ttl;
++}
++
++static boolean_t
++piano_sleep_next_lock_take(void)
++{
++	boolean_t istate = ml_set_interrupts_enabled(FALSE);
++	simple_lock(&piano_sleep_next_lock, LCK_GRP_NULL);
++	return istate;
++}
++
++static void
++piano_sleep_next_lock_drop(boolean_t istate)
++{
++	simple_unlock(&piano_sleep_next_lock);
++	ml_set_interrupts_enabled(istate);
++}
++
++static void
++piano_sleep_next_dropped_log(uint32_t s)
++{
++	printf("piano-sleep: machdep.piano_sleep_max_next %u s dropped: no suspend began within %u s of the arm\n", s,
++	    PIANO_SLEEP_NEXT_TTL_S);
++}
++
++int
++piano_sleep_max_next_get(void)
++{
++	const uint64_t ttl = piano_sleep_next_ttl();
++	boolean_t istate = piano_sleep_next_lock_take();
++	const bool dropped = piano_sleep_next_expire(&piano_sleep_next, mach_absolute_time(), ttl);
++	const uint32_t was = piano_sleep_next.was_s, s = piano_sleep_next.armed_s;
++	piano_sleep_next_lock_drop(istate);
++	if (dropped) {
++		piano_sleep_next_dropped_log(was);
++	}
++	return (int)s;
++}
++
++int
++piano_sleep_max_next_set(int seconds)
++{
++	const uint64_t ttl = piano_sleep_next_ttl();
++	boolean_t istate = piano_sleep_next_lock_take();
++	const uint64_t now = mach_absolute_time();
++	const bool dropped = piano_sleep_next_expire(&piano_sleep_next, now, ttl);
++	const uint32_t dropped_s = piano_sleep_next.was_s;
++	const int r = piano_sleep_next_set(&piano_sleep_next, piano_sleep_on, seconds, now, ttl);
++	const uint32_t was = piano_sleep_next.was_s;
++	const uint64_t arms = piano_sleep_next.arms;
++	piano_sleep_next_lock_drop(istate);
++	if (dropped) {
++		piano_sleep_next_dropped_log(dropped_s);
++	}
++	switch (r) {
++	case PIANO_NEXT_ARMED:
++		if (was != 0) {
++			printf("piano-sleep: the next suspend wakes after %d s (machdep.piano_sleep_max_next, once; replaces %u s; arm %llu; "
++			    "dropped if no suspend begins within %u s)\n", seconds, was, arms, PIANO_SLEEP_NEXT_TTL_S);
++		} else {
++			printf("piano-sleep: the next suspend wakes after %d s (machdep.piano_sleep_max_next, once; arm %llu; "
++			    "dropped if no suspend begins within %u s)\n", seconds, arms, PIANO_SLEEP_NEXT_TTL_S);
++		}
++		return 0;
++	case PIANO_NEXT_CLEARED:
++		if (was != 0) {
++			printf("piano-sleep: machdep.piano_sleep_max_next cleared (was %u s): the next suspend's timer is piano-sleep-max's "
++			    "(%u s)\n", was, piano_sleep_max_s);
++		}
++		return 0;
++	case PIANO_NEXT_RANGE:
++		return EINVAL;
++	default:
++		return ENOTSUP;
++	}
++}
++
++/* A suspend's entry: the one-shot for this attempt (0 none); nothing armed after it. */
++static uint32_t
++piano_sleep_next_take_now(void)
++{
++	const uint64_t ttl = piano_sleep_next_ttl();
++	boolean_t istate = piano_sleep_next_lock_take();
++	const uint64_t dropped0 = piano_sleep_next.dropped;
++	const uint32_t s = piano_sleep_next_take(&piano_sleep_next, mach_absolute_time(), ttl);
++	const bool dropped = piano_sleep_next.dropped != dropped0;
++	const uint32_t was = piano_sleep_next.was_s;
++	piano_sleep_next_lock_drop(istate);
++	if (dropped) {
++		piano_sleep_next_dropped_log(was);
++	}
++	return s;
++}
++/* ==== k27 0082 end ==== */
++
+ static void
+ piano_rpmh_log(const char *when, uint32_t n)
+ {
+@@ -1455,6 +1566,10 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+ 	thread_block(THREAD_CONTINUE_NULL);
+ 	const int boot = cpu_number();
+ 	const uint32_t n = ++piano_sleep_count;
++	/* k27 0082: this suspend's timer: machdep.piano_sleep_max_next once (this attempt uses it up, whatever its outcome), else
++	 * piano-sleep-max */
++	const uint32_t next_s = piano_sleep_next_take_now();
++	piano_sleep_cur_max_s = piano_sleep_limit_s(piano_sleep_max_s, next_s);
+ 	/* k27 0064: cancelled already (a driver's kOff or PreSleep): nothing is suspended, nothing armed */
+ 	char cancel_who[PIANO_CANCEL_WHO], cancel_why[PIANO_CANCEL_WHY];
+ 	if (piano_cancel_take(true, cancel_who, cancel_why)) {
+@@ -1463,6 +1578,10 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+ 		piano_sleep_reasons[PIANO_WAKE_CANCELLED]++;
+ 		printf("piano-sleep: suspend %u cancelled before the park by %s (%s): nothing suspended, a normal wake follows\n", n,
+ 		    cancel_who, cancel_why);
++		if (next_s != 0) {
++			printf("piano-sleep: suspend %u: machdep.piano_sleep_max_next's %u s used up by the cancelled suspend (cleared)\n", n,
++			    next_s);
++		}
+ 		piano_cancel_end();
+ 		thread_bind(prev);
+ 		thread_block(THREAD_CONTINUE_NULL);
+@@ -1489,9 +1608,12 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+ 	printf("piano-sleep: suspend %u: CPUs down to %s, wake on%s%s%s%s%s%s, poll %u ms, watchdog %s\n", n,
+ 	    piano_idle_e[level].name, base.src & PIANO_SRC_POWER ? " power-key" : "", base.src & PIANO_SRC_LID ? " cover-open" : "",
+ 	    base.src & PIANO_SRC_KEYBOARD ? " keyboard" : "", base.src & PIANO_SRC_USB ? " usb" : "",
+-	    base.src & PIANO_SRC_VOLUME_DOWN ? " volume-down" : "", piano_sleep_max_s ? " timer" : "", piano_sleep_poll_ms,
++	    base.src & PIANO_SRC_VOLUME_DOWN ? " volume-down" : "", piano_sleep_cur_max_s ? " timer" : "", piano_sleep_poll_ms,
+ 	    piano_wdt_on ? "armed (32 s bite)" : "off");
+-	if (piano_sleep_max_s) {
++	if (next_s != 0) {   /* k27 0082 */
++		printf("piano-sleep: automatic wake after %u s (machdep.piano_sleep_max_next, once: cleared; piano-sleep-max %u s)\n",
++		    piano_sleep_cur_max_s, piano_sleep_max_s);
++	} else if (piano_sleep_max_s) {
+ 		printf("piano-sleep: automatic wake after %u s (piano-sleep-max)\n", piano_sleep_max_s);
+ 	}
+ 	piano_rpmh_log("entry", n);
+@@ -1861,6 +1983,19 @@ piano_sleep_system_up(void (*request_sleep)(void) __unused)
+ }
+ /* ==== k27 0062 stubs end ==== */
+ 
++/* ==== k27 0082 stubs ==== */
++int
++piano_sleep_max_next_get(void)
++{
++	return 0;
++}
++
++int
++piano_sleep_max_next_set(int seconds __unused)
++{
++	return ENOTSUP;
++}
++
+ /* ==== k27 0064 stubs ==== */
+ int
+ piano_s2idle_cancel(const char *who __unused, const char *why __unused)
+diff --git a/osfmk/arm64/piano_pm.h b/osfmk/arm64/piano_pm.h
+index 5e505f2..499c7c5 100644
+--- a/osfmk/arm64/piano_pm.h
++++ b/osfmk/arm64/piano_pm.h
+@@ -59,6 +59,13 @@ int piano_s2idle_cancel(const char *who, const char *why);
+ void piano_s2idle_cancel_window(bool fresh);
+ /* IOCPUSleepKernel: piano-sleep-cancel-test names the suspend about to happen. */
+ bool piano_s2idle_cancel_test_due(void);
++/*
++ * k27 0082: machdep.piano_sleep_max_next (int, root read-write; arm64/piano_sleep_next_policy.h): a one-shot timer wake for the
++ * next suspend only. get: the seconds armed now (0 none). set: 10..600 arms (in place of piano-sleep-max for the next suspend
++ * attempt, which uses it up whatever its outcome), 0 clears: 0; else EINVAL, and ENOTSUP without piano-sleep=1 (nothing changes).
++ */
++int piano_sleep_max_next_get(void);
++int piano_sleep_max_next_set(int seconds);
+ 
+ /*
+  * k27 0063: the Gunyah watchdog's one owner (machine_routines.c). WHO is a PIANO_WDT_* of piano_guard_policy.h; the first holder
+diff --git a/osfmk/arm64/piano_sleep_next_policy.h b/osfmk/arm64/piano_sleep_next_policy.h
+new file mode 100644
+index 0000000..ca662a2
+--- /dev/null
++++ b/osfmk/arm64/piano_sleep_next_policy.h
+@@ -0,0 +1,105 @@
++/*
++ * piano (k27 0082): machdep.piano_sleep_max_next, a one-shot timer wake for the next suspend, as plain inline C so that it is
++ * host-tested (UniXNU-piano tooling/k27/piano-pm: this file byte for byte, and test_piano_sleep_next_policy.c). No kernel headers.
++ *
++ * piano-sleep-max is a boot argument read once, so a boot without it (the installed profile: piano-sleep-max=0) wakes only on
++ * the power key, the cover or a cover key, and no unattended sleep test can run on it. Root writes S seconds (10..600) to
++ * machdep.piano_sleep_max_next: the next suspend wakes after S s by the timer (0062's own timer: the poll loop's limit), in place
++ * of the boot argument's value for that suspend. The next suspend attempt takes the value whatever its outcome (woken, aborted,
++ * cancelled), so it never reaches a later sleep; writing 0 clears it; an arm that no suspend has taken within
++ * PIANO_SLEEP_NEXT_TTL_S of the write is dropped (a test that died between its arm and its sleep cannot wake the owner's next
++ * cover-closed sleep). A value outside the bounds, or a boot without piano-sleep=1, is refused and changes nothing. Unset, the
++ * suspend's limit is the boot argument's, as before.
++ */
++#ifndef PIANO_SLEEP_NEXT_POLICY_H
++#define PIANO_SLEEP_NEXT_POLICY_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#define PIANO_SLEEP_NEXT_MIN_S  10u
++#define PIANO_SLEEP_NEXT_MAX_S  600u
++#define PIANO_SLEEP_NEXT_TTL_S  600u     /* an arm no suspend has taken within this is dropped */
++
++/* piano_sleep_next_set's answers (the sysctl: 0, 0, EINVAL, ENOTSUP) */
++#define PIANO_NEXT_ARMED        0        /* armed, or armed again (a new value, the TTL from now) */
++#define PIANO_NEXT_CLEARED      1        /* 0 written: nothing armed now */
++#define PIANO_NEXT_RANGE        2        /* outside 0 and MIN..MAX: refused, nothing changed */
++#define PIANO_NEXT_OFF          3        /* no piano-sleep on this boot: refused, nothing changed */
++
++struct piano_sleep_next {
++	uint32_t armed_s;                /* 0: nothing armed */
++	uint64_t armed_at;               /* the caller's clock at the arm (any monotonic unit; the TTL in the same unit) */
++	uint32_t was_s;                  /* set's and drop's report: the value armed before the call */
++	uint64_t arms, taken, cleared, dropped, refused;
++};
++
++/* An arm older than TTL (caller's units) is dropped; true when it was (WAS_S has its value). */
++static inline bool
++piano_sleep_next_expire(struct piano_sleep_next *n, uint64_t now, uint64_t ttl)
++{
++	if (n->armed_s == 0 || now - n->armed_at < ttl) {
++		return false;
++	}
++	n->was_s = n->armed_s;
++	n->armed_s = 0;
++	n->dropped++;
++	return true;
++}
++
++/* A write of VALUE (the sysctl's int). SLEEP_ON: piano-sleep=1 on this boot. WAS_S: the value armed before (0 none). */
++static inline int
++piano_sleep_next_set(struct piano_sleep_next *n, bool sleep_on, int64_t value, uint64_t now, uint64_t ttl)
++{
++	(void)piano_sleep_next_expire(n, now, ttl);
++	n->was_s = n->armed_s;
++	if (!sleep_on) {
++		n->refused++;
++		return PIANO_NEXT_OFF;
++	}
++	if (value == 0) {
++		if (n->armed_s != 0) {
++			n->cleared++;
++		}
++		n->armed_s = 0;
++		return PIANO_NEXT_CLEARED;
++	}
++	if (value < (int64_t)PIANO_SLEEP_NEXT_MIN_S || value > (int64_t)PIANO_SLEEP_NEXT_MAX_S) {
++		n->refused++;
++		return PIANO_NEXT_RANGE;
++	}
++	n->armed_s = (uint32_t)value;
++	n->armed_at = now;
++	n->arms++;
++	return PIANO_NEXT_ARMED;
++}
++
++/* The sysctl's read: what the next suspend would take now (0 none); an expired arm is dropped. */
++static inline uint32_t
++piano_sleep_next_peek(struct piano_sleep_next *n, uint64_t now, uint64_t ttl)
++{
++	(void)piano_sleep_next_expire(n, now, ttl);
++	return n->armed_s;
++}
++
++/* A suspend's entry: the armed value for this suspend (0 none), and nothing armed after it. */
++static inline uint32_t
++piano_sleep_next_take(struct piano_sleep_next *n, uint64_t now, uint64_t ttl)
++{
++	(void)piano_sleep_next_expire(n, now, ttl);
++	const uint32_t s = n->armed_s;
++	if (s != 0) {
++		n->armed_s = 0;
++		n->taken++;
++	}
++	return s;
++}
++
++/* This suspend's timer (s, 0 none): the one-shot TAKEN when there is one, else the boot argument's BOOT_MAX. */
++static inline uint32_t
++piano_sleep_limit_s(uint32_t boot_max, uint32_t taken)
++{
++	return taken != 0 ? taken : boot_max;
++}
++
++#endif /* PIANO_SLEEP_NEXT_POLICY_H */
+-- 
+2.56.1
+

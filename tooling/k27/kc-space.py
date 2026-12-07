@@ -5,7 +5,7 @@
     kc-space.py KC.bin [--natives KC.natives.json] [--top N] [--gaps N] [--fit KIND=SIZE ...]
                 [--simulate] [--drop NAME ...] [--add NAME:KIND=SIZE[,KIND=SIZE...] ...] [--list FILE] [--json OUT]
 
-The KC builder of the k27 tree (k27/kc-build27-piano.py over scripts/kc-build.py and kc_native.py, read here, never imported)
+The KC builder (tooling/kc/kc-build.py and kc_native.py)
 places each native kext's four segments into what is left between the kernel's and the kept Apple kexts' segments, one region
 per kind (offsets from the collection base):
 
@@ -141,16 +141,17 @@ def spans(collection, entries):
 
 
 def free_gaps(region, used):
-    """Free (start, end) intervals of REGION outside USED, each start 16-byte aligned (a native segment's alignment)."""
+    """Free (start, end) intervals of REGION outside USED, aligned for native segment addresses and sizes."""
     low, high = region
     gaps, at = [], low
     for start, end, *_ in sorted(used) + [(high, high)]:
-        if end <= low or start >= high and at >= high:
-            continue
-        start, end = max(start, low), min(end, high)
-        if start > at and start - up(at) > 0:
-            gaps.append((up(at), start))
+        gap_start = up(at)
+        gap_end = min(start, high) // ALIGN * ALIGN
+        if gap_start < gap_end:
+            gaps.append((gap_start, gap_end))
         at = max(at, end)
+        if at >= high:
+            break
     return gaps
 
 
@@ -308,7 +309,8 @@ def main():
     for item in a.fit:
         kind, _, size = item.partition('=')
         kind, size = parse_kind(kind), parse_size(size)
-        at = first_fit(regions[kind], used_now, up(size))
+        low, high = regions[kind]
+        at = first_fit((up(low), high), used_now, up(size))
         verdict = f'fits at {at:#x}' if at is not None else f'does NOT fit (largest gap {kib(report["regions"][kind]["largest_gap"])} KiB)'
         report.setdefault('fit', []).append({'kind': kind, 'bytes': size, 'at': hex(at) if at is not None else None})
         print(f'fit {SHORT[kind]} {size:#x} ({kib(size)} KiB): {verdict}')

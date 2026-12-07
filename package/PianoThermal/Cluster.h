@@ -91,7 +91,10 @@ inline bool nearTrip(const Monitor &m, const ClusterTrips &t)
   for (unsigned c = 0; c < kControllers; ++c)
     for (unsigned s = 0; s < kMap[c].count; ++s) {
       if (!m.usable(c, s)) continue;
-      int32_t trip = passiveOf(kMap[c].sensors[s]);
+      const Sensor &sensor = kMap[c].sensors[s];
+      int32_t trip = passiveOf(sensor);
+      const int32_t earlyPassive = sensor.criticalDeci - t.marginDeci - 50;
+      if (earlyPassive < trip) trip = earlyPassive;
       if (c <= 1 && s >= kMap[c].cpuFirst && s <= kMap[c].cpuLast && t.hotDeci && t.hotDeci < trip) trip = t.hotDeci;
       if (m.deci(c, s) >= trip - kNearDeci) return true;
     }

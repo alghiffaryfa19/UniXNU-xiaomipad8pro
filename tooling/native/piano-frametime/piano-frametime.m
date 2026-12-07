@@ -10,16 +10,18 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 
 #import "display_evidence.h"
+#include "flip_ring.h"
 #include "frametime_stats.h"
 #include "panel_match.h"
 #import "scene.h"
 
 typedef struct {
-    unsigned fps, seconds, load;
-    bool mainDisplay;
+    unsigned fps, seconds, load;   // fps 0: the display mode's reported rate
+    bool mainDisplay, fpsFromDisplay;
 } Options;
 
 typedef struct {
@@ -33,7 +35,8 @@ typedef struct {
     uint32_t iterations;
 } Scene;
 
-static const double warmupSeconds = 3, drainSeconds = 2;
+static const double warmupSeconds = 3, drainSeconds = 2, ringPollSeconds = 5;
+static const char *const ringName = "machdep.piano_dpu_flip_ring";
 
 static id number(double value)
 {
@@ -149,8 +152,33 @@ static NSDictionary *stats_json(const FtStats *stats, double start, double end)
         @"p99_ms": number(stats->p99_ms), @"max_ms": number(stats->max_ms),
         @"missed_vsync": @(stats->missed_vsync),
         @"non_single_period_intervals": @(stats->non_single_period),
+        @"stalls_gt_50_ms": @(stats->stalls_gt_50_ms),
         @"off_grid_intervals": @(stats->off_grid), @"histogram": histogram
     };
+}
+
+static NSDictionary *ring_json(const FtRingLog *log, const FtRingReport *r, int error, double start, double end)
+{
+    if (!log->reads) {
+        NSString *status = error == ENOENT ? @"unavailable" : error == EPERM || error == EACCES ? @"permission_denied"
+            : error ? @"read_error" : @"malformed";
+        return @{@"source": @(ringName), @"status": status, @"errno": @(error)};
+    }
+    NSMutableArray *phase = [NSMutableArray array];
+    for (unsigned i = 0; i < 2; ++i)
+        [phase addObject:@{@"frame_delta": @(i), @"count": @(r->frame_delta[i]),
+                           @"line_before_min": @(r->line_before_min[i]), @"line_before_max": @(r->line_before_max[i]),
+                           @"line_after_min": @(r->line_after_min[i]), @"line_after_max": @(r->line_after_max[i])}];
+    return @{@"source": @(ringName), @"status": r->lost ? @"records_lost" : @"ok",
+             @"reads": @(log->reads), @"records": @(log->count), @"records_in_window": @(r->in_window),
+             @"records_lost": @(r->lost), @"lines_per_frame": @(log->lines),
+             @"latches": stats_json(&r->latches, start, end),
+             @"reference_line": @(r->reference_line), @"line_spread": @(r->line_spread),
+             @"frame_delta_counts": @[@(r->frame_delta[0]), @(r->frame_delta[1]), @(r->frame_delta[2]), @(r->frame_delta[3])],
+             @"frame_delta_lines": phase,
+             @"counter_steps": @[@(r->counter_steps[0]), @(r->counter_steps[1]), @(r->counter_steps[2]),
+                                 @(r->counter_steps[3]), @(r->counter_steps[4])],
+             @"latch_mean_ms": @(r->latch_mean_ms), @"latch_max_ms": @(r->latch_max_ms)};
 }
 
 @interface Probe : NSObject <NSApplicationDelegate, NSWindowDelegate>
@@ -173,6 +201,10 @@ static NSDictionary *stats_json(const FtStats *stats, double start, double end)
     Frame *_frames;
     size_t _count, _capacity;
     bool _overflow, _visibilityLost, _modeChanged;
+    FtRingLog _ring;
+    int _ringError;
+    void *_ringBuffer;
+    NSTimer *_ringTimer;
 }
 
 - (instancetype)initWithOptions:(Options)options
@@ -206,6 +238,13 @@ static NSDictionary *stats_json(const FtStats *stats, double start, double end)
         [self failSetup:"requested display is unavailable in the GUI session" error:nil];
     }
     _display = screen_id(screen);
+    if (!_options.fps) {
+        // Without --fps, ask for the rate the display reports: a 60 fps request on a 120 Hz mode measures the request.
+        id reported = active_mode(_display)[@"reported_hz"];
+        const long hz = [reported isKindOfClass:NSNumber.class] ? lround([reported doubleValue]) : 0;
+        _options.fps = hz == 90 || hz == 120 || hz == 144 ? (unsigned)hz : 60;
+        _options.fpsFromDisplay = true;
+    }
 
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
     _queue = [device newCommandQueue];
@@ -278,9 +317,31 @@ static NSDictionary *stats_json(const FtStats *stats, double start, double end)
     [NSRunLoop.mainRunLoop addTimer:timer forMode:NSRunLoopCommonModes];
 }
 
+// The panel side: PianoDpu's record of every latched new surface. Polled so a long run outlives the ring.
+- (void)pollRing:(NSTimer *)timer
+{
+    (void)timer;
+    if (!_ringBuffer && !(_ringBuffer = malloc(FT_RING_READ_BYTES)))
+        return;
+    size_t size = FT_RING_READ_BYTES;
+    if (sysctlbyname(ringName, _ringBuffer, &size, NULL, 0) != 0) {
+        if (!_ringError)
+            _ringError = errno;
+        return;
+    }
+    if (!ft_ring_append(&_ring, _ringBuffer, size) && !_ringError)
+        _ringError = EINVAL;
+}
+
 - (void)beginMeasurement:(NSTimer *)timer
 {
     (void)timer;
+    [self pollRing:nil];
+    if (_ring.reads) {
+        _ringTimer = [NSTimer timerWithTimeInterval:ringPollSeconds target:self selector:@selector(pollRing:)
+                                           userInfo:nil repeats:YES];
+        [NSRunLoop.mainRunLoop addTimer:_ringTimer forMode:NSRunLoopCommonModes];
+    }
     _modeBefore = active_mode(_display);
     _gopBefore = _options.mainDisplay ? @{} : ft_gop_properties();
     _snapshotBefore = _options.mainDisplay ? @{@"status": @"not_requested"} : ft_read_snapshot();
@@ -398,6 +459,10 @@ static NSDictionary *stats_json(const FtStats *stats, double start, double end)
     }
     _stopped = now;
     _stoppedUnix = NSDate.date.timeIntervalSince1970;
+    [_ringTimer invalidate];
+    _ringTimer = nil;
+    if (_ring.reads)
+        [self pollRing:nil];
     [_link invalidate];
     _link = nil;
     [self scheduleAfter:drainSeconds action:@selector(finish:)];
@@ -451,10 +516,18 @@ static NSDictionary *stats_json(const FtStats *stats, double start, double end)
     const bool matchingMode = fabs(modeRate - _options.fps) <= _options.fps * 0.01;
     const bool valid = ft_capture_valid(&presented, _stopped >= _end && !_overflow,
         !_visibilityLost && !_modeChanged && _modeBefore.count, submitted, completed, gpuErrors);
+    FtRingReport panel;
+    if (!ft_ring_analyze(&_ring, _start, end, modeRate > 0 ? modeRate : _options.fps, &panel))
+        [self failSetup:"could not analyze the flip ring" error:nil];
+    // The same conditions as the drawable series, with the panel's records in place of presentedTime.
+    const bool panelValid = ft_ring_valid(&_ring, &panel) && _stopped >= _end && !_overflow && !_visibilityLost &&
+        !_modeChanged && _modeBefore.count && !gpuErrors && submitted == completed;
     NSDictionary *report = @{
-        @"schema_version": @1, @"capture_valid": @(valid),
+        @"schema_version": @2, @"capture_valid": @(valid), @"panel_capture_valid": @(panelValid),
+        @"panel": ring_json(&_ring, &panel, _ringError, _start, end),
         @"display": display_identity(_display),
-        @"config": @{@"preferred_fps": @(_options.fps), @"seconds": @(_options.seconds), @"load": @(_options.load),
+        @"config": @{@"preferred_fps": @(_options.fps),
+                     @"preferred_fps_source": _options.fpsFromDisplay ? @"display_mode" : @"option", @"seconds": @(_options.seconds), @"load": @(_options.load),
                      @"main_display": @(_options.mainDisplay), @"warmup_s": @(warmupSeconds), @"drain_s": @(drainSeconds)},
         @"window": @{@"start_s": @(_start), @"end_s": @(end), @"duration_s": @(end - _start),
                      @"stopped_s": @(_stopped), @"start_unix_s": @(_startUnix), @"stopped_unix_s": @(_stoppedUnix),
@@ -478,14 +551,27 @@ static NSDictionary *stats_json(const FtStats *stats, double start, double end)
     };
     const BOOL wrote = ft_write_json(report);
     fprintf(stderr, "piano-frametime: %s, %.3f s, preferred %u fps, CoreGraphics %.3f Hz (%s)\n",
-            valid && wrote ? "capture complete" : "capture invalid", end - _start, _options.fps, modeRate,
-            matchingMode ? "matches" : modeRate ? "differs" : "unknown");
+            valid && wrote ? "capture complete" : panelValid && wrote ? "panel capture complete (no drawable timestamps)"
+            : "capture invalid", end - _start, _options.fps, modeRate,
+            matchingMode ? "matches" : modeRate ? "differs: the cadence below follows the request, not the display" : "unknown");
+    if (_ring.reads) {
+        const FtStats *w = &panel.latches;
+        fprintf(stderr, "panel new-surface flips %.3f Hz (%.3f Hz over full window), %zu in window, %llu lost, "
+                "%llu skipped refreshes, p50/p95/p99/max %.3f/%.3f/%.3f/%.3f ms, %zu off-grid, %zu stalls > 50 ms; "
+                "frame delta 0/1/2/other %zu/%zu/%zu/%zu, first line after a latch %u (spread %u)\n",
+                w->cadence_hz, w->window_hz, panel.in_window, (unsigned long long)panel.lost,
+                (unsigned long long)w->missed_vsync, w->p50_ms, w->p95_ms, w->p99_ms, w->max_ms, w->off_grid,
+                w->stalls_gt_50_ms, panel.frame_delta[0], panel.frame_delta[1], panel.frame_delta[2], panel.frame_delta[3],
+                panel.reference_line, panel.line_spread);
+    } else {
+        fprintf(stderr, "panel flip ring unavailable (%s, errno %d): boot with piano-dpu-flip-ring=1\n", ringName, _ringError);
+    }
     if (presented.intervals) {
-        fprintf(stderr, "presented %.3f Hz (%.3f Hz over full window), %zu distinct, %llu missed vsyncs, "
-                "p50/p95/p99/max %.3f/%.3f/%.3f/%.3f ms, %zu off-grid intervals\n",
+        fprintf(stderr, "presented %.3f Hz (%.3f Hz over full window), %zu distinct, %llu estimated missed vsyncs, "
+                "p50/p95/p99/max %.3f/%.3f/%.3f/%.3f ms, %zu off-grid intervals, %zu stalls > 50 ms\n",
                 presented.cadence_hz, presented.window_hz, presented.unique,
                 (unsigned long long)presented.missed_vsync, presented.p50_ms, presented.p95_ms,
-                presented.p99_ms, presented.max_ms, presented.off_grid);
+                presented.p99_ms, presented.max_ms, presented.off_grid, presented.stalls_gt_50_ms);
         fputs("presented interval histogram (upper ms=count):", stderr);
         for (size_t i = 0; i < FT_HISTOGRAM_BINS - 1; ++i)
             fprintf(stderr, " %.0f=%zu", ft_histogram_upper_ms[i], presented.histogram[i]);
@@ -493,13 +579,14 @@ static NSDictionary *stats_json(const FtStats *stats, double start, double end)
     } else {
         fputs("presented cadence unavailable\n", stderr);
     }
-    exit(valid && wrote ? 0 : 1);
+    exit((valid || panelValid) && wrote ? 0 : 1);
 }
 @end
 
 static void usage(FILE *stream)
 {
     fputs("usage: piano-frametime [--fps 60|90|120|144] [--seconds 60..600] [--load 0..512] [--main-display]\n"
+          "       (without --fps: the selected display mode's reported rate)\n"
           "       piano-frametime --kernel-report BEFORE AFTER [KERNEL_LOG]\n"
           "       piano-frametime --list-displays\n"
           "       piano-frametime --help\n", stream);
@@ -533,7 +620,7 @@ int main(int argc, const char *argv[])
             }
             return ft_write_json(display_inventory()) ? 0 : 1;
         }
-        Options options = {.fps = 60, .seconds = 65};
+        Options options = {.fps = 0, .seconds = 65};
         for (int i = 1; i < argc; ++i) {
             const char *arg = argv[i];
             if (!strcmp(arg, "--main-display")) {

@@ -8,9 +8,8 @@
  * owner says otherwise; whatever it holds, Fs19xx.c's filter keeps every amplifier powered down, muted and capped while it is applied.
  *
  * The rules of this file: all four or none (a missing or failing amplifier shuts the others down and holds all four in reset); no
- * amplifier is powered up but by audio_amps_start, which caps the gain at FS19XX_GAIN_TEST (160, -35.6 dB: the unattended-test gain),
- * or by audio_amps_start_capped (levels 8-10's playing gain: never above the core's hard limit 243, the caller's cap 231 unless
- * speaker protection runs), and both leave them muted;
+ * amplifier is powered up except by the group start paths, which leave the DACs muted. The test gain is FS19XX_GAIN_TEST
+ * (160, -35.6 dB). Live gain is capped at 231 without protection and at the core's hard limit of 243 with protection.
  * at the end they are held in reset (hardware shutdown), as Ubuntu leaves them unbound.
  * Portable C, new code for PianoAudio: the bus, the reset lines and the sleeps are the owner's. */
 #ifndef PIANO_AUDIO_AMPS_H
@@ -45,7 +44,7 @@ typedef struct {
     AudioAmpsIo io;
     Fs19xx amp[AUDIO_AMPS];
     int probe[AUDIO_AMPS], find[AUDIO_AMPS], config[AUDIO_AMPS];   /* each amplifier's last result (Fs19xx*, Fsm*) */
-    unsigned present, configured, started;                           /* bit per slot */
+    unsigned present, configured, started;  /* bit per slot; includes partially started slots until a stepped transition settles */
     int released;                                                    /* the reset lines were driven high */
     int preset, preset_fsm, stock;                                   /* the preset's verdict (AudioPreset*), fsm_check's, stock 1/0 */
     uint32_t preset_bytes;
@@ -73,10 +72,16 @@ int audio_amps_configure(AudioAmps *g, const uint8_t *preset, uint32_t size, int
  * slots whose reads failed. */
 unsigned audio_amps_read(AudioAmps *g);
 /* Private snapshot, one transaction per call (pins returned each time). 0: more,
- * 1: complete and published, -1: read failure. Zero before starting/restarting. */
+ * 1: complete and published, -1: read failure (an amplifier not present; failed names it),
+ * AUDIO_AMPS_POLL_BUS: the read of a present amplifier failed on the bus (transport only: NACK,
+ * line held low, stretch timeout); nothing advanced or published, bus_slot/bus_field name it and
+ * the next call reads the same field again. The caller decides whether it may retry or must mark
+ * it failed (failed |= 1 << bus_slot). Zero before starting/restarting. */
+#define AUDIO_AMPS_POLL_BUS (-2)
 typedef struct {
     Fs19xxStatus status[AUDIO_AMPS];
     unsigned next, failed;
+    unsigned bus_slot, bus_field;
 } AudioAmpsPoll;
 int audio_amps_poll(AudioAmps *g, AudioAmpsPoll *poll);
 /* After audio_amps_read: every configured amplifier powered down (PWDN set). */
@@ -86,9 +91,26 @@ int audio_amps_start(AudioAmps *g, unsigned gain);
 /* The same at min(gain, cap, FS19XX_GAIN_HARD_LIMIT): levels 8-10's playing gain (cap 160 at level 8, 231 from level 9, 243 under
  * speaker protection). */
 int audio_amps_start_capped(AudioAmps *g, unsigned gain, unsigned cap);
+/* Single-owner transition for the live path. Step runs at most one bus phase.
+ * The clock is monotonic microseconds and is sampled again after each prefix. */
+enum {AudioAmpsIdle, AudioAmpsStartPrepare, AudioAmpsStartPower, AudioAmpsStartFinish, AudioAmpsStopMute, AudioAmpsStopBegin,
+      AudioAmpsStopFinish};
+typedef struct {
+    uint64_t step_us;
+    unsigned phase, slot, gain, bad;
+    int error, result;
+} AudioAmpsTransition;
+void audio_amps_begin_start(AudioAmps *g, AudioAmpsTransition *t, unsigned gain, unsigned cap);
+void audio_amps_begin_stop(AudioAmps *g, AudioAmpsTransition *t);
+void audio_amps_step(AudioAmps *g, AudioAmpsTransition *t, uint64_t (*clock_us)(void *), void *ctx);
+/* Terminal fail-safe. Assert reset without waiting for register I/O or a deadline. */
+void audio_amps_reset(AudioAmps *g);
 /* Runtime gain, one bus transaction per call after PCM refill; the same caps as start. Only a fully started group may change.
  * A failed write shuts down all four. The caller discards partial status polls across the four-slot update. */
 int audio_amps_gain_slot(AudioAmps *g, unsigned slot, unsigned gain, unsigned cap);
+/* Bus-only variants. On failure the caller must power down or reset the group. */
+int audio_amps_try_gain_slot(AudioAmps *g, unsigned slot, unsigned gain, unsigned cap);
+int audio_amps_try_unmute(AudioAmps *g);
 /* Mute the started amplifiers' DACs (they stay powered up, the stream's zeros keep their clocks): every write tried; the slots with a
  * bus error. audio_amps_unmute undoes it. */
 unsigned audio_amps_mute(AudioAmps *g);

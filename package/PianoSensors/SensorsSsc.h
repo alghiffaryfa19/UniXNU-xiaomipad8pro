@@ -99,10 +99,12 @@ typedef struct {
 } SscEvent;
 typedef struct {
     SscSuid suid;
-    int has_suid;
+    int has_suid, strict;
     SpbIn in;
 } SscEvents;
 int ssc_events_open(SscEvents *e, const uint8_t *message, uint32_t length);   /* 0 (the SUID read), -1 malformed */
+/* Strict mode requires each known singular field exactly once, with its declared wire type. */
+int ssc_events_open_strict(SscEvents *e, const uint8_t *message, uint32_t length);
 int ssc_events_next(SscEvents *e, SscEvent *ev);                              /* 1 one event, 0 the end, -1 malformed */
 
 /* ---- event payloads ---- */

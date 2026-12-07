@@ -8,6 +8,7 @@
 //   c++ -std=c++20 -Wall -Wextra -Werror -I.. audio_host.cpp -o /tmp/audio_host && /tmp/audio_host
 #include "AudioSurvey.h"
 #include "AudioPins.h"
+#include "AudioIoClients.h"
 #include "AudioAmps.h"
 #include "AudioLog.h"
 #include "SmmuStream.h"
@@ -274,10 +275,33 @@ static void testSpeakerProbeOptIn()
   CHECK(!piano_audio_spk_probe_enabled("piano-audio-spk-probe=1 piano-audio-spk-probe"));
   CHECK(piano_audio_spk_probe_enabled("piano-audio=9\tpiano-audio-spk-probe=1 "));
   CHECK(piano_audio_spk_probe_enabled("piano-audio-spk-probe=0 piano-audio-spk-probe=1"));
+  CHECK(!piano_audio_boot_enabled("piano-audio=10", "piano-audio-async-amps"));
+  CHECK(!piano_audio_boot_enabled("piano-audio-async-amps", "piano-audio-async-amps"));
+  CHECK(!piano_audio_boot_enabled("piano-audio-async-amps=1 piano-audio-async-amps=0", "piano-audio-async-amps"));
+  CHECK(piano_audio_boot_enabled("piano-audio=10 piano-audio-async-amps=1", "piano-audio-async-amps"));
+}
+
+static void checkIoClientLifetime()
+{
+    PianoAudioIoClients engine;
+    PianoAudioIoClient first, second, unopened;
+    engine.acquire(first);
+    engine.acquire(first);
+    engine.acquire(second);
+    CHECK(engine.count == 2);
+    CHECK(!engine.release(unopened, false) && engine.count == 2);
+    CHECK(!engine.release(first, true) && engine.count == 1);
+    engine.acquire(first);
+    CHECK(!first.started && engine.count == 1);
+    CHECK(!engine.release(first, true) && engine.count == 1);
+    CHECK(engine.release(second, false) && engine.count == 0);
+    engine.acquire(second);
+    CHECK(engine.count == 1 && engine.release(second, true));
 }
 
 int main()
 {
+    checkIoClientLifetime();
   testSpeakerProbeOptIn();
   testTables();
   testLoads();

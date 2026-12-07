@@ -349,6 +349,11 @@ On `main`, M5 is opt-in. The defaults are `data-store-write-back=0` and `data-st
   dispatch and remount on 27.3 during qualification.
   [IOBlockStorageDriver shutdown](https://github.com/apple-oss-distributions/IOStorageFamily/blob/main/IOBlockStorageDriver.cpp#L226-L287)
 
+- `data-store-batch-publish=1` and `data-store-split=N` are later opt-ins on top of write-back and concurrency. The first
+  removes FUA from first-touch data and publishes presence bits per batch after a cache sync. The second keeps several
+  commands of one large request in flight. Both default to off and are described in
+  [Data store format](../data-store.md#batched-first-touch-publication-data-store-batch-publish1).
+
 `machdep.piano_data_io` shows `queue`, worker counts, `pending`, `accepted`, `finished`, callback starts and queue-full
 returns. Its three queue timing sums cover acceptance to dispatch, dispatch to I/O finish and I/O finish to callback.
 It also shows `write_back`, `dirty`, write-back flush attempts, forced requests and barrier options received.

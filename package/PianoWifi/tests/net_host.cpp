@@ -260,16 +260,128 @@ int main()
     CHECK(next && next->group && next->key[0] == 0x22 && seq == 31);
     netKeysSent(k, true, 1100);
     CHECK(k.group.key[0] == 0);
+    KeyComplete event;
+    const uint8_t peer[6] = {2, 0, 0, 0, 0, 1};
+    event.seen = true;
+    event.vdevId = 1;
+    event.index = 1;
+    for (unsigned i = 0; i < 6; ++i) event.peer[i] = peer[i];
+    CHECK(netKeysMatches(k, event, 1, peer));
+    CHECK(!netKeysMatches(k, event, 0, peer));
+    event.peer[5] = 2;
+    CHECK(!netKeysMatches(k, event, 1, peer));
+    event.peer[5] = 1;
+    event.index = 0;
+    CHECK(!netKeysMatches(k, event, 1, peer));
     CHECK(netKeysDone(k, false) == 31 && k.refused == 1 && k.installed == 1);
     // a new association: nothing of the old one waits, the counters stay
     CHECK(netKeysOffer(k, gk, 40));
     netKeysReset(k);
     CHECK(!k.groupWaiting && !k.pairwiseDone && k.group.key[0] == 0 && k.installed == 1);
+    CHECK(!netKeysMatches(k, event, 1, peer));
+  }
+  // An old socket can disappear after the install is sent, then a new socket
+  // can offer a key with the same sequence and firmware completion tuple.
+  for (bool group : {false, true}) {
+    for (bool ok : {false, true}) {
+      NetKeys k;
+      piano_wifi_8021x_key key = {}, queued = {};
+      key.group = group;
+      key.index = group ? 1 : 0;
+      key.key[0] = 0x11;
+      queued.key[0] = 0x22;
+      k.pairwiseDone = group;
+      CHECK(netKeysOffer(k, key, 0));
+      netKeysSent(k, group, 123);
+      CHECK(netKeysOffer(k, queued, 1));
+      netKeysDiscardClient(k);
+      CHECK(!k.pairwiseWaiting && !k.groupWaiting && !k.pairwise.key[0] && !k.group.key[0]);
+      CHECK(k.inFlight && k.inFlightAt == 123 && k.pairwiseDone == group);
+      CHECK(netKeysOffer(k, key, 0));
+      uint32_t seq = 1;
+      CHECK(!netKeysNext(k, &seq));
+      KeyComplete event;
+      event.seen = true;
+      event.vdevId = 1;
+      event.index = key.index;
+      std::memcpy(event.peer, kAp, sizeof event.peer);
+      CHECK(netKeysMatches(k, event, 1, kAp));
+      bool reply = true;
+      CHECK(netKeysDone(k, ok, &reply) == 0 && !reply);
+      CHECK(k.installed == unsigned(ok) && k.refused == unsigned(!ok));
+      CHECK(!netKeysMatches(k, event, 1, kAp));
+      CHECK(netKeysNext(k, &seq) && seq == 0);
+      netKeysSent(k, group, 124);
+      CHECK(netKeysMatches(k, event, 1, kAp));
+      CHECK(netKeysDone(k, true, &reply) == 0 && reply);
+    }
+  }
+  {
+    NetKeys k;
+    piano_wifi_8021x_key key = {};
+    key.key[0] = 0x11;
+    CHECK(netKeysOffer(k, key, 42));
+    netKeysSent(k, false, 123);
+    netKeysDiscardClient(k);
+    CHECK(k.inFlight && k.inFlightAt == 123); // worker can still detect an unconfirmed install on teardown
+    netKeysReset(k);
+    CHECK(!k.inFlight && !k.inFlightOrphaned && !k.pairwiseDone);
+  }
+  for (unsigned failed = 0; failed < 3; ++failed) {
+    NetKeys k;
+    piano_wifi_8021x_key pairwise = {}, group = {};
+    group.group = 1;
+    group.index = 1;
+    CHECK(!netKeysReady(k));
+    CHECK(netKeysOffer(k, group, 2) && netKeysOffer(k, pairwise, 1));
+    CHECK(!netKeysReady(k));
+    netKeysSent(k, false, 100);
+    CHECK(!netKeysReady(k));
+    CHECK(netKeysDone(k, failed != 1) == 1 && !netKeysReady(k));
+    if (failed == 1) {
+      CHECK(!netKeysNext(k, nullptr));
+    } else {
+      CHECK(netKeysNext(k, nullptr) == &k.group);
+      netKeysSent(k, true, 110);
+      CHECK(!netKeysReady(k));
+      CHECK(netKeysDone(k, failed != 2) == 2);
+      CHECK(netKeysReady(k) == (failed == 0));
+    }
+    netKeysReset(k);
+    CHECK(!netKeysReady(k));
+  }
+  for (bool groupFirst : {false, true}) {
+    NetKeys k;
+    piano_wifi_8021x_key pairwise = {}, group = {};
+    group.group = 1;
+    group.index = 1;
+    if (groupFirst) CHECK(netKeysOffer(k, group, 2) && !netKeysNext(k, nullptr));
+    CHECK(netKeysOffer(k, pairwise, 1) && netKeysNext(k, nullptr) == &k.pairwise);
+    netKeysSent(k, false, 100);
+    if (!groupFirst) CHECK(netKeysOffer(k, group, 2));
+    CHECK(netKeysDone(k, true) == 1 && !netKeysReady(k));
+    CHECK(netKeysNext(k, nullptr) == &k.group);
+    netKeysSent(k, true, 110);
+    CHECK(netKeysDone(k, true) == 2 && netKeysReady(k));
+
+    // A rotating GTK can go out on the established PTK even after client
+    // turnover. Initial readiness can change without altering the open port.
+    netKeysDiscardClient(k);
+    group.index = 2;
+    CHECK(netKeysOffer(k, group, 3) && netKeysNext(k, nullptr) == &k.group);
+    netKeysSent(k, true, 120);
+    CHECK(k.pairwiseDone && !k.groupDone && !netKeysReady(k));
+    CHECK(netKeysDone(k, true) == 3 && netKeysReady(k));
+
+    CHECK(netKeysOffer(k, pairwise, 4));
+    netKeysSent(k, false, 130);
+    CHECK(netKeysDone(k, true) == 4 && !netKeysReady(k) && !k.groupDone);
   }
   if (failures) {
     std::printf("net_host: %d failure(s)\n", failures);
     return 1;
   }
+  std::printf("net_host: 5 key client turnover and 5 authorization/rekey scenarios passed\n");
   std::printf("net_host: all checks passed\n");
   return 0;
 }

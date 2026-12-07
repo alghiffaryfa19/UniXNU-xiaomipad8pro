@@ -86,11 +86,13 @@ void scratch_classes(const uint64_t *staging_bytes, size_t n, unsigned *new_bos,
     }
 }
 
-unsigned tier_snapshot_failure(const tier_line *sample)
+unsigned tier_snapshot_failure(const tier_line *sample, unsigned expected_mode)
 {
     if (!sample->valid)
         return TIER_FAIL_UNREADABLE;
-    return sample->mode == 1 && !strcmp(sample->state, "ready") ? 0 : TIER_FAIL_MODE;
+    if ((expected_mode != 1 && expected_mode != 2) || sample->mode != expected_mode || strcmp(sample->state, "ready"))
+        return TIER_FAIL_MODE;
+    return 0;
 }
 
 static int roseBy(uint64_t before, uint64_t after, uint64_t amount)
@@ -103,9 +105,10 @@ static int denialsChanged(const tier_line *b, const tier_line *sample)
     return sample->cpu_map_denied != b->cpu_map_denied || sample->import_denied != b->import_denied;
 }
 
-unsigned tier_live_verdict(const tier_line *b, const tier_line *d, unsigned expected_bos, uint64_t expected_mib)
+unsigned tier_live_verdict(const tier_line *b, const tier_line *d, unsigned expected_mode, unsigned expected_bos,
+                           uint64_t expected_mib)
 {
-    unsigned fail = tier_snapshot_failure(b) | tier_snapshot_failure(d);
+    unsigned fail = tier_snapshot_failure(b, expected_mode) | tier_snapshot_failure(d, expected_mode);
     if (fail & TIER_FAIL_UNREADABLE)
         return TIER_FAIL_UNREADABLE;
     if (!roseBy(b->private_req, d->private_req, expected_bos))
@@ -119,12 +122,13 @@ unsigned tier_live_verdict(const tier_line *b, const tier_line *d, unsigned expe
     return fail;
 }
 
-unsigned tier_verdict(const tier_line *b, const tier_line *d, const tier_line *a, unsigned expected_bos, uint64_t expected_mib,
-                      uint64_t slack_mib)
+unsigned tier_verdict(const tier_line *b, const tier_line *d, const tier_line *a, unsigned expected_mode,
+                      unsigned expected_bos, uint64_t expected_mib, uint64_t slack_mib)
 {
     if (!b->valid || !d->valid || !a->valid)
         return TIER_FAIL_UNREADABLE;
-    unsigned fail = tier_live_verdict(b, d, expected_bos, expected_mib) | tier_snapshot_failure(a);
+    unsigned fail = tier_live_verdict(b, d, expected_mode, expected_bos, expected_mib) |
+                    tier_snapshot_failure(a, expected_mode);
     if (a->used_mib > b->used_mib && a->used_mib - b->used_mib > slack_mib)
         fail |= TIER_FAIL_RETURN;
     if (denialsChanged(b, a))

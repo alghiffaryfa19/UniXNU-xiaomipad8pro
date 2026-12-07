@@ -9,8 +9,9 @@
 set -euo pipefail
 P=$(cd "$(dirname "$0")/.." && pwd)
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
-for t in usb_gadget_host ncm_host smmu_stream_host hid_input_host usb_idle_host usb_sleep_host usb_handoff_host usb_cold_host log_cursor_host bootflag_sdam_host dwc3_composite_churn_stress_host; do
+for t in usb_gadget_host ncm_host smmu_stream_host hid_input_host usb_idle_host usb_sleep_host usb_handoff_host usb_cold_host log_cursor_host bootflag_sdam_host bootguard_sdam_host dwc3_composite_churn_stress_host usbnet_txflow_model_host; do
   c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined \
     -I "$P" -I "$P/../PianoKeyboard" "$P/tests/$t.cpp" "$P/UsbIdentity.cpp" -o "$T/$t"
   "$T/$t" "$@"
 done
+python3 "$P/tests/test_piano_usbnet_tx.py"

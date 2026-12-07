@@ -26,6 +26,7 @@ struct Hardware {
   uint64_t clock=0;
   std::string log;
   void barrier() {}
+  void cleanToPoc(const void *, uint64_t) {}
   void stage(int,const char *) {}
   void sleepMs(unsigned n) {clock+=uint64_t(n)*1000;}
   uint64_t nowUs() const {return clock;}
@@ -47,7 +48,7 @@ using Words=std::vector<uint32_t>;
 struct Peer {
   Hardware hw;Registers ops;vsmmu::Plan plan;hfi::Mem mem;hfi::Ids ids;
   uint32_t tx[hfi::kBufferWords]={},rx[hfi::kBufferWords]={};
-  struct {volatile uint8_t *arena=nullptr;} dma;
+  struct {volatile uint8_t *arena=nullptr;bool mixedArena=false;} dma;
   struct {uint32_t fsr=0;} rep;
   unsigned watchdogSamples=0,watchdogSeen=0,rxEvents=0;
   std::vector<uint32_t> uc;

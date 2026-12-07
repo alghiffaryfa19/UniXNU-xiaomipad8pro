@@ -137,7 +137,8 @@
 #define GENI_S_COMMON_IRQ_EN (0x3eu | 0x3e00u | (1u<<24) | (1u<<25))
 #define GENI_M_ERRORS (GENI_M_CMD_OVERRUN | GENI_M_ILLEGAL_CMD | GENI_M_CMD_FAILURE | GENI_M_RX_FIFO_RD_ERR | \
                        GENI_M_RX_FIFO_WR_ERR | GENI_M_TX_FIFO_RD_ERR | GENI_M_TX_FIFO_WR_ERR)
-// RX_FIFO_STATUS
+// TX/RX_FIFO_STATUS
+#define GENI_TX_WC_MASK 0xfffffffu
 #define GENI_RX_LAST (1u<<31)
 #define GENI_RX_LAST_VALID_SHIFT 28
 #define GENI_RX_LAST_VALID_MASK 7u
@@ -162,6 +163,7 @@
 #define GENI_ERR_TIMEOUT (-110)
 #define GENI_ERR_IO (-5)
 #define GENI_ERR_NOTSUP (-95)
+#define GENI_ERR_CANCELLED (-125)
 
 struct geni_io {
     void *ctx;
@@ -187,6 +189,8 @@ struct geni_spi {
     uint32_t last_mode;
     int last_cs;
     unsigned poll_limit;                // iterations of the completion poll before cancel/abort
+    int (*cancel_requested)(void *ctx);  // optional; called with se.ctx before issuing a command and during polling
+    int caller_recovers;                 // leave abort/reset to the caller, which may need to disconnect its pins first
     int poll_only;                      // 1: switch the engine interrupt outputs off after init (completion polled); 2: leave them on
     uint32_t snap_irq, snap_status, snap_txfs, snap_rxfs;  // registers read just before a timed-out transfer is cancelled
     uint32_t snap_dma_tx, snap_dma_rx, snap_dma_txin, snap_dma_rxin;

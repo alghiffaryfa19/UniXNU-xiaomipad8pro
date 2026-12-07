@@ -1,0 +1,66 @@
+From 16ad64bef19a68acce7e142393db5ea5b20f6fe6 Mon Sep 17 00:00:00 2001
+From: UniXNU-piano <noreply@unixnu-piano.invalid>
+Date: Sat, 28 Nov 2026 18:17:29 +0800
+Subject: [PATCH] k27: clear all address PAC enables for NOJOP at EL0
+
+Patch 0045 clears EnIA and EnDA for NOJOP threads but leaves EnIB on.
+Libunwind can execute AUTIB on an unsigned AArch64 return address
+while stepping a DWARF frame. On SM8750 with FPAC this raises a PAC
+fault before the C++ exception can reach its handler.
+
+Clear EnIA, EnIB, EnDA and EnDB together on the final NOJOP return.
+The four AArch64 EL0 vectors restore them and issue ISB before
+authenticating the user PCB. Kernel returns and PAC-enabled user
+threads skip the clear. The existing compile-time guard applies.
+---
+ osfmk/arm64/locore.s | 20 +++++++++++---------
+ 1 file changed, 11 insertions(+), 9 deletions(-)
+
+diff --git a/osfmk/arm64/locore.s b/osfmk/arm64/locore.s
+index 13d2819..c8a883a 100644
+--- a/osfmk/arm64/locore.s
++++ b/osfmk/arm64/locore.s
+@@ -40,15 +40,17 @@
+ #include <arm64/exception_asm.h>
+ 
+ /*
+- * The virtual board's CPUs have plain ARMv8.3 pointer authentication: no per-process key switching (paravirtualized or Apple's),
+- * so a process whose user JOP keys are off (an arm64 one, not arm64e: IMGPF_NOJOP) cannot have them off by its key. Its shared
+- * cache's authenticated pointers are slid unsigned (vm_shared_region_auth_remap, key 0) and its own pointers are never signed:
+- * what Apple's CPUs make work by turning the A keys off at EL0, done here with SCTLR_EL1.EnIA/EnDA, cleared on the way out to such
+- * a thread and set again first thing on the way in (before LOAD_USER_PCB's AUTDA). The B keys (return addresses) stay on.
++ * The BCM2837 target uses architectural pointer authentication without
++ * per-process key switching. A NOJOP thread uses unsigned shared-cache
++ * pointers. Its DWARF unwinder may also execute AUTIB on an unsigned
++ * return address, which faults immediately on CPUs with FPAC.
++ *
++ * Disable all four address PAC keys for NOJOP threads at EL0. Restore
++ * them on exception entry before LOAD_USER_PCB authenticates the PCB.
+  */
+ #if defined(BCM2837) && defined(HAS_APPLE_PAC) && !HAS_PARAVIRTUALIZED_PAC
+ #define NOJOP_SCTLR 1
+-#define NOJOP_SCTLR_KEYS (SCTLR_PACIA_ENABLED | SCTLR_PACDA_ENABLED)
++#define NOJOP_SCTLR_KEYS SCTLR_PAC_KEYS_ENABLED
+ #endif
+ #include "dwarf_unwind.h"
+ 
+@@ -934,7 +936,7 @@ el1_sp1_serror_vector_long:
+ 	stp		x0, x1, [sp, #-16]!					// Save x0 and x1 to the exception stack
+ #if NOJOP_SCTLR
+ 	mrs		x0, SCTLR_EL1
+-	tbnz	x0, #SCTLR_PACIA_ENABLED_SHIFT, 1f	// A keys on: the thread is not a keys-off one
++	tbnz	x0, #SCTLR_PACIA_ENABLED_SHIFT, 1f	// EnIA set implies all four address keys are on
+ 	MOV64	x1, NOJOP_SCTLR_KEYS
+ 	orr		x0, x0, x1
+ 	msr		SCTLR_EL1, x0
+@@ -2090,8 +2092,8 @@ Lno_gcr_mask_el0_reset:
+ 	strb	wzr, [x1, CPU_SYNC_ON_CSWITCH]
+ 
+ #if NOJOP_SCTLR
+-	// To a keys-off thread at EL0: its A keys off (see NOJOP_SCTLR). No A-key instruction runs from here to the eret, which
+-	// synchronizes the change.
++	// Only NOJOP returns to EL0 clear the keys. Saved-state authentication
++	// is complete, and no PAC instruction runs before ERET synchronizes.
+ 	mrs		x2, SPSR_EL1
+ 	tst		x2, #(PSR64_MODE_EL_MASK)
+ 	b.ne	1f

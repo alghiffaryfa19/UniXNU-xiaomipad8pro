@@ -67,6 +67,7 @@ class Estimate(unittest.TestCase):
 
     def test_u32(self):
         self.assertEqual(ro.as_u32(-256), (1 << 32) - 256)   # count ahead of UTC
+        self.assertEqual(ro.as_u32(1794355200 - 0xffffffff), 1794355201)
         self.assertEqual(ro.as_u32(1794270000), 1794270000)
         with self.assertRaises(SystemExit):
             ro.as_u32(1 << 32)
@@ -120,6 +121,39 @@ class Main(unittest.TestCase):
             self.assertIn(f'piano-rtc-offset={1794355200 - 85432100 + 1}', r.stdout)   # 0.3 + 0.5 rounds up
             self.assertIn('the kext used offset 1794270000 from the SDAM cell', r.stdout)
 
+    def test_stopped_samples_cannot_bias_enabled_samples(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / 'x-port0.times.txt'
+            f.write_text('\n'.join([
+                line(1794355199, 85433100, enabled=0),
+                line(1794355200.3, 85432100, rest='no offset: the SDAM cell does not read'),
+                line(1794355230.5, 85432130, rest='offset 1794270000 from piano-rtc-offset'),
+                line(1794355260, 85434100, enabled=0),
+            ]) + '\n')
+            r = self.run_tool(str(f))
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn('2 rtc lines', r.stdout)
+            self.assertIn('2 of 4', r.stdout)
+            self.assertIn(f'piano-rtc-offset={1794355200 - 85432100 + 1}', r.stdout)
+            self.assertIn('last line: count 85432130', r.stdout)
+
+    def test_no_offset_suggested_when_counter_is_stopped(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / 'x-port0.times.txt'
+            f.write_text(line(1794355200, 85432100, enabled=0) + '\n')
+            r = self.run_tool(str(f))
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn('no enabled RTC samples', r.stderr)
+            self.assertNotIn('piano-rtc-offset=', r.stdout)
+            self.assertNotIn('--rtc-offset', r.stdout)
+
+    def test_pair_rejects_out_of_range_counts(self):
+        for count in (-1, 1 << 32):
+            with self.subTest(count=count):
+                r = self.run_tool('--pair', str(count), '1794355200')
+                self.assertNotEqual(r.returncode, 0)
+                self.assertNotIn('piano-rtc-offset=', r.stdout)
+
     def test_no_lines(self):
         with tempfile.TemporaryDirectory() as d:
             f = Path(d) / 'x-port0.times.txt'
@@ -137,6 +171,29 @@ class Stamps(unittest.TestCase):
         s.feed(b'rd\n', 102.5)
         self.assertEqual(out.getvalue(), '101.250\tPianoPower: rtc: 123 (x), enabled 1\n101.250\tsecond\n102.500\tthird\n')
         self.assertEqual([g[1] for g in ro.parse(out.getvalue().splitlines())], [123])
+
+
+class OpenPort(unittest.TestCase):
+    """open_port must not flush: macOS raises DTR inside open(), the tablet's banner and log replay start at once, and
+    tty.setraw's default TCSAFLUSH would throw away the first ~1 KB of every session (11-27 U3 analysis)."""
+
+    def test_setraw_is_called_with_tcsanow(self):
+        import os
+        import pty
+        import termios
+        from unittest import mock
+        master, slave = pty.openpty()
+        try:
+            with mock.patch.object(uc.tty, 'setraw', wraps=uc.tty.setraw) as setraw:
+                fd = uc.open_port(os.ttyname(slave))
+                os.close(fd)
+            self.assertEqual(setraw.call_count, 1)
+            args, kwargs = setraw.call_args
+            when = args[1] if len(args) > 1 else kwargs.get('when')
+            self.assertEqual(when, termios.TCSANOW)
+        finally:
+            os.close(master)
+            os.close(slave)
 
 
 if __name__ == '__main__':

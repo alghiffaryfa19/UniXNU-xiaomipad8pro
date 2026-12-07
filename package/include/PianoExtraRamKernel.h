@@ -35,7 +35,8 @@ class KernelPool {
 
   // use: the caller's tag; driverArg: its own switch; xnuBase/xnuSize: gPhysBase/gPhysSize (the caller declares them).
   // Returns the free slabs after the self-test (0: the driver uses XNU memory as before).
-  uint32_t start(uint32_t use, const char *driverArg, uint64_t xnuBase, uint64_t xnuSize, int (*device)(uint64_t pa, uint64_t bytes) = nullptr)
+  uint32_t start(uint32_t use, const char *driverArg, uint64_t xnuBase, uint64_t xnuSize,
+                 int (*device)(uint64_t pa, uint64_t bytes) = nullptr, uint32_t stageLimit = UINT32_MAX)
   {
     if (started) return free();
     started = true;
@@ -46,9 +47,11 @@ class KernelPool {
     c.use = use;
     PE_parse_boot_argn("piano-extra-ram-any", &c.anyOwner, sizeof c.anyOwner);
     PE_parse_boot_argn("piano-extra-ram-stage", &c.stage, sizeof c.stage);
+    if (c.stage > stageLimit) c.stage = stageLimit;
     PE_parse_boot_argn("piano-extra-ram-test", &testArg, sizeof testArg);
     c.xnuBase = xnuBase;
     c.xnuSize = xnuSize;
+    c.stageLimit = stageLimit;
     if (!lock || !master || !driver) {
       // Off: report the ADT only (no mapping), so a read shows what would be served.
       readAdt(c);
@@ -99,7 +102,7 @@ class KernelPool {
   }
 
   // The taken slabs as one physical descriptor (adjacent slabs merged into one range); the caller releases it.
-  static IOMemoryDescriptor *describe(const uint64_t *slabs, unsigned n)
+  static IOMemoryDescriptor *describe(const uint64_t *slabs, unsigned n, IOOptionBits options = 0)
   {
     if (!slabs || !n) return nullptr;
     IOAddressRange *r = static_cast<IOAddressRange *>(IOMallocZeroData(sizeof(IOAddressRange) * n));
@@ -110,7 +113,7 @@ class KernelPool {
       else r[k++] = {slabs[i], kSlab};
     }
     IOMemoryDescriptor *d = IOMemoryDescriptor::withAddressRanges(
-        r, k, IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryTypePhysical64), nullptr);
+        r, k, IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryTypePhysical64) | options, nullptr);
     IOFreeData(r, sizeof(IOAddressRange) * n);
     return d;
   }

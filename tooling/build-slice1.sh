@@ -4,7 +4,7 @@
 # the offline verification. SIGN=1 also AVB-signs the images on the private build host (sign-on-remote.sh). Inputs are the pinned
 # checkouts of unixnu.lock and the files of out/inputs/ (ARTIFACTS.md). Nothing is flashed or sent to the tablet.
 #   tooling/build-slice1.sh            environment: SIGN=1, FD_B=1 (needs PIANO_PARTITION_BACKUP), K27_KERNEL, PIANO_RESET_AFTER
-#                                      (see build-native-image.sh); PIANO_K27_TREE (tooling/k27/k27-tree.sh)
+#                                      (see build-native-image.sh), K27_RECIPE_DIR and the standalone inputs in docs/ci.md
 set -euo pipefail
 D=$(cd "$(dirname "$0")/.." && pwd); cd "$D"
 R=${UNIXNU_RESEARCH:-$HOME/Downloads/XiaomiPad8Pro-Ubuntu/unixnu-research}

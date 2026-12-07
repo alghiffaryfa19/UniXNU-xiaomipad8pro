@@ -155,6 +155,7 @@ int32_t ps_als_step(PsAls *a, int have_sample, int32_t milli_lux, uint64_t now_m
 
 int32_t ps_als_step_curve(PsAls *a, PsAlsCurve curve, uint16_t floor, int have_sample, int32_t milli_lux, uint64_t now_ms)
 {
+    const uint32_t previous_goal = a->goal;
     if (have_sample) {
         const uint32_t lux = milli_lux <= 0 ? 0 : (uint32_t)(((int64_t)milli_lux + 500) / 1000);
         const uint32_t target = ps_als_target_permille(curve, floor, lux);
@@ -171,8 +172,18 @@ int32_t ps_als_step_curve(PsAls *a, PsAlsCurve curve, uint16_t floor, int have_s
             a->goal = target;
     }
     if (!a->has) return -1;
-    if (now_ms > a->last_ms) {
-        const uint64_t dt = now_ms - a->last_ms;
+    uint64_t dt = now_ms - a->last_ms;
+    if (dt > INT64_MAX) {
+        /* A backwards clock correction freezes the ramp and restarts its publish interval.
+         * A forward wrap has a small unsigned delta and keeps the ramp going. */
+        a->last_ms = a->published_ms = now_ms;
+        return -1;
+    }
+    if (dt) {
+        /* The stream is on-change. A long quiet interval belongs to the old goal. Give the newly observed goal at most
+         * one regular smoothing step for a prompt response, then let the timer advance it normally. */
+        if (a->goal != previous_goal && dt > PS_ALS_PUBLISH_MS) dt = PS_ALS_PUBLISH_MS;
+        if (dt > (UINT64_MAX >> 16)) dt = UINT64_MAX >> 16;
         const uint64_t tau = (a->goal << 16) > a->smooth_q16 ? PS_ALS_UP_MS : PS_ALS_DOWN_MS;
         const int64_t alpha = (int64_t)((dt << 16) / (tau + dt));            /* 0 .. 65536 */
         const int64_t gap = (int64_t)((uint64_t)a->goal << 16) - (int64_t)a->smooth_q16;

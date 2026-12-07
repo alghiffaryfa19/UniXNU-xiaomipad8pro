@@ -196,7 +196,7 @@ def find_networks(text=None):
 
 def open_port(path):
     fd = os.open(path, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
-    tty.setraw(fd)
+    tty.setraw(fd, termios.TCSANOW)   # the TCSAFLUSH default would discard the burst the tablet starts when open() raises DTR
     attrs = termios.tcgetattr(fd)
     attrs[2] |= termios.CLOCAL | termios.CREAD
     attrs[2] &= ~getattr(termios, 'CRTSCTS', 0)

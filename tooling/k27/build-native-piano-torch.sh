@@ -10,13 +10,16 @@
 #                when absent)
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
-. "$D/tooling/k27/k27-tree.sh"; K=$PIANO_K27_TREE
+. "$D/tooling/k27/kext-inputs.sh"; K=$K27_KEXT_TREE
 P=$D/package/PianoTorch; O=$D/out/native-kexts/PianoTorch
 INC=(-I "$P" -I "$D/package/PianoPower")
 mkdir -p "$O/host-tests"
-"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror "${INC[@]}" "$P/tests/torch_host.cpp" -o "$O/host-tests/torch_host"
-"$O/host-tests/torch_host" || { echo "Error: PianoTorch host tests failed" >&2; exit 1; }
-bash "$D/tooling/native/piano-torch/test-cli.sh"
+HOST_FLAGS=(-Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer)
+for suite in torch_host torch_safety_bounds_host; do
+  "${CXX:-c++}" -std=c++20 "${HOST_FLAGS[@]}" "${INC[@]}" "$P/tests/$suite.cpp" -o "$O/host-tests/$suite"
+  "$O/host-tests/$suite"
+done
+bash "$D/tooling/native/piano-torch/test-cli.sh" --sanitize
 # The portable headers hold no store of their own: no str instruction and no assignment through a volatile pointer (the kext's
 # stores are the observer's read command and the flash APID's write channel, both through PianoTorch.cpp's wr32).
 if grep -nE '"str|volatile[^;]*\*[^;]*[^=!<>]=[^=]' "$P/FlashHw.h" "$P/TorchCore.h" "$P/TorchSpmi.h"; then
