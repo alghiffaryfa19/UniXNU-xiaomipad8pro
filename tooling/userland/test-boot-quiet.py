@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """Host unit tests for piano-boot-quiet.sh (strictly offline, stub launchctl/pmset)."""
-import json
 import os
 import shutil
 import subprocess
@@ -49,149 +48,107 @@ MUST_KEEP = {
     "com.apple.smb.preferences",
 }
 
-LAUNCHCTL_STUB = r'''#!/usr/bin/env python3
-import json, os, sys
-from pathlib import Path
+# The --apply pass makes ~170 launchctl stub calls. A "#!/usr/bin/env python3"
+# stub pays a full interpreter startup each time (300 ms+ on a loaded hosted CI
+# runner, ~50 s of wall clock for one --apply) and that scheduling-dependent
+# startup is what made the subprocess timeout=45 fire in CI run 47818414934.
+# A /bin/sh stub starts in a few milliseconds and does not scale with runner
+# load, so the fake environment carries no wall-clock dependency.
+# Line-oriented stub DB ($STUB_DB): domain <d> | override <od> <label> <state> |
+# loaded <dom> <label> | powernap <n> | fail <op> | call <args...> | pmset <args...>
+LAUNCHCTL_STUB = r'''#!/bin/sh
+db=$STUB_DB
+cmd=$1
+target=$2
+printf 'call %s\n' "$*" >>"$db"
+first=${target%%/*}
+rest=${target#*/}
+case $first in
+  system) dom=system; lbl=$rest ;;
+  gui|user)
+    seg=${rest%%/*}
+    dom=$first/$seg
+    case $rest in */*) lbl=${rest#*/} ;; *) lbl='' ;; esac ;;
+  *) dom=$target; lbl='' ;;
+esac
+od=$dom
+# gui/<uid> and user/<uid> share the per-UID override table on macOS.
+case $dom in gui/*|user/*) od=uid/${dom#*/} ;; esac
 
-db_path = Path(os.environ["STUB_DB"])
-db = json.loads(db_path.read_text())
-
-def save():
-    db_path.write_text(json.dumps(db, indent=2, sort_keys=True))
-
-def log_call(args):
-    db["calls"].append(args)
-    save()
-
-args = sys.argv[1:]
-log_call(args)
-cmd = args[0]
-
-def split_target(t):
-    parts = t.split("/")
-    if parts[0] == "system":
-        return "system", "/".join(parts[1:]) if len(parts) > 1 else None
-    if parts[0] in ("gui", "user") and len(parts) >= 2:
-        dom = f"{parts[0]}/{parts[1]}"
-        lbl = "/".join(parts[2:]) if len(parts) > 2 else None
-        return dom, lbl
-    return t, None
-
-def norm_override_dom(dom):
-    # gui/501 and user/501 share the per-UID override table on macOS.
-    if dom.startswith("gui/") or dom.startswith("user/"):
-        return "uid/" + dom.split("/", 1)[1]
-    return dom
-
-if cmd == "print":
-    dom, lbl = split_target(args[1])
-    if dom not in db["domains"]:
-        sys.exit(113)
-    if lbl is None:
-        print(f"{dom} = {{}}")
-        sys.exit(0)
-    if lbl in db["loaded"].get(dom, []):
-        print(f"{dom}/{lbl} = {{ state = running }}")
-        sys.exit(0)
-    sys.exit(113)
-
-if cmd == "print-disabled":
-    dom, _ = split_target(args[1])
-    if dom not in db["domains"]:
-        sys.exit(113)
-    od = norm_override_dom(dom)
-    print("disabled services = {")
-    for k, v in sorted(db["disabled"].get(od, {}).items()):
-        print(f'\t"{k}" => {v}')
-    print("}")
-    sys.exit(0)
-
-if cmd == "disable":
-    dom, lbl = split_target(args[1])
-    if f"disable:{dom}/{lbl}" in db.get("fail_ops", []):
-        sys.exit(1)
-    if dom not in db["domains"]:
-        sys.exit(125)
-    od = norm_override_dom(dom)
-    db["disabled"].setdefault(od, {})[lbl] = "disabled"
-    save()
-    sys.exit(0)
-
-if cmd == "enable":
-    dom, lbl = split_target(args[1])
-    if f"enable:{dom}/{lbl}" in db.get("fail_ops", []):
-        sys.exit(1)
-    if dom not in db["domains"]:
-        sys.exit(125)
-    od = norm_override_dom(dom)
-    db["disabled"].setdefault(od, {})[lbl] = "enabled"
-    save()
-    sys.exit(0)
-
-if cmd == "bootout":
-    dom, lbl = split_target(args[1])
-    if f"bootout:{dom}/{lbl}" in db.get("fail_ops", []):
-        sys.exit(1)
-    loaded = db["loaded"].setdefault(dom, [])
-    if lbl in loaded:
-        loaded.remove(lbl)
-        save()
-        sys.exit(0)
-    sys.exit(3)
-
-if cmd == "bootstrap":
-    dom, _ = split_target(args[1])
-    plist = Path(args[2])
-    lbl = plist.stem
-    if f"bootstrap:{dom}/{lbl}" in db.get("fail_ops", []):
-        sys.exit(1)
-    if dom not in db["domains"] or not plist.is_file():
-        sys.exit(5)
-    loaded = db["loaded"].setdefault(dom, [])
-    if lbl not in loaded:
-        loaded.append(lbl)
-        save()
-    sys.exit(0)
-
-sys.exit(2)
+case $cmd in
+print)
+  grep -qxF "domain $dom" "$db" || exit 113
+  if [ -z "$lbl" ]; then printf '%s = {}\n' "$dom"; exit 0; fi
+  if grep -qxF "loaded $dom $lbl" "$db"; then printf '%s/%s = { state = running }\n' "$dom" "$lbl"; exit 0; fi
+  exit 113
+  ;;
+print-disabled)
+  grep -qxF "domain $dom" "$db" || exit 113
+  printf 'disabled services = {\n'
+  awk -v od="$od" '$1 == "override" && $2 == od { printf "\t\"%s\" => %s\n", $3, $4 }' "$db"
+  printf '}\n'
+  exit 0
+  ;;
+disable)
+  grep -qxF "fail disable:$dom/$lbl" "$db" && exit 1
+  grep -qxF "domain $dom" "$db" || exit 125
+  awk -v od="$od" -v l="$lbl" '$1 == "override" && $2 == od && $3 == l { next } { print } END { print "override", od, l, "disabled" }' "$db" > "$db.new" && mv -f "$db.new" "$db"
+  exit 0
+  ;;
+enable)
+  grep -qxF "fail enable:$dom/$lbl" "$db" && exit 1
+  grep -qxF "domain $dom" "$db" || exit 125
+  awk -v od="$od" -v l="$lbl" '$1 == "override" && $2 == od && $3 == l { next } { print } END { print "override", od, l, "enabled" }' "$db" > "$db.new" && mv -f "$db.new" "$db"
+  exit 0
+  ;;
+bootout)
+  grep -qxF "fail bootout:$dom/$lbl" "$db" && exit 1
+  if grep -qxF "loaded $dom $lbl" "$db"; then
+    awk -v d="$dom" -v l="$lbl" '$1 == "loaded" && $2 == d && $3 == l { next } { print }' "$db" > "$db.new" && mv -f "$db.new" "$db"
+    exit 0
+  fi
+  exit 3
+  ;;
+bootstrap)
+  plist=$3
+  lbl=${plist##*/}
+  lbl=${lbl%.plist}
+  grep -qxF "fail bootstrap:$dom/$lbl" "$db" && exit 1
+  { grep -qxF "domain $dom" "$db" && [ -f "$plist" ]; } || exit 5
+  grep -qxF "loaded $dom $lbl" "$db" || printf 'loaded %s %s\n' "$dom" "$lbl" >>"$db"
+  exit 0
+  ;;
+*)
+  exit 2
+  ;;
+esac
 '''
 
-PMSET_STUB = r'''#!/usr/bin/env python3
-import json, os, sys
-from pathlib import Path
-
-db_path = Path(os.environ["STUB_DB"])
-db = json.loads(db_path.read_text())
-args = sys.argv[1:]
-db["pmset_calls"].append(args)
-if args == ["-g", "custom"]:
-    print("Battery Power:")
-    print(" powernap             0")
-    print("AC Power:")
-    print(f" powernap             {db['ac_powernap']}")
-    db_path.write_text(json.dumps(db, indent=2, sort_keys=True))
-    sys.exit(0)
-if len(args) == 3 and args[0] == "-c" and args[1] == "powernap":
-    if "pmset:fail" in db.get("fail_ops", []):
-        sys.exit(1)
-    db["ac_powernap"] = int(args[2])
-    db_path.write_text(json.dumps(db, indent=2, sort_keys=True))
-    sys.exit(0)
-sys.exit(2)
+PMSET_STUB = r'''#!/bin/sh
+db=$STUB_DB
+printf 'pmset %s\n' "$*" >>"$db"
+case "$*" in
+-g\ custom)
+  printf 'Battery Power:\n powernap             0\nAC Power:\n'
+  awk '$1 == "powernap" { printf " powernap             %s\n", $2 }' "$db"
+  exit 0
+  ;;
+-c\ powernap\ ?*)
+  grep -qxF "fail pmset:fail" "$db" && exit 1
+  awk -v v="$3" '$1 == "powernap" { print "powernap", v; next } { print }' "$db" > "$db.new" && mv -f "$db.new" "$db"
+  exit 0
+  ;;
+esac
+exit 2
 '''
 
-NOTIFYUTIL_STUB = r'''#!/usr/bin/env python3
-import json, os, sys
-from pathlib import Path
-
-session = "com.unixnu.piano.slim.session"
-sync = "com.unixnu.piano.boot-quiet.sync"
-assert sys.argv[1:] == ["-w", session, "-w", sync, "-p", sync]
-db_path = Path(os.environ["STUB_DB"])
-db = json.loads(db_path.read_text())
-db["domains"].append("gui/501")
-db_path.write_text(json.dumps(db))
-print(os.environ["BOOT_QUIET_EVENT"], flush=True)
+NOTIFYUTIL_STUB = r'''#!/bin/sh
+session=com.unixnu.piano.slim.session
+sync=com.unixnu.piano.boot-quiet.sync
+[ "$#" -eq 6 ] && [ "$1" = -w ] && [ "$2" = "$session" ] && [ "$3" = -w ] && [ "$4" = "$sync" ] \
+  && [ "$5" = -p ] && [ "$6" = "$sync" ] || exit 1
+grep -qxF "domain gui/501" "$STUB_DB" || printf 'domain gui/501\n' >>"$STUB_DB"
+printf '%s\n' "$BOOT_QUIET_EVENT"
 '''
 
 
@@ -220,7 +177,7 @@ class Harness:
             domains.append("gui/501")
         if user:
             domains.append("user/501")
-        data = {
+        self.save({
             "domains": domains,
             "disabled": disabled or {
                 "system": {"com.apple.mobileactivationd": "disabled"},
@@ -247,8 +204,7 @@ class Harness:
             "fail_ops": fail_ops or [],
             "calls": [],
             "pmset_calls": [],
-        }
-        self.db_path.write_text(json.dumps(data, indent=2))
+        })
         # Create dummy plists for all loaded/common targets so bootstrap tests work.
         for l in (
             "com.apple.prngseedd", "com.apple.lskdd", "com.apple.nfcd",
@@ -267,8 +223,47 @@ class Harness:
         ):
             (self.root / "System/Library/LaunchAgents" / f"{l}.plist").write_text("<plist/>")
 
+    def save(self, db):
+        lines = [f"domain {d}" for d in db["domains"]]
+        for od, table in db["disabled"].items():
+            for label, state in table.items():
+                lines.append(f"override {od} {label} {state}")
+        for dom, labels in db["loaded"].items():
+            for label in labels:
+                lines.append(f"loaded {dom} {label}")
+        lines.append(f"powernap {db['ac_powernap']}")
+        for op in db["fail_ops"]:
+            lines.append(f"fail {op}")
+        for args in db["calls"]:
+            lines.append("call " + " ".join(args))
+        for args in db["pmset_calls"]:
+            lines.append("pmset " + " ".join(args))
+        self.db_path.write_text("\n".join(lines) + "\n")
+
     def db(self):
-        return json.loads(self.db_path.read_text())
+        data = {"domains": [], "disabled": {}, "loaded": {}, "ac_powernap": None,
+                "fail_ops": [], "calls": [], "pmset_calls": []}
+        for line in self.db_path.read_text().splitlines():
+            kind, *rest = line.split(" ")
+            if kind == "domain":
+                data["domains"].append(rest[0])
+            elif kind == "override":
+                data["disabled"].setdefault(rest[0], {})[rest[1]] = rest[2]
+            elif kind == "loaded":
+                data["loaded"].setdefault(rest[0], []).append(rest[1])
+            elif kind == "powernap":
+                data["ac_powernap"] = int(rest[0])
+            elif kind == "fail":
+                data["fail_ops"].append(rest[0])
+            elif kind == "call":
+                data["calls"].append(rest)
+            elif kind == "pmset":
+                data["pmset_calls"].append(rest)
+        # The python stub kept empty per-domain lists via setdefault; a line-oriented
+        # DB only has keys that were written, so seed the same shape here.
+        for dom in data["domains"]:
+            data["loaded"].setdefault(dom, [])
+        return data
 
     def run(self, *args, shell="/bin/sh", event="com.unixnu.piano.slim.session"):
         env = dict(os.environ)
@@ -362,7 +357,7 @@ def run_tests():
         # Simulate drift: re-enable prngseedd.
         d = h.db()
         d["disabled"]["system"]["com.apple.prngseedd"] = "enabled"
-        h.db_path.write_text(json.dumps(d))
+        h.save(d)
         rs_drift = h.run("--status")
         assert rs_drift.returncode != 0 and "DRIFT system/com.apple.prngseedd" in rs_drift.stdout
 
@@ -395,14 +390,14 @@ def run_tests():
         # Now GUI logs in:
         d = h.db()
         d["domains"].append("gui/501")
-        h.db_path.write_text(json.dumps(d))
+        h.save(d)
         r_post = h.run("--profile", "minimal", "--apply")
         assert r_post.returncode == 0 and "PASS applied=17" in r_post.stdout, r_post.stdout + r_post.stderr
         assert h.db()["disabled"]["uid/501"]["com.apple.mediaanalysisd"] == "disabled"
         # Now log out (gui/501 absent, user/501 present) and rollback:
         d = h.db()
         d["domains"].remove("gui/501")
-        h.db_path.write_text(json.dumps(d))
+        h.save(d)
         r_rb = h.run("--rollback")
         assert r_rb.returncode == 0 and "RESTORED count=17" in r_rb.stdout, r_rb.stdout + r_rb.stderr
         assert h.db()["disabled"]["uid/501"]["com.apple.ap.adprivacyd"] == "enabled"
@@ -417,7 +412,7 @@ def run_tests():
         # 8. Failure during rollback retains unrestored entry in receipt (no silent drop).
         d = h.db()
         d["fail_ops"] = ["enable:system/com.apple.prngseedd"]
-        h.db_path.write_text(json.dumps(d))
+        h.save(d)
         r_fail = h.run("--rollback")
         assert r_fail.returncode != 0
         rem = (h.root / "private/var/db/piano-userland/boot-quiet/receipt.tsv").read_text()
@@ -425,7 +420,7 @@ def run_tests():
         # Retry after transient failure clears:
         d = h.db()
         d["fail_ops"] = []
-        h.db_path.write_text(json.dumps(d))
+        h.save(d)
         r_retry = h.run("--rollback")
         assert r_retry.returncode == 0 and "RESTORED count=1" in r_retry.stdout
 
@@ -504,7 +499,7 @@ def run_tests():
         assert h.db()["disabled"]["uid/501"]["com.apple.siriactionsd"] == "disabled"
         d = h.db()
         d["domains"] += ["gui/501", "user/501"]
-        h.db_path.write_text(json.dumps(d))
+        h.save(d)
         r_login = h.run("--profile", "minimal", "--apply")
         assert r_login.returncode == 0 and "retired gui/501/com.apple.siriactionsd" in r_login.stdout, r_login.stdout
         assert "PASS applied=17" in r_login.stdout, r_login.stdout
