@@ -1,10 +1,15 @@
 # USB-C DisplayPort Alt Mode (B8): design
 
-## Status as of 2026-11-28
+## Status as of 2026-12-07
 
-**B8 is default-off. Fix image is HOLD.** The native kext builds the D1 survey, D2 PAN consumer and opt-in D3/D4
-AUX and training engine. The write path requires a board provider that is still missing. D5 scanout and the real D6 display
-publisher are pending. NativeGopDisplay has a separate RAM-backed D6 diagnostic.
+**B8 ships on. The hold is lifted (owner 2026-12-07). No DP register has been written on the tablet yet: the wire side is one attended session.**
+The native kext carries the whole chain. `PianoDp` starts at its default level (`piano-dp=2`): the D1 survey, the D2 port events, the D3
+SM8750 board provider (GENI I2C to the DIO4485, the QMP DP half, DISPCC's AUX/LINK/PIXEL0 clocks, the MMCX vote), the D4 AUX/EDID/training
+engine and the stream; `PianoDpu` owns the D5 scanout (the DP arena: INTF_0, CTL1, LM4/LM5, MERGE_3D_2, two guarded SMMU slots on the panel's
+stream 0x800); `NativeGopDisplay` publishes the D6 physical head (the `piano-dp-physical` IOMFB, hot-plug, generation-checked swaps).
+The structural terms (`piano-dp-train`, `piano-dp-live`, `piano-dp-stream=2`, `piano-dpu-dp`, `piano-dpu-smmu=3`) are the defaults since
+`188512301` (2026-12-06). Without a DP partner nothing is admitted and no DP register is touched; `piano-dp=0` (or the level switch below)
+keeps the port USB. The analysis of what was left: `private/host-checks/20261207-dp/REA-dp-altmode.md`.
 [Fix-image gate](#fix-image-gate) · [PHY tables](../../data/dp/README.md) · [Hardware backlog, B8](../BACKLOG-hardware.md#2-backlog-b1b15)
 
 The daily baseline uses PianoDpu flips, fixed 120 Hz dual-link panel scanout and Night Shift routing. Use those same panel
@@ -13,36 +18,45 @@ and USB settings in the control and candidates. [Installed baseline](../results-
 ## Dock concurrency (stage C0, 2026-11-29; host-tested only)
 
 The DP live and stream profiles keep only their structural terms (`piano-dp=2 piano-dp-train=1 piano-dp-live=1`, no fake display; the
-stream's DPU display profile). USB, host-loan, UOR and sleep exclusions are run-time admissions: 4-lane DP claims the PHY beside a
+stream's DPU display profile). USB, host-loan and UOR exclusions are run-time admissions: 4-lane DP claims the PHY beside a
 running controller when QSCRATCH already selects UTMI as PIPE (no USB register is written; under the USB2 host lease a PIPE switch is
 refused), the level comes from `machdep.piano_usbc.dp` (0 off, 1 DPCD+EDID only, 2 training, 3 stream), `machdep.piano_usbc.lanes`
-filters pins, `machdep.piano_usbc.dio_usb` (default 1) keeps the DIO4485 USB pair on in pin C/E (ENABLE 0xf8, SELECT 0x18 / 0x78),
-and on a boot with system sleep a route is admitted only while sleep is disabled at run time. A switch change re-admits the last route
-of the same ticket without a new PAN. See `docs/drivers/usb-host.md` (dock concurrency) for the arbiter and the switch table.
+filters pins, `machdep.piano_usbc.dio_usb` (default 1) keeps the DIO4485 USB pair on in pin C/E (ENABLE 0xf8, SELECT 0x18 / 0x78).
+A switch change re-admits the last route of the same ticket without a new PAN. Sleep (2026-12-07): a service in the power tree with
+`piano-sleep-cancel=1` (the daily line) admits routes on a `piano-sleep=1` boot; a suspend closes a live route on PianoDp's worker before
+the freeze and a route that did not close cancels the suspend (X6, `DpSleepGate.h`). Without the join or without the cancel, the
+2026-11-28 rule stands: a route is admitted only while sleep is disabled at run time. See `docs/drivers/usb-host.md` (dock concurrency)
+for the arbiter and the switch table.
 
 ## End-to-end check status
 
-`ours-OK` means the named code or model passed on the host. `ours-missing` means implementation is required.
-`unknown` means the gate needs live evidence.
+`ours-OK` means the named code or model passed on the host. `needs-live-check` means the gate needs live evidence (nothing DP has
+run on the tablet). Wire facts re-checked on 2026-12-07 against the pinned Ubuntu kernel are named in the rows.
 
 | Gate | Status | Evidence or dependency |
 |---|---|---|
-| D1 default-off and clock-gated survey | `ours-OK` | Probe declines at level 0. Level 1 and a disarmed training flag issue zero DP stores. The survey skips AUX FIFO, HPD ACK and unclocked blocks. |
-| D1 matched RAM control and survey | `unknown` | Confirm survey completion, zero stores, idle DP clocks and INTF0, and stable panel and USB on the actual collection. |
-| D2 PianoPower PAN codec, ACK and routing | `ours-OK` | PianoPower queues the per-port ACK before fan-out. Port 0 requires DP SVID, HPD, known orientation, and a matching mux. C/E route four lanes and USB2. D/F route two lanes and USB3. A/B and mismatches are rejected. The latest hardware event survives diagnostic ring overflow, route changes cancel stale work, and duplicate highs preserve a pending IRQ. |
-| D2 PAN/PPM on the connector | `unknown` | Identify firmware's actual DP Alt Mode entry and exit, port, orientation, pin, mux and HPD in both plug orientations. Confirm registration precedes the plug because the PAN fan-out has no replay. |
-| D2 UCSI witness handoff | `ours-OK` (host), `unknown` (wire) | The live worker binds a strictly framed PAN to the PianoPower owner's epoch, then requires a later committed attached sample and matching GPIO61 and UCSI orientation when available. Detach, role changes, link loss and expiry revoke discovery and sink I/O. |
+| D1 default-on service and clock-gated survey | `ours-OK` (host), `needs-live-check` | The service starts at `piano-dp=2`; the survey issues zero DP stores and skips AUX FIFO, HPD ACK and unclocked blocks. Since 2026-12-07 it reads DISPCC behind GCC's enabled and hardware-gated display AHB under PianoDpu's `piano-dpu-ahb-vote=1` rule (the 12-06 consoles read nothing there: `gcc disp ahb 88000003`). The stage line names the rule in force. |
+| D1 matched RAM control and survey | `needs-live-check` | On the daily image: `survey done: N MMIO loads, 0 stores`, DISPCC's DP branches off, INTF0's timing engine off, the panel's path and the USB console as the control. |
+| D2 PianoPower PAN codec, ACK and routing | `ours-OK` | PianoPower queues the per-port ACK before fan-out. Port 0 requires DP SVID, HPD, known orientation, and a matching mux. C/E route four lanes and USB2. D/F route two lanes and USB3. A/B and mismatches are rejected. The latest hardware event survives diagnostic ring overflow, route changes cancel stale work, and duplicate highs preserve a pending IRQ. The enable is answered on the daily line (`mca: USB-C port notifications enabled: owner 0x800c answered the enable`, 2026-12-06). |
+| D2 PAN/PPM on the connector | `needs-live-check` | No DP plug has happened on the tablet: identify the firmware's actual DP Alt Mode entry and exit, port, orientation, pin, mux and HPD in both plug orientations. Confirm registration precedes the plug because the PAN fan-out has no replay. |
+| D2 UCSI witness handoff | `ours-OK` (host), `needs-live-check` (wire) | The live worker binds a strictly framed PAN to the PianoPower owner's epoch, then requires a later committed attached sample and matching GPIO61 and UCSI orientation when available. Detach, role changes, link loss and expiry revoke discovery and sink I/O. |
 | D3 shared combo-PHY contract and SM8750 tables | `ours-OK` | The lease excludes a second DP client. The fixture covers both orientations and all four supported pins, a safe SBU switch, per-orientation lane power, USB3+DP, C/E UTMI-as-PIPE, and exact restoration of inherited switch and PIPE state. Compile-time offset checks tie the active engine to the manifest-generated layout, common/rate/TX tables, AUX bytes and drive matrices. The board caps the PHY at HBR2. |
-| D3 board resource provider | `ours-OK` (host), `unknown` (wire) | Phase 2A connects the SM8750 provider to the service. It checks shared rails and parent gates, owns the DIO4485 GENI FIFO transaction, QMP and DP0 clocks, MMCX vote and DP0 resets, and leaves the parent MDSS interrupt to the panel. D/F requires a verified preinitialized USB3 PHY. The isolated profile disarms USB role switching and sleep. |
-| D3 native AUX and EDID | `ours-OK` (fixture), `unknown` (wire) | Up to 16 bytes per transfer, 250 ms completion bound, four native attempts on DEFER or timeout. DDC uses at most four attempts per block, with STOP recovery and segment/offset replay. NACK and short transfers end retries. Base and extended DPCD, single-sink branch topology, and up to four checksummed EDID blocks are checked. Confirm NACK/DEFER FIFO encoding, DDC framing and clock/reset sequencing on the monitor and dock. |
-| D4 CR/EQ, link budget and HPD IRQ | `ours-OK` (fixture), `unknown` (wire) | TPS1–TPS4, shared drive requests from all active lanes, five CR polls per swing at most, five EQ polls at most, rate and lane fallback, and HPD loss in CR, EQ and PHY setup are covered. A healthy high IRQ reads DPCD 0x200–0x207 without disturbing the link. Lost lock or a branch topology change reprobes, and zero or multiple downstream sinks park the link. Mode admission uses the trained payload and RGB8 timing limits. Live lock and fallback remain unverified. |
-| D4 unplug and USB restore | `ours-OK` (fixture), `unknown` (wire) | A stale route cannot retire a newer link. The engine stops mainlink and AUX before releasing PHY/clocks, preserves the shared claim on restore failure, and the worker schedules bounded retries. Verify real USB2 during C/E, USB3 during D/F, and USB and gadget recovery after exit. |
-| D5 panel coexistence and resource admission | `ours-OK` (snapshot/model), `ours-missing` (live claims) | D1 reports CTL/LM/INTF0/MERGE_3D candidates and refuses incomplete or occupied resource snapshots. The model isolates panel claims and flips across external teardown. PianoDpu still needs an atomic lease for CTL, LM, PP, MERGE_3D, source pipes, INTF0 and the shared stream 0x800 IOVA windows. The 120 Hz panel's live claims and bandwidth headroom with DP are `unknown`. |
-| D5 visible 1080p60, then 4K60 | `ours-missing` | Program DISPCC PIXEL0 and wide-bus timing, P0 and link MSA/MVID/NVID/TU, external DPU timing and flush/vblank, fetch and SMMU retirement. Acquire MMCX/MDP and DDR/ICC votes for simultaneous scanout. At HBR2, RGB8 4K60 needs C/E and four trained lanes. |
-| D6 macOS publication | `ours-OK` (RAM backend/model), `ours-missing` (real publisher) | The fake second IOMFB is opt-in and has its own match category, timer and RAM swaps. The real publisher needs EDID attributes, admitted modes, hot-plug notifications and generation-checked flips routed to PianoDpu. |
-| D6 WindowServer and physical hot-plug | `unknown` | Capture RAM-backed WindowServer swaps first. Then prove real extended scanout, disconnect/replug, stale-swap rejection, panel continuity and suspend/wake with the live resource owner. |
+| D3 board resource provider | `ours-OK` (host), `needs-live-check` (wire) | Phase 2A connects the SM8750 provider to the service. It checks shared rails and parent gates, owns the DIO4485 GENI FIFO transaction, QMP and DP0 clocks, MMCX vote and DP0 resets, and leaves the parent MDSS interrupt to the panel. D/F requires a verified preinitialized USB3 PHY. The isolated profile disarms USB role switching and sleep. |
+| D3 native AUX and EDID | `ours-OK` (fixture), `needs-live-check` (wire) | Up to 16 bytes per transfer, 250 ms completion bound, four native attempts on DEFER or timeout. DDC uses at most four attempts per block, with STOP recovery and segment/offset replay. NACK and short transfers end retries. Base and extended DPCD, single-sink branch topology, and up to four checksummed EDID blocks are checked. Confirm NACK/DEFER FIFO encoding, DDC framing and clock/reset sequencing on the monitor and dock. |
+| D3 sink-caps retry window | `ours-OK` (host), `needs-live-check` | After an alt-mode entry a hub may re-attach its upstream link and leave AUX silent for a few hundred milliseconds with HPD high (the reverse orientation): the caps read is retried up to 15 times, 150 ms apart, while the route's witness holds (the reference driver's window). A lost route ends it before anything more reaches the wire; caps the sink answered but that do not parse are not retried. The D3 line prints `receiver caps after N retries`. |
+| D4 CR/EQ, link budget and HPD IRQ | `ours-OK` (fixture), `needs-live-check` (wire) | TPS1–TPS4, shared drive requests from all active lanes, five CR polls per swing at most, five EQ polls at most, rate and lane fallback, and HPD loss in CR, EQ and PHY setup are covered. A healthy high IRQ reads DPCD 0x200–0x207 without disturbing the link. Lost lock or a branch topology change reprobes, and zero or multiple downstream sinks park the link. Mode admission uses the trained payload and RGB8 timing limits. The link configuration words match the reference (`dp_reg.h`, `dp_ctrl.c`: lanes 5:4, the 8 bpc code at 9:8, ASSR bit 10, LSCLK/4 at 13:14, flush mode 23:24). Live lock and fallback remain unverified. |
+| D4 unplug and USB restore | `ours-OK` (fixture), `needs-live-check` (wire) | A stale route cannot retire a newer link. The engine stops mainlink and AUX before releasing PHY/clocks, preserves the shared claim on restore failure, and the worker schedules bounded retries. Verify real USB2 during C/E, USB3 during D/F, and USB and gadget recovery after exit. |
+| D5 panel coexistence and resource admission | `ours-OK` (snapshot/model), `needs-live-check` | PianoDpu's arena leases CTL1, LM4/LM5, their ping-pongs, MERGE_3D_2, the DP pipes and INTF0 against a live occupancy snapshot (CTL, LM, INTF and pending-flush words), reserves two guarded IOVA slots under the panel's B1b root, and retires them with the VBIF halt acknowledged. The 120 Hz panel's live claims and bandwidth headroom with DP are unmeasured. |
+| D5 visible 1080p60, then 4K60 | `ours-OK` (host), `needs-live-check` | Built end to end: DISPCC PIXEL0 M/N/D, the link's MSA, MVID/NVID and TU words, INTF_0's wide-bus timing, CTL flush and latch on INTF_0's frame counter, fetch through the SMMU slots. The order and the words match the reference (`dp_ctrl.c`, `dpu_hw_ctl.c`, `dpu_hw_intf.c`, `dpu_encoder_phys_vid.c`). At HBR2 RGB8 4K60 needs pins C/E and four trained lanes, the MDP clock at its 575 MHz OPP, and both DP pipes. |
+| D5 SSPP and mixer words | `ours-OK` (host; the reference and the live DMA4 cursor) | A DP pipe carries the panel's cursor words (SRC_FORMAT 0x236ff, unpack B,G,R,X, SRC_OP_MODE bit 31) and a zero software pixel extension with the source size as its window, and sits on its mixer's first numbered stage under the opaque blend (0x100, 0x03ff0000): the base stage and the stages above blend nothing, as in the reference and ABL's panel path. The lease saves each mixer's found words and the unwind puts them back, the two source selects at "none". |
+| D5 pipe ownership with the cursor plane | `ours-OK` (host) | The cursor plane holds DMA4 between two cursor-only swaps with no CTL bit to show it. The DP lease never chooses that pipe while the plane is enabled (`native-gop-display-cursor-plane`, default 1): a one-pipe mode takes DMA5, a two-pipe (4K) mode is refused and the next admitted mode is tried. A lease publishes the pipes it routes and the cursor plane refuses DMA4 while a DP lease holds it (the cursor is then composed). 4K60 therefore needs the cursor plane off at boot. |
+| D5 refused connects | `ours-OK` (host) | One `D5: WxH@Hz refused (try n of 4): ...` line per mode tried names the DPU's answer (timing, a taken path, budget, a provider failure, a held lease); a failure after the acquire tries the next admitted mode, a bounded number of times per trained link. |
+| D6 macOS publication | `ours-OK` (adoption proven with the RAM display; the physical head host-tested), `needs-live-check` (on DP) | The fake second IOMFB extended the desktop on hardware (dp-fake1, 2026-11-21: 5/5 plugs). The physical head starts disconnected, publishes the sink's EDID attributes and one admitted mode per generation, `hotPlug_notify(1)`, and routes generation-checked swaps to PianoDpu's arena; unplug cancels stale swaps. The swap-wait failures seen on the fake path (20 in dp-fake1) remain open. |
+| D6 WindowServer and physical hot-plug | `needs-live-check` | Prove real extended scanout, disconnect/replug, stale-swap rejection, panel continuity and suspend with a live route. |
+| Reachable on the daily line | `ours-OK` (host), `needs-live-check` | The 2026-11-28 sleep refusal pinned the live level at 0 on every `piano-sleep=1` boot. Since 2026-12-07 the refusal applies only without the power-tree join or without `piano-sleep-cancel=1`; the boot line says which rule is in force. |
+| Sleep with a live route (X6) | `ours-OK` (host), `needs-live-check` | `setPowerState(kOff)` blocks admissions, wakes the worker, which closes the route with its own ladder, and waits bounded; an unclosed route cancels the suspend. PianoDpu is not in the power tree, so the close keeps the MDSS clocks. After wake the ladder re-admits the last route of a still-current ticket; otherwise the next PAN does. |
 
-[PianoPower PAN fan-out](../../package/PianoPower/PortEvents.c) · [B7 connector path](usb-host.md) · [DPU and SMMU](dpu.md) · [D6 RAM backend](../../package/NativeGopDisplay/NativeGopDisplay.cpp) · [D2/D6 handoff fixture](../../package/PianoDp/tests/dp_d6_handoff_host.cpp) · [Register fixture](../../package/PianoDp/tests/dp_aux_combo_phy_host.cpp)
+[PianoPower PAN fan-out](../../package/PianoPower/PortEvents.c) · [B7 connector path](usb-host.md) · [DPU and SMMU](dpu.md) · [D6 RAM backend](../../package/NativeGopDisplay/NativeGopDisplay.cpp) · [D6 head state](../../package/NativeGopDisplay/GopDpHead.h) · [D2/D6 handoff fixture](../../package/PianoDp/tests/dp_d6_handoff_host.cpp) · [Register fixture](../../package/PianoDp/tests/dp_aux_combo_phy_host.cpp) · [DP scanout model](../../package/PianoDpu/tests/dpu_dp_scanout_host.cpp)
 
 The register reference supplies the address of `AUX_STATUS` without a field layout. The engine records that word and polls AHB status.
 The fixture interprets the leading RX FIFO byte on the combined NACK/DEFER interrupt as a wire reply. Confirm this interpretation
@@ -50,33 +64,41 @@ and the DDC framing on SM8750. [Linux MSM AUX implementation](https://github.com
 
 ## Fix-image gate
 
-**HOLD (OWNER-1037).** This revision was qualified on the host. A matched RAM image and live evidence remain pending. Keep the
-installed profile at `piano-dp=0` or unset. When the owner lifts the hold, the first live DP Alt Mode probe is the attended,
-read-only D2 RAM boot. [Diagnostic image matrix](#82-the-batched-tablet-test-list)
+**Status: the hold is lifted (owner 2026-12-07). The host side is closed; the wire side is the attended session below.** No image was built
+for the 2026-12-07 change-set (`feat/dp-altmode`): build the daily image from a tree that carries it and keep the installed ESP as the
+rollback. Host checks on that branch (2026-12-07): the six PianoDp suites under ASan/UBSan with warnings as errors (dp_host, dp_d0,
+dp_edid_aux_stress, the Phase 2D end-to-end model 1,132,304 checks, aux/combo/connector 1,207,264, dp_sm8750 56,698, dp_d6_handoff; 0
+failures), PianoDpu's suites (the DP scanout model 3,634 checks, the shared MDSS SMMU model 469,178, the flip suite with the cursor
+refusal), the arm64e objects of both kexts and their import checks against the pinned 27.3 kernel (0 unresolved).
 
-The five PianoDp host suites passed with ASan/UBSan and warnings as errors. The PHY data reproduced from the pinned Ubuntu
-kernel. The four arm64e kext objects passed the import check against the local 27.3 kernel (`0077-opt-s0001`) with zero
-unresolved imports and three declared PianoPower imports. The live board provider, D5 scanout and D6 display publisher still
-need implementation. On-wire lock and rollback remain unverified.
-
-1. **Host and image entry.** Require the PHY manifest, sanitized DP/B7/PianoPower/DPU/NativeGopDisplay host checks,
-   native arm64e objects and clean imports, privacy scan and doc-links check. Before the session, verify the matched RAM collection,
-   merged arguments and rollback image. Run a daily control with DP off, then D1 with `piano-dp=1` and zero stores, DP clocks
-   and INTF0 idle. The diagnostic builder currently emits D1, D2 and fake D6 variants.
-2. **First live pass.** With `piano-power=2 piano-power-write=0 piano-dp=1 piano-dp-raw=0`, plug only after the PAN client registers.
-   Exercise a native USB-C monitor or adapter for C/E and a powered USB3 dock for D/F, in both orientations. Record the actual
-   pin/mux, orientation, HPD high/IRQ/low, per-port ACK and Alt Mode exit. Record the UCSI version, attachment and orientation
-   when available, plus panel frame and underrun counters and USB recovery. Grade the negotiated route. Keep a pin or orientation
-   open if the fixtures never negotiate it.
-3. **First write-enabled pass.** Open a separate RAM candidate only after the live provider and USB rollback checks pass.
-   Use `piano-dp=2 piano-dp-train=1` with PianoPower level 2 and the fake display disarmed. Require DIO4485 and DP_COM
-   mode/orientation, DPCD revision, checksummed EDID, and trained rate, lane count, CR/EQ and alignment. Require healthy
-   HPD IRQ to preserve the link, and unplug to stop AUX/mainlink, restore shared resources, and recover USB before replug.
-   This candidate proves D3/D4. D5 owns the later visible 1080p60 SST RGB8 test pattern and advancing frames.
-4. **Release criteria.** Require D5 panel-safe scanout and USB coexistence, D6 WindowServer evidence for extended desktop,
-   and 4K60 on a negotiated four-lane C/E route. Stop on a panic, panel stall or new underrun, unreleased DPU/SMMU resource,
-   or failed USB recovery. Keep the control and candidate hashes, merged arguments and boot identities with locally retained
-   evidence. Share only sanitized diagnostics.
+1. **Control (unattended, the daily image, nothing plugged).** `PianoDp: start: piano-dp=2: D3 discovery requested ...`, `stage 1: D1
+   survey (... an enabled and hardware-gated GCC display AHB counts as on ...)`, `gate: MDSS powered, AHB and MDP clocks on`, the DISPCC
+   DP branches off, `dpu verdict: ...`, `survey done: N MMIO loads, 0 stores`, `D3: SM8750 combo-PHY provider armed`,
+   `D3: power tree joined with suspend cancel`, and `NativeGopDisplay: AppleParavirtGPU nub on gop-display, 2 display ports (USB-C
+   DisplayPort)`. The panel at 120 Hz, the USB console and charging as without it. One display port means the stream profile refused
+   a structural term: read the `PianoDpu: start` and `B1b` lines.
+2. **First live pass (attended; the control channel is Wi-Fi ssh or the pstore dump: with a monitor on the port there is no USB
+   console).** Boot on the Mac cable with `machdep.piano_usbc.dp=0`, wait for `PianoPower: mca: USB-C port notifications enabled: owner
+   0x800c answered the enable` and `PianoDp: port events: registered with PianoPower (slot N)`, then swap the cable for a USB-C monitor
+   or a USB-C-to-DP adapter (pins C/E). Per plug: `PianoDp: event #n: 32 bytes: ...`, `port 0: SVID 0xff01 DisplayPort, mux ..., orientation
+   normal, pin C, HPD high`, `port 0: attach`, `port 0: DisplayPort alt mode entered: pin C (4 lanes, USB 2 only)`, `port 0: HPD high`. This
+   is D2; a missing `PianoDp: event` while PianoPower logs notifications is the fan-out.
+3. **Staged with the level switch (same boot, no replug needed: a switch change re-admits the last route).**
+   `machdep.piano_usbc.dp=1`: `D3: probed at machdep.piano_usbc.dp=1: DPCD 0x12, EDID N blocks (no link training); route restored` proves the
+   DIO4485, the QMP DP half and AUX (D3). `=2`: `D3: CR/EQ and alignment, 4 lanes at 540000 kHz after n attempts; DPCD ..., EDID ..., N RGB8
+   timings` proves the link (D4); `receiver caps after n retries` marks the hub case. `=3`: `D5: generation 1, INTF_0 latched 1920x1080 at
+   148500 kHz`, `NativeGopDisplay-ext: DP generation 1 connected, EDID 0x....:0x...., 1920x1080, INTF_0 frame n`,
+   `NativeGopDisplay-ext: display on`, `first swap submitted`: the monitor shows an extended desktop (D5, D6). A refused mode names its
+   reason (`D5: 3840x2160@60 refused (try 1 of 4): the DPU path is taken ...` is the cursor plane's pipe: boot with
+   `native-gop-display-cursor-plane=0` for 4K60). Then the plug turned over (`orientation reverse`, the same ladder), a powered USB3 dock
+   (pin D, two lanes; refused until the USB3 PHY is up), unplug (`port 0: HPD low: unplug 1`, `DP stream: generation 1 retired before link
+   release`, `D3: mainlink and AUX stopped, shared route restored`), the USB console or the gadget back, 20 plug cycles.
+4. **Release criteria.** D5 panel-safe scanout and USB coexistence, D6 WindowServer evidence for an extended desktop, 4K60 with
+   `native-gop-display-cursor-plane=0` on a negotiated four-lane C/E route, and a suspend with a live route (the route closes: `DP stream:
+   generation n retired`, `D3: mainlink and AUX stopped`; else `DP suspend cancelled`). Stop on a panic, a panel stall or a new underrun,
+   an unreleased DPU/SMMU resource (`D3: shared route restore retry limit reached, lease retained`), or a failed USB recovery. Rollback at
+   once with `machdep.piano_usbc.dp=0` (the ladder closes the route), by a boot with `piano-dp=0`, or the previous ESP. Keep the control
+   and candidate hashes, merged arguments and boot identities with locally retained evidence. Share only sanitized diagnostics.
 
 [DP diagnostic image builder](../../tooling/k27/build-dp-test-images.sh) · [DP native build](../../tooling/k27/build-native-piano-dp.sh)
 
@@ -199,7 +221,9 @@ unplugged (PHY powered down, DISPCC DP clocks off, CTL1 idle). Unplug before s2i
 
 ### 6. Boot args
 
-Built (2026-11-11), all off without `piano-dp`:
+Built (2026-11-11). The table shows the arguments; the installed defaults since 2026-12-06 are `piano-dp=2`, `piano-dp-train=1`,
+`piano-dp-live=1` and `piano-dp-stream=2` (desktop), with `piano-dpu-dp=1` and `piano-dpu-smmu=3` on PianoDpu; `piano-dp=0` turns the
+service away in probe(). The run-time switches are the arbiter's (`machdep.piano_usbc.*`, the dock concurrency section):
 
 | Arg | Default | Effect |
 |---|---|---|
@@ -234,7 +258,8 @@ The kext object build generates the PHY headers and compiles `DpComboPhy.cpp` an
 arbiter owns the route from acquisition to restore. It restores the saved DIO4485 configuration. In C/E it also restores the saved PIPE selection before releasing the USB owner.
 In D/F it leaves QSCRATCH alone. The provider supplies shared-resource votes, clock readiness and the DIO4485 bus lease. The
 engine stops mainlink and AUX before powering off the DP PHY and dropping its votes. If a shared restore fails, the lease stays
-held for a retry. P0 timing and DPU scanout remain future work.
+held for a retry. P0 timing (`DpSm8750::startStream`: DISPCC PIXEL0, the P0 and link stream words) and the DPU scanout
+(`PianoDpu/DpuDpScanout.cpp`: INTF_0, CTL1, LM4/LM5, MERGE_3D_2, the DP pipes, the SMMU slots) are built (2026-11-28).
 [Combo-PHY contract](../../package/PianoDp/DpComboPhy.h) · [Native object build](../../tooling/k27/build-native-piano-dp.sh)
 
 For D3/D4 the boot-lifetime SM8750 provider uses the latest admitted port 0 PAN independently of the diagnostic ring. Pending
@@ -276,6 +301,10 @@ lanes supply only 12.96 Gbit/s even before that reserve. The host suite verifies
 [EDID model](../../package/PianoDp/DpEdid.h) · [External timing builder](../../package/PianoDp/DpExternalModes.h) · [Mode and training fixture](../../package/PianoDp/tests/dp_d0_host.cpp)
 
 ### 8. Ladder and effort (RAM boots, owner present with a monitor and a USB-C/DP cable or dock)
+
+Status 2026-12-07: D0–D8 are built and host-tested (the rows below are the 2026-11-11 plan with its effort estimates); none of the
+hardware rows has run. D6's macOS adoption was proven on the tablet with the RAM display (dp-fake1). The next step is the attended
+session in the [Fix-image gate](#fix-image-gate).
 
 | Step | What | Pass | Effort |
 |---|---|---|---|
@@ -416,8 +445,8 @@ display port and the panel's lines are what they were; a D6 display that cannot 
 
 ### 10. Open questions
 
-1. Does WindowServer accept a hot-plugged second paravirt-type IOMFB as an extended display? → D6 (§8.2 boots 2–5: hot-plugged,
-   fixed from boot, the other `primary`, cycles).
+1. Does WindowServer accept a hot-plugged second paravirt-type IOMFB as an extended display? → **yes on hardware** (dp-fake1,
+   2026-11-21: five hot-plugs, every plug extended the desktop, same WindowServer). Open: the same through the physical DP head.
 2. The panel's DPU allocation (which CTL/LM/PP/MERGE_3D/DSC are free) → B1a.
 3. MDP clock and MMCX corner with both paths lit; who votes them natively (DISPCC RCG + RPMh) → D8.
 4. The QMP PHY's state after the boot stages (USB3 mode? powered?) → B7 H1 survey.

@@ -1,7 +1,10 @@
 # PianoDp
 
 piano's USB-C DisplayPort Alt Mode for native macOS 27 (backlog B8): the DP controller at `af54000`, the DP half of the QMP USB3/DP
-combo PHY, HPD and the alt-mode state from the DSP's USB-C port notifications, the DPU's second CTL/LM path. The IOService is inert without `piano-dp`.
+combo PHY, HPD and the alt-mode state from the DSP's USB-C port notifications, the DPU's second CTL/LM path. The IOService is inert without `piano-dp`
+(0: its probe declines); the installed default is `piano-dp=2` with training, the live provider and the desktop stream on, and nothing is admitted
+until a DP partner's notification arrives. Nothing DP has run on the tablet yet (2026-12-07): the wire side is the attended session of
+`docs/drivers/displayport.md` (Fix-image gate); the analysis of what was left: `private/host-checks/20261207-dp/REA-dp-altmode.md`.
 
 - `piano-dp=1`, **D1**: a read-only survey. PianoDpu's display gate first (nothing of DISPCC without GCC's display AHB, nothing of
   MDSS/DPU without its GDSC, AHB and MDP clocks); DISPCC's DP branches and RCGs; the DP controller block by block, each only with
@@ -21,14 +24,19 @@ combo PHY, HPD and the alt-mode state from the DSP's USB-C port notifications, t
   The write-enabled profile requires system sleep disabled, the fake display off and native USB takeover and role swaps off.
   PianoPower must own UCSI status and have the PAN enable acknowledged. A fresh connector sample after PAN and agreement with
   GPIO61 admit the route. C/E uses an exclusive four-lane lease. D/F requires an already-initialized USB3 PHY of the same
-  orientation and holds its state while two DP lanes are active. This profile awaits physical qualification.
+  orientation and holds its state while two DP lanes are active. After an alt-mode entry the receiver caps are re-read up to 15 times,
+  150 ms apart (a hub re-attaching its upstream link, the reverse orientation). On a `piano-sleep=1` boot the service admits routes
+  when it is in the power tree with `piano-sleep-cancel=1`: a suspend closes a live route on its worker and an unclosed one cancels the
+  suspend (`DpSleepGate.h`). This profile awaits physical qualification.
 
 - **D4** (`piano-dp-stream=1`) offers 1080p60 bars. **D5** (`piano-dp-stream=2`) offers a removable physical IOMFB
   on k27.3, with one admitted EDID mode per connection. Both add `piano-dpu-dp=1 piano-dpu=2 piano-dpu-flip=4
   piano-dpu-smmu=3 native-gop-display-flip=0` to the D3 profile and require fixed 120 Hz on both DSI links.
   PianoDpu reserves two guarded IOVA slots under the primary B1b root. Connect and disconnect update those leaf entries
   with address-scoped invalidation. Teardown acknowledges the external VBIF halt, stops INTF_0, clears its routes and
-  synchronizes the external PTE invalidations before releasing DMA backing and allowing the link to close.
+  synchronizes the external PTE invalidations before releasing DMA backing and allowing the link to close. A DP pipe carries the
+  cursor plane's words and sits on its mixer's first numbered stage under an opaque blend (`DpuDpScanout.h`); the lease never takes
+  the cursor plane's pipe while that plane is enabled, so a two-pipe (4K) mode needs `native-gop-display-cursor-plane=0`.
   Physical qualification is pending.
 
 Design, facts, the expected lines and the tablet test list: `docs/drivers/displayport.md`.
@@ -45,7 +53,7 @@ Design, facts, the expected lines and the tablet test list: `docs/drivers/displa
 | `DpAuxEngine.h`, `DpAuxEngine.cpp`, `DpLinkRegs.h` | bounded DP register transport, E-DDC reads, mainlink training and ready polls |
 | `DpStream.h`, `DpSession.h` | DP0 pixel-clock and TU encoding, admitted sink identity and the connector-gated scanout generation |
 | `DpFake.h` | portable: D6's arguments and plug schedule, shared with NativeGopDisplay |
-| `tests/dp_host.cpp` | host tests: the gates on a register model, the decoders, the path verdict, the notification decoder, the pin table and budget, the state machine on plug sequences, D6's configuration and schedule |
+| `tests/dp_host.cpp` | host tests: the gates on a register model (the hardware-gated display AHB rule included), the decoders, the path verdict, the notification decoder, the pin table and budget, the state machine on plug sequences, D6's configuration and schedule, the sleep gate and its rule |
 | `tests/dp_aux_combo_phy_host.cpp` | stateful register fixture for AUX replies, EDID, CR/EQ, fallback, in-flight HPD loss, the default-off gate, and the trained-link to scanout and IOMFB teardown lifecycle |
 | `tests/dp_sm8750_host.cpp` | production provider with simulated gates, GPIO and GENI/DIO registers, inherited USB3, PIXEL0/P0, MSA and TU setup, and rollback faults |
 
