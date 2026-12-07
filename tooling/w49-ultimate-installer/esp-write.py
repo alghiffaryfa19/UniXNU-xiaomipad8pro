@@ -29,6 +29,8 @@ import common  # noqa: E402
 SHELL = Path(os.environ.get('PIANO_MAINT_SHELL', W / 'tooling/native/maint-shell.py'))
 TABLET_SH = W / 'tooling/persist/tablet.sh'
 FAST_IO = Path(os.environ.get('PIANO_FAST_IO', W / 'out/persist/maint-fast-io'))
+# Compatibility for rehearsal harnesses that pin the writer to their fixture kit.
+GPT_DIR = None
 B, MiB = 4096, 1 << 20
 ESP_LBA, ESP_BLOCKS, ESP_NODE = 90139648, 262144, 'sda37'
 LUN_BLOCKS = 124552192
@@ -93,7 +95,7 @@ def push_tools(srv):
 
 def gpt_dir():
     try:
-        path = configured_gpt_dir(W)
+        path = GPT_DIR if GPT_DIR is not None else configured_gpt_dir(W)
     except ValueError as error:
         raise Stop(str(error)) from None
     missing = [path / f'final-gpt-{part}.bin' for part in ('head', 'tail') if not (path / f'final-gpt-{part}.bin').is_file()]
