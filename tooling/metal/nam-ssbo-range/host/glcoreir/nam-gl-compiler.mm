@@ -65,9 +65,14 @@ unsigned LLVMRunPassManager(void *, void *);
 
 // The renderer's 16-bit input records describe shader values. Vertex buffer offsets, strides,
 // and formats arrive later on MTLRenderPipelineDescriptor.vertexDescriptor.
-static bool matchesInputs(void *llvmHandle, void *module, const char *stage, NSData *description) {
+// Compares them with the AIR's own air.vertex_input / air.fragment_input (user(slotN)) types: 0 when they agree or the
+// description is empty, 1 when they differ (difference names each differing slot with both types; the caller builds from
+// the AIR metadata, which carries the layout the function was generated for), -1 when either side cannot be read.
+static int compareInputs(void *llvmHandle, void *module, const char *stage, NSData *description,
+                         std::string &difference) {
+    difference.clear();
     if (!description.length)
-        return true;
+        return 0;
     auto LLVMGetNamedMetadataOperands =
         (decltype(&::LLVMGetNamedMetadataOperands))dlsym(llvmHandle, "LLVMGetNamedMetadataOperands");
     auto LLVMGetMDNodeNumOperands =
@@ -81,8 +86,10 @@ static bool matchesInputs(void *llvmHandle, void *module, const char *stage, NSD
         (decltype(&::LLVMConstIntGetZExtValue))dlsym(llvmHandle, "LLVMConstIntGetZExtValue");
     if (!LLVMGetNamedMetadataOperands || !LLVMGetMDNodeNumOperands || !LLVMGetMDNodeOperands ||
         !LLVMGetMDString || !LLVMIsAMDString || !LLVMIsAMDNode || !LLVMIsAConstantInt ||
-        !LLVMConstIntGetZExtValue)
-        return false;
+        !LLVMConstIntGetZExtValue) {
+        difference = "the LLVM metadata API is unavailable";
+        return -1;
+    }
     auto children = [&](void *node) {
         std::vector<void *> values;
         if (node && LLVMIsAMDNode(node)) {
@@ -102,8 +109,10 @@ static bool matchesInputs(void *llvmHandle, void *module, const char *stage, NSD
     void *entry = nullptr;
     LLVMGetNamedMetadataOperands(module, stage, &entry);
     auto fields = children(entry);
-    if (fields.size() < 3)
-        return false;
+    if (fields.size() < 3) {
+        difference = std::string("the AIR ") + stage + " metadata has no input list";
+        return -1;
+    }
     std::string slotTypes[64];
     for (void *arg : children(fields[2])) {
         auto a = children(arg);
@@ -133,11 +142,17 @@ static bool matchesInputs(void *llvmHandle, void *module, const char *stage, NSD
     }
     uint16_t count;
     const uint8_t *data = (const uint8_t *)description.bytes;
-    if (description.length < 2)
-        return false;
+    if (description.length < 2) {
+        difference = "the input description is " + std::to_string(description.length) +
+                     " byte(s), shorter than its count";
+        return -1;
+    }
     memcpy(&count, data, 2);
-    if (description.length != 2u + 2u * count)
-        return false;
+    if (description.length != 2u + 2u * count) {
+        difference = "the input description is " + std::to_string(description.length) + " bytes for a count of " +
+                     std::to_string(count) + " (2 + 2 x count expected)";
+        return -1;
+    }
     struct Scalar {
         unsigned first;
         const char *name;
@@ -146,26 +161,33 @@ static bool matchesInputs(void *llvmHandle, void *module, const char *stage, NSD
         {MTLDataTypeFloat, "float"}, {MTLDataTypeHalf, "half"},   {MTLDataTypeInt, "int"},
         {MTLDataTypeUInt, "uint"},   {MTLDataTypeShort, "short"}, {MTLDataTypeUShort, "ushort"},
         {MTLDataTypeChar, "char"},   {MTLDataTypeUChar, "uchar"}, {MTLDataTypeBool, "bool"}};
+    unsigned differing = 0;
     for (unsigned i = 0; i < count; ++i) {
         uint16_t record;
         memcpy(&record, data + 2 + 2 * i, 2);
         if (record & 3)
             continue; // system semantics are carried by AIR builtin roles
         unsigned type = (record >> 2) & 63, slot = (record >> 8) & 63;
-        bool found = false;
+        std::string renderer = "type " + std::to_string(type);
         for (auto s : scalars)
             if (type >= s.first && type < s.first + 4) {
-                unsigned width = type - s.first + 1;
-                std::string expected = s.name;
-                if (width > 1)
-                    expected += std::to_string(width);
-                found = expected == slotTypes[slot];
+                renderer = s.name;
+                if (type > s.first)
+                    renderer += std::to_string(type - s.first + 1);
                 break;
             }
-        if (!found)
-            return false;
+        if (renderer == slotTypes[slot])
+            continue;
+        if (++differing <= 8) {
+            if (differing > 1)
+                difference += "; ";
+            difference += "slot " + std::to_string(slot) + ": renderer " + renderer + ", AIR " +
+                          (slotTypes[slot].empty() ? std::string("none") : slotTypes[slot]);
+        }
     }
-    return true;
+    if (differing > 8)
+        difference += "; and " + std::to_string(differing - 8) + " more";
+    return differing ? 1 : 0;
 }
 
 int convert() {
@@ -224,8 +246,18 @@ int convert() {
     if (!module || !LLVMGetNamedFunction(module, "__main") ||
         LLVMGetNamedMetadataNumOperands(module, stage[req.stage]) != 1)
         return refuse("missing entry or stage mismatch");
-    if (variant.empty() && !matchesInputs(l, module, stage[req.stage], inputs))
-        return refuse("input slot or MTLDataType differs from AIR");
+    if (variant.empty()) {
+        // A differing description is not a failed build: the AIR metadata carries the layout the GLVM compiler generated
+        // the function for, so it is built from that (as every variant is) and the difference is named once for the log.
+        std::string difference;
+        int match = compareInputs(l, module, stage[req.stage], inputs, difference);
+        if (match < 0)
+            return refuse(difference.c_str());
+        if (match > 0)
+            fprintf(stderr, "NAM GL compiler: input description differs from the AIR %s inputs (%s); building from the "
+                            "AIR metadata\n",
+                    stage[req.stage], difference.c_str());
+    }
     // Prefer the renderer's function body over matching its spelling to an AIR intrinsic.
     // Link-once definitions let LLVM import just the dependency closure, including internal tables.
     RESOLVE(l, LLVMGetFirstFunction);
