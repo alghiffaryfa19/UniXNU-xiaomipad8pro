@@ -9,10 +9,13 @@ governed defaults.
 
 The installed base is the c17 daily ESP record's line and its k27 0066 ADT tail
 (20261201-combined17/c17/base/esp-k273-v131y12y-v10-final-poolonly.json, byte-identical c16->c17 per
-INSTALL17.md), pinned below as BASE_LINE / BASE_TAIL (merged 3760 B, 179 tokens). The stage-2 set is the
+INSTALL17.md), pinned below as BASE_LINE / BASE_TAIL with the ledger-19 clock fix applied: the frozen
+piano-rtc-offset=1794397906 (the counter's 2026-11-11 zero point, stale after the 2026-11-23 full-drain
+re-zero) is dropped and piano-rtc=1 kept, so k27 0060 dates the boot from the PMIC's SDAM offset cell
+(merged 3732 B, 178 tokens). The stage-2 set is the
 REA's nine tokens (piano-sleep-state=3 piano-sleep-rpmh=1 piano-llcc-island-live=1 piano-gpu-suspend=1
 piano-gpu-sleep-ddr=1 piano-wcn-sleep-release=1 piano-sleep-usb=0 piano-dark-idle=15 piano-sleep-sched=1,
-+169 B over the base). Without a prune the merged line would be 3929 B: under the kernel's 4095 B
++169 B over the base). Without a prune the merged line would be 3901 B: under the kernel's 4095 B
 (PIANO_BOOT_ARGS_SIZE - 1) but over this profile's 3900 B target.
 
 The prune: every token on the base line that tooling/k27/args-governed-defaults.txt governs (its
@@ -91,7 +94,7 @@ BASE_LINE = (
 BASE_TAIL = (
     'piano-gpu=2 piano-usb=2 piano-gpu-hang-ms=10000 piano-keyboard=2 piano-keyboard-gestures=1 '
     'piano-backlight=2 piano-touch=2 piano-usb-net=1 piano-usb-shell=1 piano-wifi-iova=1 '
-    'piano-power-delay=0 piano-rtc=1 piano-rtc-offset=1794397906 piano-wifi-l8=55 piano-wifi-defer=3 '
+    'piano-power-delay=0 piano-rtc=1 piano-wifi-l8=55 piano-wifi-defer=3 '
     'piano-wifi-l8status=60000 piano-gpu-delay=0 piano-cpufreq=3 piano-wifi-phy=2 piano-gpu-user-vm=1 '
     'piano-dpu=2 piano-dpu-flip=4 piano-wifi=8 piano-wifi-apple80211=1 piano-wifi-en0=1 piano-wifi-sheng=0 '
     'piano-wifi-apple80211-gaps=3 piano-audio=10 piano-audio-ceiling=1 piano-audio-idle=15000 '
@@ -220,8 +223,9 @@ def build():
     if len(set(names)) != len(names):
         raise SystemExit(f'the pinned base line carries a duplicate name: {sorted(n for n in names if names.count(n) > 1)}')
     base_merged = ' '.join(base)
-    if len(base_merged.encode()) != 3760:
-        raise SystemExit(f'the pinned base is {len(base_merged.encode())} bytes, not the installed 3760')
+    if len(base_merged.encode()) != 3732:
+        raise SystemExit(f'the pinned base is {len(base_merged.encode())} bytes, not the 3732 '
+                         f'(the installed c17 line minus the ledger-19 piano-rtc-offset)')
 
     drop = pruned_names()
     stage2_names = [name_of(x) for x in STAGE2]
