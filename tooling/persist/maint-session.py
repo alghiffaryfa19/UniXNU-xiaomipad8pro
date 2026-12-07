@@ -4387,9 +4387,13 @@ def main():
     p.add_argument('--serial', metavar='SERIAL',
                    help='the tablet\'s serial: every fastboot call runs with -s SERIAL; the per-unit env '
                         '~/.config/piano/<serial>/env and state ' + str(D / 'out/persistent') + '/<serial>/ are used, and its '
-                        'out/profiles/<serial>.json is the unit layout when it is a size-rule profile')
+                        'out/profiles/<serial>.json is the unit layout (a marked profile); a serial WITHOUT a usable '
+                        'profile is refused — an unknown unit never silently becomes pad1 — unless --legacy-pad1 is given')
     p.add_argument('--profile', type=Path, metavar='JSON', help='the unit layout profile (detect-unit.py output; '
                    'tooling/persist/unit_profile.py); default: --serial\'s profile, else the fixed pad1 layout')
+    p.add_argument('--legacy-pad1', action='store_true',
+                   help='take the fixed pad1 layout (common.py\'s pins) although --serial has no usable profile: only for '
+                        'the 512 GB reference unit\'s own flows')
     p.add_argument('--store', choices=('auto', 'move', 'fresh'), default='auto',
                    help='Data store: move it 1 GiB down (keeps Data; needs its 14 GB backup) or let it start fresh; auto: move '
                         'when its seed identity is the ESP\'s')
@@ -4447,7 +4451,10 @@ def main():
             print(f'  {name:13} {rb["doc"]}')
         return
     global OUT
-    a.layout, layout_source = unit_profile.resolve(a.profile, a.serial)
+    try:
+        a.layout, layout_source = unit_profile.resolve(a.profile, a.serial, getattr(a, 'legacy_pad1', False))
+    except ValueError as exc:
+        raise SystemExit(f'REFUSED: {exc}') from None
     if a.serial and not os.environ.get('PIANO_PERSIST_OUT'):
         OUT = D / 'out/persistent' / str(a.serial)   # the per-unit state (MULTICONFIG.md §4.3); PIANO_PERSIST_OUT wins
     a.session = a.session or OUT / 'session'

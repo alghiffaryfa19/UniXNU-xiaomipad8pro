@@ -169,8 +169,10 @@ def build_fixtures(tmp, stock):
     tail0 = (stock / builder.STOCK_TAIL).read_bytes()
     h1, entries_blob, disk_blocks, first_usable, last_usable = builder.parse_tables(head0, tail0)
     assert disk_blocks == blocks
+    # the phase-a rehearsal keeps its A/B table explicitly (the builder's default is the installable policy since
+    # 2026-12-07): a size-rule table is still verified here on the fake tablet, never built by default
     head, tail, old, new, new_parts, table, ecrc, lines = builder.build_tables(head0, tail0, h1, entries_blob, disk_blocks,
-                                                                               first_usable, last_usable, {})
+                                                                               first_usable, last_usable, {}, layout.table(blocks))
     esp_guid = next(p['guid'] for p in new_parts if p['name'] == 'esp')
     out = tmp / 'out'
     out.mkdir(parents=True)
@@ -476,16 +478,31 @@ def test_unit_profile():
                 check(False, f'{name}: refused')
             except ValueError:
                 check(True, f'{name}: refused')
-        # --serial resolution: the profiles root is patched away from the repo's out/profiles
+        # --serial resolution (2026-12-07 storage-SKU design D4): a serial without a usable profile is REFUSED naming the
+        # profile path — an unknown unit never silently becomes pad1; the fixed pad1 layout needs the explicit legacy switch
         saved = unit_profile.PROFILES_DIR
         try:
             unit_profile.PROFILES_DIR = tmp / 'out/profiles'
-            missing, source = unit_profile.resolve(None, 'nosuch')
-            check(missing.kind == 'pad1' and 'no ' in source, '--serial without a profile stays pad1')
+            for serial in ('nosuch', 'x'):
+                try:
+                    unit_profile.resolve(None, serial)
+                    check(False, f'--serial {serial} without a profile is refused')
+                except ValueError as exc:
+                    check(str(unit_profile.PROFILES_DIR / f'{serial}.json') in str(exc),
+                          f'--serial {serial} without a profile is refused, naming the profile path')
+            legacy, source = unit_profile.resolve(None, 'nosuch', True)
+            check(legacy.kind == 'pad1' and '--legacy-pad1' in source,
+                  'only the explicit legacy switch takes the fixed pad1 layout for an unknown serial')
             unit_profile.PROFILES_DIR.mkdir(parents=True)
             (unit_profile.PROFILES_DIR / 'x.json').write_text('{oops')
-            broken, source = unit_profile.resolve(None, 'x')
-            check(broken.kind == 'pad1' and 'fixed pad1 layout' in source, 'a broken profile falls back to pad1 with the reason')
+            broken, source = unit_profile.resolve(None, 'x', True)
+            check(broken.kind == 'pad1' and 'fixed pad1 layout' in source,
+                  'with the legacy switch a broken profile falls back to pad1 with the reason')
+            try:
+                unit_profile.resolve(None, 'x')
+                check(False, 'a broken profile is refused without the switch')
+            except ValueError:
+                check(True, 'a broken profile is refused without the switch')
             (unit_profile.PROFILES_DIR / 'x.json').write_text(json.dumps(good))
             found, source = unit_profile.resolve(None, 'x')
             check(found.kind == 'pad2', '--serial picks the serial\'s size-rule profile')
