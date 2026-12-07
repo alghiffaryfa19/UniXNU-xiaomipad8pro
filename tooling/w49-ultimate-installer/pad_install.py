@@ -28,6 +28,7 @@ from xml.parsers.expat import ExpatError
 
 import pad_gui_alive
 import pad_resume
+from installer_paths import configured_gpt_dir
 from pad_maintenance_userland import maintenance_manifest
 from pad_userland import (
     LOGIN_WINDOW_USERS, STAGE, at_login_window, bindfs_refresh_required, check_agents, check_deployed_agents,
@@ -624,7 +625,9 @@ class Install:
             require(json.loads(self.profile.read_text()).get("serial") == unit.serial,
                     "Pad2 writer profile does not identify the selected serial")
         else:
-            kit, prefix = self.repo / PAD1_GPT, "final-gpt"
+            kit = configured_gpt_dir(self.repo)
+            self.env["PIANO_GPT_DIR"] = str(kit)
+            prefix = "final-gpt"
             self.writer = path_env("PAD_INSTALL_PAD1_WRITER", Path(__file__).with_name("esp-write-pad1.py"))
             self.legacy = path_env("PAD_INSTALL_PAD1_LEGACY_WRITER", Path(__file__).with_name("esp-write.py"))
             require(self.legacy.is_file(), f"Missing Pad1 cutover writer: {self.legacy}")

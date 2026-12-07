@@ -28,11 +28,16 @@ def main():
     args = parser.parse_args()
     spec = importlib.util.spec_from_file_location("piano_pad1_cutover_writer", args.legacy_writer)
     writer = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(writer)
-    pins = []
-    for part in ("head", "tail"):
-        with (writer.GPT_DIR / f"final-gpt-{part}.bin").open("rb") as handle:
-            pins.append(hashlib.file_digest(handle, "sha256").hexdigest())
+    try:
+        spec.loader.exec_module(writer)
+        pins = []
+        gpt_dir = writer.gpt_dir()
+        for part in ("head", "tail"):
+            with (gpt_dir / f"final-gpt-{part}.bin").open("rb") as handle:
+                pins.append(hashlib.file_digest(handle, "sha256").hexdigest())
+    except writer.Stop as error:
+        print(f"STOP: {error}", file=sys.stderr)
+        return 1
     if pins != [args.gpt_head, args.gpt_tail]:
         parser.error("The cutover writer GPT files differ from the recorded Pad1 pins")
 

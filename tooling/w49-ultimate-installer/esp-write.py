@@ -18,15 +18,17 @@ PIANO_MAINT_SHELL: the maint-shell stand-in (default tooling/native/maint-shell.
 import argparse, hashlib, json, os, subprocess, sys, tempfile, time
 from pathlib import Path
 
-from pad_esp_transfer import Server, Stop
-
-W = Path('<local path>')
+W = Path(__file__).resolve().parents[2]
+# Also support importlib loading by esp-write-pad1.py from any working directory.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(W / 'tooling/persist'))
+from installer_paths import configured_gpt_dir  # noqa: E402
+from pad_esp_transfer import Server, Stop  # noqa: E402
 import common  # noqa: E402
+
 SHELL = Path(os.environ.get('PIANO_MAINT_SHELL', W / 'tooling/native/maint-shell.py'))
 TABLET_SH = W / 'tooling/persist/tablet.sh'
-FAST_IO = Path(os.environ.get('PIANO_FAST_IO', '<local path>'))
-GPT_DIR = Path('<local path>')
+FAST_IO = Path(os.environ.get('PIANO_FAST_IO', W / 'out/persist/maint-fast-io'))
 B, MiB = 4096, 1 << 20
 ESP_LBA, ESP_BLOCKS, ESP_NODE = 90139648, 262144, 'sda37'
 LUN_BLOCKS = 124552192
@@ -89,14 +91,27 @@ def push_tools(srv):
         ms('chmod +x /run/pp/maint-fast-io', 10)
 
 
+def gpt_dir():
+    try:
+        path = configured_gpt_dir(W)
+    except ValueError as error:
+        raise Stop(str(error)) from None
+    missing = [path / f'final-gpt-{part}.bin' for part in ('head', 'tail') if not (path / f'final-gpt-{part}.bin').is_file()]
+    if missing:
+        raise Stop(f'GPT directory {path} is missing {", ".join(str(item) for item in missing)}; '
+                   'set PIANO_GPT_DIR to the cutover final GPT kit')
+    return path
+
+
 def check_layout():
+    gpt = gpt_dir()
     m = tsh('map')
     need(kv(m, 'lun0') == 'sda' and kv(m, 'lun0_block_size') == str(B) and kv(m, 'lun0_bytes') == str(LUN_BLOCKS * B),
          'LUN 0 = sda, 4 KiB blocks, 124552192 blocks')
     need(kv(m, 'mounted') == '0', 'nothing of /dev/sd* mounted')
     need(kv(m, 'esp') == f'{ESP_NODE} {ESP_LBA * 8} {ESP_BLOCKS * 8}', f'esp = {ESP_NODE} at LBA {ESP_LBA}, 1 GiB ({kv(m, "esp")})')
     need(kv(m, 'macos_data') == f'sda36 {90401792 * 8} {(124552186 - 90401792 + 1) * 8}', f'macos_data where the cutover put it ({kv(m, "macos_data")})')
-    head, tail = fsha(GPT_DIR / 'final-gpt-head.bin'), fsha(GPT_DIR / 'final-gpt-tail.bin')
+    head, tail = fsha(gpt / 'final-gpt-head.bin'), fsha(gpt / 'final-gpt-tail.bin')
     need(kv(tsh('hash', 'sda', 0, 6, B), 'sha256') == head, f'GPT head = the cutover final {head[:16]}')
     need(kv(tsh('hash', 'sda', LUN_BLOCKS - 5, 5, B), 'sha256') == tail, f'GPT tail = the cutover final {tail[:16]}')
     return head, tail

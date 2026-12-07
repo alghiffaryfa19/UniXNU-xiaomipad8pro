@@ -133,6 +133,7 @@ class InstallTests(unittest.TestCase):
         self.env = dict(os.environ, TEST_PAD_ROOT=str(self.root), PAD_INSTALL_REPO=str(self.repo),
                         PAD_INSTALL_LOCK_DIR=str(self.locks), PAD_INSTALL_RUNS=str(self.runs),
                         PAD_INSTALL_PAD2_GPT_DIR=str(self.root / "test GPT"),
+                        PIANO_GPT_DIR=str(self.repo / PAD1_GPT),
                         PAD_INSTALL_PAD2_PROFILE=str(self.root / "profile.json"),
                         PAD_INSTALL_SUDO_SECRET=str(self.root / "sudo.secret"),
                         PAD_INSTALL_PAD1_SSH_TARGET="leo@fake-tablet",
