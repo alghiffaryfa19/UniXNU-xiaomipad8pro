@@ -99,9 +99,12 @@ class Table(unittest.TestCase):
             self.assertLessEqual(toml_value(table, 'adt.chosen.u32.embedded-panic-log-size'), ram.PRAM_SIZE, name)
         text = (DEVICE / 'dts/piano.dts').read_text()
         self.assertRegex(text, r'memory@8c0000000\s*\{[^}]*reg = <0x8 0xc0000000 0x3 0x40000000>', 'the DTS is the 16 GB unit\'s')
-        builder = load('make_piano_adt', TOOLS / 'make-piano-adt.py')
-        self.assertEqual((builder.PRAM_BASE, builder.PRAM_SIZE, builder.DTS_RUN, builder.DTS_REG[2:]),
-                         (row.pram_base, ram.PRAM_SIZE, row.run, (row.run >> 32, row.run & 0xffffffff)))
+        # The builder's own constants are the 16g row (read as text: importing it needs the research tree).
+        builder = (TOOLS / 'make-piano-adt.py').read_text()
+        pram = re.search(r'^PRAM_BASE, PRAM_SIZE = (0x[0-9a-f]+), (0x[0-9a-f]+)', builder, re.M)
+        dts = re.search(r'^DTS_REG = \((.*)\)', builder, re.M)
+        self.assertEqual((int(pram[1], 16), int(pram[2], 16)), (row.pram_base, ram.PRAM_SIZE))
+        self.assertEqual([int(x, 0) for x in dts[1].split(',')][2:], [row.run >> 32, row.run & 0xffffffff])
         installer = (DEVICE / 'tooling/w49-ultimate-installer/pad_install.py').read_text()
         self.assertEqual(int(re.search(r'^RAM_WINDOW = (\d+) \* MIB', installer, re.M)[1]) * MIB, row.owned)
 

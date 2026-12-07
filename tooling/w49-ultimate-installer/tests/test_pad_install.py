@@ -512,6 +512,20 @@ finally:
                 self.assertEqual(rc, 0, output)
                 self.assertIn(f"RAM window ({name})", output)
 
+    def test_unit_without_a_ddr_top_takes_16g_and_needs_the_flag_for_another_sku(self):
+        """A unit registered without a DDR top (Unit.ram_top None): the 16g ESP installs as no image was ever checked against
+        a unit; another SKU still needs --unverified-ram."""
+        for window, args, code, text in ((RAM_WINDOW, (), 0, "13308 MiB RAM window"),
+                                         (ram_profiles.get("12g").owned, (), 1, "never verified on a real unit"),
+                                         (ram_profiles.get("12g").owned, ("--unverified-ram",), 0, "RAM window (12g)")):
+            with self.subTest(window=window // MIB, args=args):
+                self.setUp()
+                self.units = {pad: replace(unit, ram_top=None) for pad, unit in self.units.items()}
+                self.setup_image(window=window)
+                rc, output = self.run_tool(*args)
+                self.assertEqual(rc, code, output)
+                self.assertIn(text, output)
+
     def test_nested_builder_manifest_without_window_selects_darwinboot(self):
         self.setup_image()
         canonical = json.loads((self.esp / "esp.json").read_text())["userland"]
