@@ -3,8 +3,9 @@
 // order of RootCommands.h's hostIssue: forget the announce, ring the doorbell, add the outstanding bit; then TransferPoll.h's poll
 // with a wait between two polls), a device thread that completes them after a random delay, and an interrupt thread that runs the
 // handler while (IS & IE) is not zero. A sleep ends only by the handler's announce or the timeout, as assert_wait + thread_block.
-//   1. sound: with a line that always delivers, no waiter ever needs its timeout (the timeouts are stretched to seconds here, so a
-//      single one means a lost wake-up) and every command completes;
+//   1. sound: with a line that always delivers, no waiter ever needs its timeout (the timeouts are longer than the 60 s
+//      no-completion watchdog here, so a slow host's scheduler cannot turn a delivered interrupt into a timeout and a lost
+//      wake-up still fails the watchdog) and every command completes;
 //   2. negative control: the outstanding bit before the doorbell, the handler reading the doorbell first and waking an entry only
 //      once per announce: commands not rung yet are announced and their real completion is not, and the test sees it as waiters
 //      ending by their timeout (the first version of this change had the once-only wake and failed part 1);
@@ -228,8 +229,9 @@ Result run (bool oldOrder, uint32_t timeoutScale, unsigned commands, bool distur
 int main ()
 {
   const unsigned commands = 4000;
-  // 1. Sound: timeouts stretched 2000 times (2..16 s): none may be needed.
-  const Result sound = run (false, 2000, commands, false);
+  // 1. Sound: the 1..8 ms policy timeouts become 120..960 s, beyond the per-command 60 s watchdog below. On a loaded
+  // runner a 2..16 s sleep can expire merely because the interrupt thread has not had a CPU yet; that is not a lost wake-up.
+  const Result sound = run (false, 120000, commands, false);
   assert (sound.completed == uint64_t (kEntries) * commands);
   assert (sound.timeouts == 0 && sound.misses == 0);
   assert (sound.counted <= sound.completed);                      // never counted twice for one command
