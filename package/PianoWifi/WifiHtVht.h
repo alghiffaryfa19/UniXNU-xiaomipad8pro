@@ -357,7 +357,12 @@ inline PhyChoice phyChoose(const ScanEntry &net, uint32_t wish, uint32_t chains,
   // width the join does not take (the 160 branch asked the chip's bit alone; the network's own element said nothing).
   const uint8_t heWidths = uint8_t(uint8_t(phy[0]) & kDot11HeWidthMask & net.heCap[kDot11HeCapMacBytes]);
   bool heJoin80 = false, heJoin160 = false;
-  if (five && heSeg0 && heWidth >= 1 && (heWidth == 1 || !whe.he160) && (heWidths & kDot11HeWidth4080In5G)) {
+  // ledger 18 (2026-12-07): the reference never gates 80 MHz on this chip's HE PHY capability 0 — ath12k and mac80211 compose
+  // the 80 MHz chandef from the network's VHT operation (its width and segment), and the HE width words decide only 160 MHz
+  // and 80+80. This firmware's service-ready-ext word does not name 40/80 MHz in 5 GHz, so the intersection's 80 MHz bit can
+  // be absent for every network; the HE join keeps the VHT lane's standing 80 MHz (`c.bw80`: that lane's width 1 or, with the
+  // 160 wish off, its width 2, at the segment read above) instead of dropping the join to 20 MHz.
+  if (five && heSeg0 && heWidth >= 1 && (heWidth == 1 || !whe.he160) && ((heWidths & kDot11HeWidth4080In5G) || c.bw80)) {
     heJoin80 = true;
   } else if (five && whe.he160 && heWidth == 2 && heSeg0 && (heWidths & kDot11HeWidth160In5G)) {
     bool spanRadar = false;
