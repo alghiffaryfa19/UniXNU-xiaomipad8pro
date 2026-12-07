@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Host test of k27 0061/0062's piano_pm_policy.h (the decisions piano_pm.c takes without hardware): the idle state choice with
-// its domains and latency holds, the PSCI and LLCC verdicts, the wake sources, the Type-C address and the wake calendar.
+// its domains and latency holds, the PSCI and LLCC verdicts, the wake sources, the Type-C address, the wake calendar, and the
+// stray interrupt of a suspend (masked at the distributor, enabled again once).
 // tooling/k27/test-piano-pm.sh builds and runs it and checks that the patch carries this header byte for byte.
 #include <stdio.h>
 #include <stdlib.h>
@@ -198,6 +199,288 @@ test_typec_and_calendar(void)
 	CHECK(s == 7 && us == 200000, "1.6 s onto .6: %lu.%06u", s, us);
 }
 
+/* ---- a peripheral interrupt pending in the suspend (0062's mask) ---- */
+
+#define FAKE_VTIMER   27       /* the loop's poll clock */
+#define FAKE_NONE     1023     /* nothing was pending */
+#define FAKE_REASON_TIMER 6   /* piano_pm.h's PIANO_WAKE_TIMER */
+#define FAKE_REASON_IRQ 7     /* piano_pm.h's PIANO_WAKE_IRQ: the loop's PIANO_PM_IRQ_WAKE and PIANO_PM_IRQ_LOST */
+
+/* The distributor on the host: GICD_ISENABLER1..31 as bits, every write counted per INTID. STUCK: a write changes nothing.
+ * DEAF: the distributor does not answer at all. */
+struct fake_gic {
+	uint32_t enabled[PIANO_IRQ_WORDS];
+	uint32_t clears[1024], sets[1024];
+	uint32_t writes;
+	bool stuck, deaf;
+};
+
+/* GICD_ICENABLER and its read-back, as the kernel's callback answers. */
+static bool
+fake_mask(uint32_t id, void *ctx)
+{
+	struct fake_gic *g = ctx;
+	const uint32_t w = (id - PIANO_INTID_SPI_FIRST) / 32, bit = 1u << (id % 32);
+	g->writes++;
+	if (!g->deaf && !g->stuck) {
+		g->enabled[w] &= ~bit;
+	}
+	g->clears[id]++;
+	return !g->deaf && (g->enabled[w] & bit) == 0;
+}
+
+/* GICD_ISENABLER<word + 1> and its read-back, as the kernel's callback answers. */
+static bool
+fake_enable(unsigned word, uint32_t bits, void *ctx)
+{
+	struct fake_gic *g = ctx;
+	g->writes++;
+	if (!g->deaf && !g->stuck) {
+		g->enabled[word] |= bits;
+	}
+	for (uint32_t b = 0; b < 32; b++) {
+		if ((bits & (1u << b)) != 0) {
+			g->sets[PIANO_INTID_SPI_FIRST + 32 * word + b]++;
+		}
+	}
+	return !g->deaf && (g->enabled[word] & bits) == bits;
+}
+
+/* piano_s2idle_loop on scripted readings: what piano_take_pending answered after each idle period and what the armed sources
+ * read before it. The loop's own cases (the poll clock, an IPI, nothing) are passed over as the kernel counts them; a wake
+ * reason returns at once. The restore after the loop is the caller's, as in piano_s2idle_enter before the parked CPUs go. */
+struct fake_run {
+	const uint32_t *pending;
+	const uint8_t *pon;          /* PON INT_RT_STS at each poll (0x80: the power key down) */
+	const uint32_t *hall;        /* gpio80 at each poll (1: the cover open) */
+	int n;
+};
+
+static int
+fake_loop(const struct fake_run *r, uint32_t sources, struct piano_pm_irq_mask *m, const struct piano_pm_irq_allow *a,
+    struct fake_gic *g, uint32_t *last_irq)
+{
+	struct piano_pm_wake b;
+	piano_pm_wake_arm(&b, sources, true, true, 0, true, 0, true, 0, false, 0);
+	piano_pm_irq_mask_reset(m);
+	for (int i = 0; i < r->n; i++) {
+		const int wake = piano_pm_wake_check(&b, true, r->pon[i], r->hall ? r->hall[i] : 0, 0, false, 0);
+		if (wake != 0) {
+			return wake;
+		}
+		const uint32_t id = r->pending[i];
+		if (id == FAKE_VTIMER || id >= 1020 || id < 16 || (id >= PIANO_INTID_IPI_FIRST && id <= PIANO_INTID_IPI_LAST)) {
+			continue;
+		}
+		if (piano_pm_irq_take(m, a, id, fake_mask, g) != PIANO_PM_IRQ_KEPT) {
+			*last_irq = id;
+			return FAKE_REASON_IRQ;
+		}
+	}
+	return FAKE_REASON_TIMER;   /* piano-sleep-max ran out */
+}
+
+static struct fake_gic
+gic_with_every_line_enabled(void)
+{
+	struct fake_gic g;
+	memset(&g, 0, sizeof(g));
+	memset(g.enabled, 0xff, sizeof(g.enabled));
+	return g;
+}
+
+static uint32_t
+sum(const uint32_t *v, unsigned n)
+{
+	uint32_t s = 0;
+	for (unsigned i = 0; i < n; i++) {
+		s += v[i];
+	}
+	return s;
+}
+
+static void
+test_stray_irq(void)
+{
+	struct piano_pm_irq_allow none, some;
+	CHECK(piano_pm_irq_allow_parse(&none, NULL) == 0 && none.n == 0, "no piano-sleep-wake-irq: no interrupt wakes");
+	struct piano_pm_irq_mask m;
+	uint32_t last_irq = 0;
+
+	/* Adreno's CX host line, pending at the first entry ("woke after 0.006 s by interrupt 112", pad2, 2026-12-06): masked */
+	struct fake_gic g = gic_with_every_line_enabled();
+	const uint32_t stray[] = { 112, FAKE_VTIMER, FAKE_VTIMER, FAKE_VTIMER };
+	const uint8_t up[] = { 0, 0, 0, 0, 0, 0 };
+	struct fake_run r = { stray, up, NULL, 4 };
+	r.hall = NULL;
+	int reason = fake_loop(&r, PIANO_SRC_POWER, &m, &none, &g, &last_irq);
+	CHECK(reason == FAKE_REASON_TIMER && last_irq == 0, "a stray 112 no longer ends the suspend: the timer wakes (reason %d, irq %u)",
+	    reason, last_irq);
+	CHECK(g.clears[112] == 1 && m.count == 1 && piano_pm_irq_masked(&m, 112), "112 disabled at the distributor once and remembered");
+	CHECK((g.enabled[2] & (1u << 16)) == 0, "the line stays disabled while the suspend lasts");
+	CHECK(g.writes == 1, "one register write so far, got %u", g.writes);
+	CHECK(piano_pm_irq_restore(&m, fake_enable, &g) == 0, "every masked line enabled again");
+	CHECK(g.sets[112] == 1 && (g.enabled[2] & (1u << 16)) != 0, "112 enabled again before the parked CPUs are released, once");
+	CHECK(m.count == 0 && g.writes == 2, "one ISENABLER write for the one line, got %u writes", g.writes);
+	g.writes = 0;
+	CHECK(piano_pm_irq_restore(&m, fake_enable, &g) == 0 && g.writes == 0 && g.sets[112] == 1, "a second restore writes nothing: "
+	    "the set is used up (re-enabled exactly once)");
+
+	/* on the allow-list, the same line is the wake (the course before the mask) */
+	CHECK(piano_pm_irq_allow_parse(&some, "112") == 1, "piano-sleep-wake-irq=112");
+	g = gic_with_every_line_enabled();
+	r.pending = (const uint32_t[]){ 112, FAKE_VTIMER, FAKE_VTIMER };
+	r.n = 3;
+	reason = fake_loop(&r, PIANO_SRC_POWER, &m, &some, &g, &last_irq);
+	CHECK(reason == FAKE_REASON_IRQ && last_irq == 112, "an allow-listed 112 is the wake (reason %d, irq %u)", reason, last_irq);
+	CHECK(g.clears[112] == 0 && m.count == 0, "never masked");
+
+	/* a wake line still wakes after a stray one: SPMI's keys (SPI 746) on the allow-list */
+	CHECK(piano_pm_irq_allow_parse(&some, "778") == 1, "piano-sleep-wake-irq=778");
+	g = gic_with_every_line_enabled();
+	r.pending = (const uint32_t[]){ 112, FAKE_VTIMER, FAKE_NONE, 778 };
+	r.n = 4;
+	reason = fake_loop(&r, PIANO_SRC_POWER, &m, &some, &g, &last_irq);
+	CHECK(reason == FAKE_REASON_IRQ && last_irq == 778, "the wake line ends the suspend (reason %d, irq %u)", reason, last_irq);
+	CHECK(g.clears[112] == 1 && g.clears[778] == 0, "112 masked, 778 untouched");
+	CHECK(piano_pm_irq_restore(&m, fake_enable, &g) == 0 && g.sets[112] == 1 && g.sets[778] == 0, "112 enabled again, 778 never touched");
+
+	/* the polled wake sources still wake, past the stray lines */
+	g = gic_with_every_line_enabled();
+	r.pending = (const uint32_t[]){ 112, FAKE_VTIMER, FAKE_VTIMER };
+	r.n = 3;
+	r.pon = (const uint8_t[]){ 0, 0, 0x80 };
+	reason = fake_loop(&r, PIANO_SRC_POWER, &m, &none, &g, &last_irq);
+	CHECK(reason == PIANO_PM_WAKE_POWER_KEY, "the power key wakes after a stray line (reason %d)", reason);
+	g = gic_with_every_line_enabled();
+	r.pending = (const uint32_t[]){ 112, 261, FAKE_VTIMER, FAKE_VTIMER, FAKE_VTIMER };
+	r.pon = up;
+	r.hall = (const uint32_t[]){ 0, 0, 0, 1, 1 };
+	r.n = 5;
+	reason = fake_loop(&r, PIANO_SRC_LID, &m, &none, &g, &last_irq);
+	CHECK(reason == PIANO_PM_WAKE_LID, "the cover opens after two stray lines (reason %d)", reason);
+	CHECK(m.count == 2 && g.clears[112] == 1 && g.clears[261] == 1, "both masked once");
+	CHECK(piano_pm_irq_restore(&m, fake_enable, &g) == 0 && g.sets[112] == 1 && g.sets[261] == 1, "both enabled again once");
+	r.hall = NULL;
+
+	/* what is never touched: the SGIs, the PPIs (the poll clock among them), the SPI-IPIs 1008-1015, the special INTIDs */
+	g = gic_with_every_line_enabled();
+	const uint32_t never[] = { 0, 1, 15, 16, 26, FAKE_VTIMER, 31, PIANO_INTID_IPI_FIRST, 1012, PIANO_INTID_IPI_LAST, 1020, 1021, 1023 };
+	for (unsigned i = 0; i < sizeof(never) / sizeof(never[0]); i++) {
+		CHECK(!piano_pm_irq_maskable(never[i]), "INTID %u is not maskable", never[i]);
+		CHECK(piano_pm_irq_take(&m, &none, never[i], fake_mask, &g) == PIANO_PM_IRQ_WAKE && g.clears[never[i]] == 0,
+		    "INTID %u pending is never masked: the wake", never[i]);
+	}
+	const uint32_t maskable[] = { 32, 33, 112, 261, 778, 1007, 1016, 1019 };
+	for (unsigned i = 0; i < sizeof(maskable) / sizeof(maskable[0]); i++) {
+		CHECK(piano_pm_irq_maskable(maskable[i]), "INTID %u is maskable", maskable[i]);
+	}
+	CHECK(m.count == 0 && g.writes == 0, "nothing written for the INTIDs that are never masked");
+
+	/* a line already masked, found pending again (a write the distributor did not hold): tolerated twice, then the wake */
+	g = gic_with_every_line_enabled();
+	r.pending = (const uint32_t[]){ 112, 112, 112, FAKE_VTIMER };
+	r.n = 4;
+	reason = fake_loop(&r, PIANO_SRC_POWER, &m, &none, &g, &last_irq);
+	CHECK(reason == FAKE_REASON_TIMER && g.clears[112] == 1 && m.count == 1, "pending twice more: still the suspend, masked once");
+	g = gic_with_every_line_enabled();
+	r.n = 4;
+	r.pending = (const uint32_t[]){ 112, 112, 112, 112 };
+	reason = fake_loop(&r, PIANO_SRC_POWER, &m, &none, &g, &last_irq);
+	CHECK(reason == FAKE_REASON_IRQ && last_irq == 112, "pending a third time: the wake, not a loop that spins (reason %d)", reason);
+
+	/* the distributor does not answer: the line cannot be quieted, the wake as before the mask, nothing to restore */
+	g = gic_with_every_line_enabled();
+	g.deaf = true;
+	r.pending = (const uint32_t[]){ 112, FAKE_VTIMER };
+	r.n = 2;
+	reason = fake_loop(&r, PIANO_SRC_POWER, &m, &none, &g, &last_irq);
+	CHECK(reason == FAKE_REASON_IRQ && last_irq == 112, "a mask that did not take: the wake (reason %d)", reason);
+	CHECK(m.count == 0, "a line the distributor did not disable is not in the set");
+	g.writes = 0;
+	CHECK(piano_pm_irq_restore(&m, fake_enable, &g) == 0 && g.writes == 0, "nothing to enable again");
+
+	/* a restore the distributor does not hold: said so, the set used up all the same */
+	g = gic_with_every_line_enabled();
+	r.pending = (const uint32_t[]){ 112, FAKE_VTIMER };
+	r.n = 2;
+	(void)fake_loop(&r, PIANO_SRC_POWER, &m, &none, &g, &last_irq);
+	g.stuck = true;
+	CHECK(piano_pm_irq_restore(&m, fake_enable, &g) == 1, "one line not enabled again");
+	CHECK(g.sets[112] == 1 && m.count == 0, "the write went out once, the set is empty");
+	g.writes = 0;
+	CHECK(piano_pm_irq_restore(&m, fake_enable, &g) == 0 && g.writes == 0, "no second try from the same set");
+	g = gic_with_every_line_enabled();
+	r.pending = (const uint32_t[]){ 112, 120, 778 };
+	r.n = 3;
+	(void)fake_loop(&r, PIANO_SRC_POWER, &m, &none, &g, &last_irq);
+	CHECK(m.count == 3, "112, 120 and 778 masked (two of them in one word)");
+	g.stuck = true;
+	CHECK(piano_pm_irq_restore(&m, fake_enable, &g) == 3, "the count is of lines, not of words");
+
+	/* across the distributor's words: one write per word that has a masked line, each line once */
+	g = gic_with_every_line_enabled();
+	r.pending = (const uint32_t[]){ 32, 63, 64, 1019, FAKE_VTIMER };
+	r.n = 5;
+	reason = fake_loop(&r, PIANO_SRC_POWER, &m, &none, &g, &last_irq);
+	CHECK(reason == FAKE_REASON_TIMER && m.count == 4, "four lines over four words");
+	g.writes = 0;
+	CHECK(piano_pm_irq_restore(&m, fake_enable, &g) == 0 && g.writes == 3, "words 0, 1 and 30 written: 32 and 63 share one, got %u writes",
+	    g.writes);
+	CHECK(g.sets[32] == 1 && g.sets[63] == 1 && g.sets[64] == 1 && g.sets[1019] == 1 && sum(g.sets, 1024) == 1 + 1 + 1 + 1,
+	    "each enabled again exactly once, nothing else");
+
+	/* the wake's line: the masked INTIDs in ascending order */
+	uint32_t ids[PIANO_IRQ_LOG_MAX];
+	g = gic_with_every_line_enabled();
+	r.pending = (const uint32_t[]){ 1019, 112, 261, 112 };
+	r.n = 4;
+	(void)fake_loop(&r, PIANO_SRC_POWER, &m, &none, &g, &last_irq);
+	CHECK(piano_pm_irq_list(&m, ids, PIANO_IRQ_LOG_MAX) == 3 && ids[0] == 112 && ids[1] == 261 && ids[2] == 1019,
+	    "3 lines: 112, 261, 1019");
+	CHECK(piano_pm_irq_list(&m, ids, 2) == 3 && ids[0] == 112 && ids[1] == 261, "2 named of 3");
+	char line[96];
+	(void)piano_pm_irq_list(&m, ids, PIANO_IRQ_LOG_MAX);
+	piano_pm_irq_text(line, sizeof(line), ids, 1, 1);
+	CHECK(!strcmp(line, "interrupt 112 masked for the sleep (1 line)"), "one line: '%s'", line);
+	piano_pm_irq_text(line, sizeof(line), ids, 3, 3);
+	CHECK(!strcmp(line, "interrupts 112, 261 and 1019 masked for the sleep (3 lines)"), "three lines: '%s'", line);
+	piano_pm_irq_text(line, sizeof(line), ids, 2, 3);
+	CHECK(!strcmp(line, "interrupts 112, 261 and 1 more masked for the sleep (3 lines)"), "one more than named: '%s'", line);
+	ids[1] = 120;
+	piano_pm_irq_text(line, sizeof(line), ids, 2, 2);
+	CHECK(!strcmp(line, "interrupts 112 and 120 masked for the sleep (2 lines)"), "two lines: '%s'", line);
+	char small[10];
+	size_t n = piano_pm_irq_text(small, sizeof(small), ids, 2, 2);
+	CHECK(n == sizeof(small) - 1 && strlen(small) == sizeof(small) - 1, "cut to the buffer: '%s'", small);
+	CHECK(piano_pm_irq_text(small, 0, ids, 2, 2) == 0, "a zero-sized buffer is not touched");
+
+	/* piano-sleep-wake-irq's list */
+	struct piano_pm_irq_allow a;
+	CHECK(piano_pm_irq_allow_parse(&a, "778") == 1 && a.id[0] == 778, "778");
+	CHECK(piano_pm_irq_allow_parse(&a, "112,261,332") == 3 && a.id[1] == 261 && a.id[2] == 332, "three");
+	CHECK(piano_pm_irq_allow_parse(&a, "112,112") == 1, "once");
+	CHECK(piano_pm_irq_allow_parse(&a, "1008,1012,31,1020,1023,65536") == 0, "none of the INTIDs that are never masked");
+	CHECK(piano_pm_irq_allow_parse(&a, "778,abc,261") == 1, "the first that is not an INTID ends the list");
+	CHECK(piano_pm_irq_allow_parse(&a, "") == 0 && piano_pm_irq_allow_parse(&a, "12x") == 0 && piano_pm_irq_allow_parse(&a, " 778") == 0,
+	    "nothing, not a number, a space");
+	CHECK(piano_pm_irq_allow_parse(&a, "32,33,34,35,36,37,38,39,40,41") == PIANO_IRQ_ALLOW_MAX && a.id[7] == 39, "at most %u",
+	    PIANO_IRQ_ALLOW_MAX);
+	CHECK(piano_pm_irq_allow_parse(&a, "778,") == 1, "a trailing comma");
+	CHECK(piano_pm_irq_wakes(&a, 778) && !piano_pm_irq_wakes(&a, 112), "the list answers");
+	CHECK(piano_pm_irq_allow_parse(&a, "112x") == 0 && piano_pm_irq_allow_parse(&a, "112 261") == 0,
+	    "a number that is not whole is no INTID");
+
+	/* the set itself */
+	piano_pm_irq_mask_reset(&m);
+	CHECK(m.count == 0 && !piano_pm_irq_masked(&m, 32), "an empty set");
+	piano_pm_irq_record(&m, 112);
+	piano_pm_irq_record(&m, 112);
+	CHECK(m.count == 1 && piano_pm_irq_masked(&m, 112) && !piano_pm_irq_masked(&m, 113) && !piano_pm_irq_masked(&m, 111),
+	    "a line recorded twice is one, its neighbours are not in the set");
+	CHECK(piano_pm_irq_list(&m, ids, PIANO_IRQ_LOG_MAX) == 1 && ids[0] == 112, "the one line of the set");
+}
+
 int
 main(void)
 {
@@ -210,6 +493,7 @@ main(void)
 	test_verdicts();
 	test_wake();
 	test_typec_and_calendar();
+	test_stray_irq();
 	if (failures) {
 		printf("test_piano_pm_policy: %d failure(s)\n", failures);
 		return 1;

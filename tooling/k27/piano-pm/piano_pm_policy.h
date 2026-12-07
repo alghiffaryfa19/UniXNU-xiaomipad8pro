@@ -208,4 +208,190 @@ piano_pm_add_slept(unsigned long secs, unsigned int usecs, uint64_t slept_ns, un
 	*out_usecs = (unsigned int)(total_us % 1000000);
 }
 
+/* ---- k27 0062: a peripheral interrupt pending in the suspend ----
+ *
+ * Linux's s2idle disables every non-wake IRQ for the suspend (suspend_device_irqs: a stray one never ends the sleep). The loop
+ * does the same at the distributor: a peripheral SPI that is pending in the suspend is disabled (GICD_ICENABLER), remembered, and
+ * the polls go on; before the parked CPUs are released the remembered lines are enabled again (GICD_ISENABLER), so each handler
+ * takes its interrupt after a real wake. Only piano-sleep-wake-irq's INTIDs still end the suspend (PIANO_WAKE_IRQ): every wake
+ * source is polled (the power key, the cover, the keyboard, USB-C) or is the timer. The SGIs, the PPIs, ArmCpu's SPI-IPIs (INTIDs
+ * 1008-1015) and the special INTIDs are never touched. */
+
+#define PIANO_INTID_SPI_FIRST    32     /* SGIs 0-15 and the PPIs 16-31 are the CPUs' own */
+#define PIANO_INTID_LAST         1019   /* 1020-1023: the special INTIDs */
+#define PIANO_INTID_IPI_FIRST    1008   /* ArmCpu's armcpu-spi-ipi: INTID 1008 + core (8 cores) */
+#define PIANO_INTID_IPI_LAST     1015
+#define PIANO_IRQ_ALLOW_MAX      8      /* piano-sleep-wake-irq: at most this many INTIDs */
+#define PIANO_IRQ_WORDS          31     /* GICD_ISENABLER1..31 hold INTIDs 32..1023: 32 lines a word */
+#define PIANO_IRQ_AGAIN_MAX      2      /* a line already masked, found pending again: this often is tolerated, then it is the wake */
+#define PIANO_IRQ_LOG_MAX        8      /* the masked INTIDs the wake's line names */
+
+#define PIANO_PM_IRQ_KEPT        0      /* masked (it was already): the loop polls on */
+#define PIANO_PM_IRQ_WAKE        1      /* on the allow-list, or never masked: the loop returns PIANO_WAKE_IRQ */
+#define PIANO_PM_IRQ_LOST        2      /* the distributor did not mask it: PIANO_WAKE_IRQ, as before the mask */
+
+/* piano-sleep-wake-irq=INTID[,INTID...]: the peripheral interrupts that still end a suspend. */
+struct piano_pm_irq_allow {
+	uint32_t id[PIANO_IRQ_ALLOW_MAX];
+	uint32_t n;
+};
+
+/* One suspend's masked lines (the boot CPU's alone, from the freeze to the release). */
+struct piano_pm_irq_mask {
+	uint32_t lines[PIANO_IRQ_WORDS];     /* lines[w] bit b: INTID 32 * (w + 1) + b is disabled for this suspend */
+	uint32_t count;                      /* the INTIDs in lines */
+	uint32_t again;                      /* a line already masked, found pending again: the times */
+};
+
+/* An INTID the loop may mask: a peripheral's (32..1019) that is not one of the SPI-IPIs. */
+static inline bool
+piano_pm_irq_maskable(uint32_t id)
+{
+	return id >= PIANO_INTID_SPI_FIRST && id <= PIANO_INTID_LAST &&
+	       !(id >= PIANO_INTID_IPI_FIRST && id <= PIANO_INTID_IPI_LAST);
+}
+
+static inline bool
+piano_pm_irq_wakes(const struct piano_pm_irq_allow *a, uint32_t id)
+{
+	for (uint32_t i = 0; i < a->n; i++) {
+		if (a->id[i] == id) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/* The argument's list: its decimal INTIDs, each maskable and once, at most PIANO_IRQ_ALLOW_MAX; the first that is not ends the
+ * list. How many were taken. */
+static inline uint32_t
+piano_pm_irq_allow_parse(struct piano_pm_irq_allow *a, const char *arg)
+{
+	a->n = 0;
+	while (arg != NULL && *arg != '\0' && a->n < PIANO_IRQ_ALLOW_MAX) {
+		uint32_t id = 0;
+		unsigned digits = 0;
+		while (*arg >= '0' && *arg <= '9' && digits < 5) {
+			id = id * 10 + (uint32_t)(*arg - '0');
+			arg++;
+			digits++;
+		}
+		if (digits == 0 || (*arg != '\0' && *arg != ',') || !piano_pm_irq_maskable(id) || piano_pm_irq_wakes(a, id)) {
+			break;
+		}
+		a->id[a->n++] = id;
+		if (*arg == ',') {
+			arg++;
+		}
+	}
+	return a->n;
+}
+
+static inline void
+piano_pm_irq_mask_reset(struct piano_pm_irq_mask *m)
+{
+	for (unsigned w = 0; w < PIANO_IRQ_WORDS; w++) {
+		m->lines[w] = 0;
+	}
+	m->count = 0;
+	m->again = 0;
+}
+
+static inline bool
+piano_pm_irq_masked(const struct piano_pm_irq_mask *m, uint32_t id)
+{
+	return (m->lines[(id - PIANO_INTID_SPI_FIRST) / 32] & (1u << (id % 32))) != 0;
+}
+
+static inline void
+piano_pm_irq_record(struct piano_pm_irq_mask *m, uint32_t id)
+{
+	const uint32_t w = (id - PIANO_INTID_SPI_FIRST) / 32, bit = 1u << (id % 32);
+	if ((m->lines[w] & bit) == 0) {
+		m->lines[w] |= bit;
+		m->count++;
+	}
+}
+
+/* A peripheral's INTID is pending in the suspend (the poll timer, the IPIs and the special INTIDs never come here). MASK
+ * disables one INTID at the distributor and answers whether it did. PIANO_PM_IRQ_KEPT: the line is disabled for this suspend,
+ * the loop polls on. PIANO_PM_IRQ_WAKE: piano-sleep-wake-irq has it, or it is not one to mask. PIANO_PM_IRQ_LOST: the
+ * distributor did not disable it, or a line it disabled is pending once too often: it would wake the loop for good, so the
+ * loop returns PIANO_WAKE_IRQ as it did before the mask. */
+static inline int
+piano_pm_irq_take(struct piano_pm_irq_mask *m, const struct piano_pm_irq_allow *a, uint32_t id,
+    bool (*mask)(uint32_t id, void *ctx), void *ctx)
+{
+	if (piano_pm_irq_wakes(a, id) || !piano_pm_irq_maskable(id)) {
+		return PIANO_PM_IRQ_WAKE;
+	}
+	if (piano_pm_irq_masked(m, id)) {
+		return ++m->again > PIANO_IRQ_AGAIN_MAX ? PIANO_PM_IRQ_LOST : PIANO_PM_IRQ_KEPT;
+	}
+	if (!mask(id, ctx)) {
+		return PIANO_PM_IRQ_LOST;
+	}
+	piano_pm_irq_record(m, id);
+	return PIANO_PM_IRQ_KEPT;
+}
+
+/* Before the parked CPUs are released: every line this suspend masked is enabled again, each once (ENABLE writes one
+ * GICD_ISENABLER word: WORD 0 is INTIDs 32..63, and answers whether its bits are set); the set is empty afterwards, whatever
+ * became of it. The number of INTIDs not enabled again (0: all of them were). */
+static inline uint32_t
+piano_pm_irq_restore(struct piano_pm_irq_mask *m, bool (*enable)(unsigned word, uint32_t bits, void *ctx), void *ctx)
+{
+	uint32_t lost = 0;
+	for (unsigned w = 0; w < PIANO_IRQ_WORDS; w++) {
+		const uint32_t bits = m->lines[w];
+		m->lines[w] = 0;
+		if (bits != 0 && !enable(w, bits, ctx)) {
+			lost += (uint32_t)__builtin_popcount(bits);
+		}
+	}
+	m->count = 0;
+	return lost;
+}
+
+/* The masked INTIDs in ascending order, at most MAX of them: how many there are altogether. (Before the restore.) */
+static inline uint32_t
+piano_pm_irq_list(const struct piano_pm_irq_mask *m, uint32_t *out, uint32_t max)
+{
+	uint32_t n = 0;
+	for (unsigned w = 0; w < PIANO_IRQ_WORDS && n < max; w++) {
+		for (uint32_t b = 0; b < 32 && n < max; b++) {
+			if ((m->lines[w] & (1u << b)) != 0) {
+				out[n++] = PIANO_INTID_SPI_FIRST + 32 * w + b;
+			}
+		}
+	}
+	return m->count;
+}
+
+/* The wake's line: "interrupt 112 masked for the sleep (1 line)", "interrupts 112, 261 and 778 masked for the sleep (3 lines)";
+ * with fewer named than there are, "... and 5 more". The includer declares snprintf (the kernel's misc_protos, the host's stdio). */
+static inline size_t
+piano_pm_irq_text(char *buf, size_t len, const uint32_t *ids, uint32_t named, uint32_t total)
+{
+	size_t n = 0;
+#define PIANO_PM_IRQ_PUT(...) do { \
+	if (n < len) { \
+		int k_ = snprintf(buf + n, len - n, __VA_ARGS__); \
+		if (k_ > 0) { \
+			n += (size_t)k_; \
+		} \
+	} \
+} while (0)
+	PIANO_PM_IRQ_PUT("%s %u", total == 1 ? "interrupt" : "interrupts", ids[0]);
+	for (uint32_t i = 1; i < named && i < total; i++) {
+		PIANO_PM_IRQ_PUT("%s %u", i + 1 == total ? " and" : ",", ids[i]);
+	}
+	if (named < total) {
+		PIANO_PM_IRQ_PUT(" and %u more", total - named);
+	}
+	PIANO_PM_IRQ_PUT(" masked for the sleep (%u line%s)", total, total == 1 ? "" : "s");
+#undef PIANO_PM_IRQ_PUT
+	return n < len ? n : len == 0 ? 0 : len - 1;
+}
+
 #endif /* PIANO_PM_POLICY_H */
