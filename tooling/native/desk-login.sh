@@ -4,8 +4,17 @@
 # password goes only to piano-input.py on stdin.
 #
 #   desk-login.sh [--console FILE] [--timeout SECS] [--secret FILE]
-#                 [--webcam-dir DIR] [--uid UID] [--now] [--state]
+#                 [--webcam-dir DIR] [--uid UID] [--device DEV] [--ssh 'CMD'] [--now] [--state]
 #
+# --device DEV   the HID port of the chosen tablet (piano-input.py --device: /dev/cu.* of its "piano input" interface);
+#                without it piano-input.py finds the one attached tablet.
+# --ssh 'CMD'    the caller's own ssh command to the chosen tablet, whitespace-separated words (no quoting): the remote
+#                read is appended as its last argument, as /tmp/tssh takes it. Default /tmp/tssh, the desk's helper for the
+#                default tablet. A script that selects a tablet (tooling/w49-ultimate-installer) passes both, so no serial
+#                or address lives here; its caller names the unit.
+# The password goes to piano-input.py on stdin only. piano-input's own stderr never joins this script's output (a refused
+# report names its keys), so a caller may log everything the script prints; DESK_LOGIN_INPUT_ERR=FILE keeps that stderr for
+# debugging.
 # One ssh read gives the session state: the console user (stat /dev/console), the lock flag of the console
 # session (ioreg IOConsoleUsers: "CGSSessionScreenIsLocked"=Yes, confirmed on the tablet 11-24 gpu-hz120-y12c2),
 # the Finder and SecurityAgent processes. Three states are acted on:
@@ -26,6 +35,7 @@ set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd -P); cd "$D"
 MAIN=$(git rev-parse --git-common-dir); MAIN=$(cd "$MAIN/.." && pwd -P)
 CONSOLE= TIMEOUT=600 SECRET=$MAIN/private/login.secret NOW=0 STATE_ONLY=0 LOGIN_UID=${DESK_LOGIN_UID:-501} WEBCAM_DIR=
+DEVICE= SSH_CMD= SSH_GIVEN=0
 while [ $# -gt 0 ]; do
   case $1 in
     --console) CONSOLE=$2; shift ;;
@@ -33,6 +43,8 @@ while [ $# -gt 0 ]; do
     --secret) SECRET=$2; shift ;;
     --webcam-dir) WEBCAM_DIR=$2; shift ;;
     --uid) LOGIN_UID=$2; shift ;;
+    --device) DEVICE=$2; shift ;;
+    --ssh) SSH_CMD=$2 SSH_GIVEN=1; shift ;;
     --now) NOW=1 ;;
     --state) STATE_ONLY=1 ;;
     *) echo 'desk-login: unknown argument' >&2; exit 2 ;;
@@ -41,20 +53,37 @@ while [ $# -gt 0 ]; do
 done
 case $LOGIN_UID in ''|*[!0-9]*|0*) echo 'desk-login: a positive target UID is required' >&2; exit 2;; esac
 case $TIMEOUT in ''|*[!0-9]*|0*) echo 'desk-login: a positive timeout is required' >&2; exit 2;; esac
+case $DEVICE in *[[:space:]]*) echo 'desk-login: --device takes one port path' >&2; exit 2;; esac
+# Words only: the command is split on whitespace, never evaluated. A quote, $, ` or \ would reach ssh literally: refused.
+# An empty --ssh never falls back to the desk's default transport: it names no tablet.
+if [ "$SSH_GIVEN" = 1 ]; then
+  if [ -z "$SSH_CMD" ]; then echo 'desk-login: --ssh takes the ssh command for the chosen tablet' >&2; exit 2; fi
+  if [[ $SSH_CMD == *[$'\'`$\\']* ]]; then
+    echo 'desk-login: --ssh takes whitespace-separated plain words (no quotes, $, ` or \)' >&2; exit 2
+  fi
+fi
 
 start=$(date +%s)
 left() { echo $(( TIMEOUT - ($(date +%s) - start) )); }
 since() { echo $(( $(date +%s) - start )); }
+# tmo SECS CMD...: CMD is killed after SECS (what the desk's /tmp/tmo.sh does; nothing outside this script to be missing).
+tmo() { /usr/bin/perl -e 'alarm shift; exec @ARGV' "$@"; }
+
+# The one remote read: the owner of the console, IOConsoleUsers and its lock flag, SecurityAgent, the Finder PIDs of the UID.
+PROBE="printf 'C=%s ' \"\$(/usr/bin/stat -f %u /dev/console)\"; r=\$(/usr/sbin/ioreg -n Root -d1 -w0); case \"\$r\" in *IOConsoleUsers*) printf 'U=1 ';; *) printf 'U=0 ';; esac; case \"\$r\" in *'\"CGSSessionScreenIsLocked\"=Yes'*) printf 'L=1 ';; *) printf 'L=0 ';; esac; printf 'S=%s ' \"\$(/usr/bin/pgrep -x SecurityAgent | /usr/bin/wc -l | /usr/bin/tr -d ' ')\"; printf 'F='; /usr/bin/pgrep -u $LOGIN_UID -x Finder | /usr/bin/tr '\n' ','; echo"
 
 # session_state: sets console_uid users locked agents finder_pids and state (desktop|locked|loginwindow|starting|other)
 session_state() {
-  local raw k v
+  local raw k v ssh
   if [ -n "${DESK_LOGIN_PROBE:-}" ]; then
     local probe
     read -r -a probe <<< "$DESK_LOGIN_PROBE"
     raw=$("${probe[@]}" "$LOGIN_UID" </dev/null) || return 1
+  elif [ -n "$SSH_CMD" ]; then
+    read -r -a ssh <<< "$SSH_CMD"
+    raw=$(tmo 12 "${ssh[@]}" "$PROBE" </dev/null 2>/dev/null) || return 1
   else
-    raw=$(/bin/bash /tmp/tmo.sh 12 /bin/bash /tmp/tssh "printf 'C=%s ' \"\$(/usr/bin/stat -f %u /dev/console)\"; r=\$(/usr/sbin/ioreg -n Root -d1 -w0); case \"\$r\" in *IOConsoleUsers*) printf 'U=1 ';; *) printf 'U=0 ';; esac; case \"\$r\" in *'\"CGSSessionScreenIsLocked\"=Yes'*) printf 'L=1 ';; *) printf 'L=0 ';; esac; printf 'S=%s ' \"\$(/usr/bin/pgrep -x SecurityAgent | /usr/bin/wc -l | /usr/bin/tr -d ' ')\"; printf 'F='; /usr/bin/pgrep -u $LOGIN_UID -x Finder | /usr/bin/tr '\n' ','; echo" </dev/null 2>/dev/null) || return 1
+    raw=$(tmo 12 /bin/bash /tmp/tssh "$PROBE" </dev/null 2>/dev/null) || return 1
   fi
   raw=${raw//$'\n'/ }
   local format='^C=[0-9]+ U=[01] L=[01] S=[0-9]+ F=([1-9][0-9]*(,[1-9][0-9]*)*,?)? *$'
@@ -87,6 +116,11 @@ case $secret_dir/ in "$D/private/"*|"$D/out/"*|"$MAIN/private/"*) ;; *)
   echo 'desk-login: secret is not under this repository’s private/ or out/' >&2; exit 2 ;; esac
 SECRET=$secret_dir/${SECRET##*/}
 read -r -a INPUT <<< "${DESK_LOGIN_INPUT:-python3 tooling/native/piano-input.py}"
+[ -z "$DEVICE" ] || INPUT+=(--device "$DEVICE")
+# piano-input's stderr can echo typed data (a refused report names its keys): it never joins this script's own diagnostics.
+INPUT_ERR=${DESK_LOGIN_INPUT_ERR:-/dev/null}
+input() { "${INPUT[@]}" "$@" 2>"$INPUT_ERR"; }
+key() { input key "$@" >/dev/null || { echo "desk-login: the HID port did not take key $1" >&2; exit 2; }; }
 for tool in imagesnap ffmpeg; do
   command -v "$tool" >/dev/null || { echo "desk-login: $tool is required" >&2; exit 2; }
 done
@@ -130,7 +164,7 @@ fresh_panel() {
     done
     rm -f -- "$tmp"; [ -s "$photo" ] || return 1
   else
-    /bin/bash /tmp/tmo.sh 8 imagesnap -q -w 1.5 -d 'HD Pro Webcam C920' "$photo" >/dev/null 2>&1 || return 1
+    tmo 8 imagesnap -q -w 1.5 -d 'HD Pro Webcam C920' "$photo" >/dev/null 2>&1 || return 1
   fi
   [ -s "$photo" ] && [ "$photo" -nt "$scratch/wake" ] || return 1
   proof=$(/bin/bash tooling/native/panel-lit.sh --grade "$photo") || return 1
@@ -191,7 +225,7 @@ for attempt in 1 2; do
   else
     [ "$state" = locked ] || { echo "desk-login: the session is no longer locked ($state)" >&2; exit 1; }
   fi
-  "${INPUT[@]}" key shift >/dev/null
+  key shift
   # 11-19: the daily v12 profile has auto-brightness with no RAM floor; at 0 lux the login window sits at 6 % (code 128), too
   # dark for the C920 lit check. Brightness-up keys are a normal user action and only raise the panel (DESK_LOGIN_BRIGHTEN=0 off).
   # 11-21 slider3: not "seq 1 N": macOS's BSD seq counts down, so "seq 1 0" is "1 0" and DESK_LOGIN_BRIGHTEN=0 sent two keys.
@@ -211,11 +245,11 @@ for attempt in 1 2; do
   done
   sleep 2
   [ "$(left)" -gt 0 ] || break
-  "${INPUT[@]}" key cmd+a >/dev/null
-  "${INPUT[@]}" key backspace >/dev/null
+  key cmd+a
+  key backspace
   echo "desk-login: fresh lit frame and HID field clear complete for attempt $attempt"
   typed=$(since)
-  if "${INPUT[@]}" type --stdin --enter < "$SECRET" >/dev/null; then
+  if input type --stdin --enter < "$SECRET" >/dev/null; then
     echo "desk-login: password and Return sent for attempt $attempt"
   else
     echo "desk-login: HID submission unconfirmed for attempt $attempt; checking desktop" >&2
