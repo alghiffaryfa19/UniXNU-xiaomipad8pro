@@ -279,16 +279,14 @@ login_snapshot() {
     sample=$(/usr/sbin/sysctl -n machdep.piano_dpu_idle_state) || {
         echo 'focus_probe=login-frames-unavailable'; return 1;
     }
-    frames= content=
+    frames=
     for field in $sample; do
         case "$field" in
             frames=*) frames=${field#frames=};;
-            content_frames=*) content=${field#content_frames=};;
         esac
     done
     case "$frames" in ''|*[!0-9]*) echo 'focus_probe=login-frames-invalid'; return 1;; esac
-    case "$content" in ''|*[!0-9]*) echo 'focus_probe=login-content-frames-invalid'; return 1;; esac
-    printf 'PIANO_LOGIN_SNAPSHOT\t%s\t%s\t%s\t%s\n' "$current" "$server" "$frames" "$content"
+    printf 'PIANO_LOGIN_SNAPSHOT\t%s\t%s\t%s\n' "$current" "$server" "$frames"
 }
 '''
 LOGIN_WINDOW_SHELL = LOGGED_OUT_SHELL + r'''
@@ -782,7 +780,7 @@ def read_login_secret(path):
 
 def parse_login_snapshot(lines):
     snapshots = [match.groups() for line in lines if (match := re.fullmatch(
-        r"PIANO_LOGIN_SNAPSHOT\t([1-9][0-9]*)\t([1-9][0-9]*)\t([0-9]+)\t([0-9]+)", line))]
+        r"PIANO_LOGIN_SNAPSHOT\t([1-9][0-9]*)\t([1-9][0-9]*)\t([0-9]+)", line))]
     return snapshots[0] if len(snapshots) == 1 else None
 
 
@@ -835,8 +833,7 @@ printf 'PIANO_LOGIN_FOCUS_PID\t%s\n' "$current"
     snapshot = parse_login_snapshot(lines)
     ax_unavailable = lines.count("ax_trusted=no") == 1 and lines.count("focus_probe=ax-not-trusted") == 1
     if (ax_unavailable and baseline and snapshot and pids[0] == baseline[0] and
-            snapshot[:2] == baseline[:2] and int(snapshot[2]) > int(baseline[2]) and
-            int(snapshot[3]) > int(baseline[3])):
+            snapshot[:2] == baseline[:2] and int(snapshot[2]) > int(baseline[2])):
         return pids[0]
     return None
 

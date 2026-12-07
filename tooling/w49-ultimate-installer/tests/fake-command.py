@@ -313,7 +313,7 @@ elif name == "ssh":
         if not state.get("login_window"):
             sys.exit(1)
         frames = state.get("login_frames", 100)
-        print("PIANO_LOGIN_SNAPSHOT", 166, 165, frames, frames, sep="\t")
+        print("PIANO_LOGIN_SNAPSHOT", 166, 165, frames, sep="\t")
     elif "pad-login-focus" in command:
         assert sys.stdin.buffer.read() == b"fake-test-secret\n"
         session, mode, pid = shlex.split(command)[-3:]
@@ -326,7 +326,7 @@ elif name == "ssh":
         else:
             print("ax_trusted=no\nfocus_probe=ax-not-trusted")
         frames = state.get("login_frames", 100)
-        print("PIANO_LOGIN_SNAPSHOT", 166, 165, frames, frames, sep="\t")
+        print("PIANO_LOGIN_SNAPSHOT", 166, 165, frames, sep="\t")
         print("PIANO_LOGIN_FOCUS_PID\t166")
     elif "pad-login-ready" in command:
         assert shlex.split(command)[-1] == boot_session()

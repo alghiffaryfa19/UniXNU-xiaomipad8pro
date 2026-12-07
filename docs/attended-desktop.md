@@ -297,10 +297,11 @@ checks. Host tests covered the transaction at the time, with native login-window
 The w49 installer's HID login (12-07) retains that native AX proof when the helper is Accessibility-trusted. An ad-hoc
 root helper entered through `launchctl bsexec` does not inherit such a TCC grant: the bootstrap switch alone cannot prove
 the selected account or secure field. For the explicit `ax_trusted=no` result only, the installer uses a narrower live
-login-window proof instead: it samples the DPU content/frame counters before Shift, then requires the same boot session,
-root console owner, `loginwindow` PID and `WindowServer` PID with both counters strictly advanced. It repeats those checks
-immediately before the secret. Static frames, changed processes or console ownership, a missing helper, and every explicit
-AX account/focus refusal withhold the password. This fallback does not claim to identify the selected account or AX field;
+login-window proof instead: it samples the DPU presented-frame counter before Shift, then requires the same boot session,
+root console owner, `loginwindow` PID and `WindowServer` PID with that counter strictly advanced. (`content_frames` may stay
+fixed at the login window and is not a progress signal.) It repeats those checks immediately before the secret. Static
+frames, changed processes or console ownership, a missing helper, and every explicit AX account/focus refusal withhold the
+password. This fallback does not claim to identify the selected account or AX field;
 final success still requires console UID 501 and a matching Finder. The non-secret proof lines are retained in `agents.log`.
 
 From the Mac:

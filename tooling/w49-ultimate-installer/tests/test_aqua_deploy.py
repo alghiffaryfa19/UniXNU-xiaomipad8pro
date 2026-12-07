@@ -113,7 +113,7 @@ else echo "The domain/default pair of ($2, autoLoginUser) does not exist" >&2; e
 case "$2" in
 kern.boottime) echo "{{ sec = $(( $(/bin/date +%s) - ${{START_UPTIME:-60}} - $(cat "$TABLET/time") )), usec = 0 }}";;
 kern.bootsessionuuid) echo "${{FIXTURE_BOOT_SESSION:-{BOOT.session}}}";;
-machdep.piano_dpu_idle_state) echo "content_frames=${{STATIC_FRAMES:-$(cat "$TABLET/time")}} frames=${{STATIC_FRAMES:-$(cat "$TABLET/time")}}";;
+machdep.piano_dpu_idle_state) echo "content_frames=9 frames=${{STATIC_FRAMES:-$(cat "$TABLET/time")}}";;
 *) exit 1;;
 esac
 ''')
@@ -381,7 +381,7 @@ exit 3
         self.assertEqual(send.call_args_list[-1].kwargs["input"], b"fixture-password\n")
         proof_log = (self.run / "agents.log").read_text()
         self.assertIn("ax_trusted=no", proof_log)
-        self.assertIn("PIANO_LOGIN_SNAPSHOT\t166\t166\t6\t6", proof_log)
+        self.assertIn("PIANO_LOGIN_SNAPSHOT\t166\t166\t6", proof_log)
         self.assertNotIn("fixture-password", proof_log)
 
     def test_keyboard_ax_denial_withholds_secret_when_frames_do_not_advance(self):
