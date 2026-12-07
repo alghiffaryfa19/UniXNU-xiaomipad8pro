@@ -60,12 +60,30 @@ echo '1. fixtures'
 echo '  ok    verdict: self-echo ignored (K23 fixed), real refusal FAILs, benign PASSes, failed capture CHECKs'
 
 echo '2. live store smoke (this host)'
-logshow() { timeout 300 /usr/bin/log show --last boot --style compact --predicate "$1" 2>/dev/null | sed -n '1,200p'; }
+# log(1) over the store of a long-lived host can take minutes: each scan is capped at 300 s. The cap is a background job and a
+# watchdog, not timeout(1): macOS 27 ships that, the macOS 26 CI image has neither it nor GNU coreutils, and there the bare
+# `timeout 300 log ...` ended this script at exit 127 without a word (CI run 47739358377). log(1)'s own stderr is kept and shown
+# when a scan fails.
+logshow() {
+  local scan rc=0 watchdog
+  /usr/bin/log show --last boot --style compact --predicate "$1" > "$fx/s-raw" 2> "$fx/s-err" &
+  scan=$!
+  # The watchdog stops by itself once the scan is gone (a killed job would make bash print a "Terminated" notice).
+  ( for ((t = 0; t < 600; t++)); do sleep 0.5; kill -0 "$scan" 2>/dev/null || exit; done; kill "$scan" 2>/dev/null ) &
+  watchdog=$!
+  wait "$scan" || rc=$?
+  wait "$watchdog" 2>/dev/null || true
+  sed -n '1,200p' "$fx/s-raw"
+  return "$rc"
+}
 P_OLD='eventMessage CONTAINS "mapped file is not" OR eventMessage CONTAINS "PianoTablet.prefPane"'
 P_FIX="(eventMessage CONTAINS \"mapped file is not\" OR eventMessage CONTAINS \"PianoTablet.prefPane\") AND process != \"log\""
-logshow "$P_OLD" > "$fx/s-old"; grep -q '^Timestamp' "$fx/s-old" || fail 'the old predicate returned no log-show header'
+rc=0; logshow "$P_OLD" > "$fx/s-old" || rc=$?
+[ "$rc" = 0 ] || { cat "$fx/s-err" >&2; fail "log show --last boot failed (the old predicate): exit $rc"; }
+grep -q '^Timestamp' "$fx/s-old" || fail 'the old predicate returned no log-show header'
 grep -q -E '(^|[[:space:]])log\[[0-9]+:[0-9a-f]+\][[:space:]].*log run noninteractively' "$fx/s-old" || fail 'the old predicate did not surface log(1) self-echo on this host (artefact not reproduced live)'
-logshow "$P_FIX" > "$fx/s-fix"; grep -q '^Timestamp' "$fx/s-fix" || fail 'the fixed predicate returned no log-show header'
+rc=0; logshow "$P_FIX" > "$fx/s-fix" || rc=$?
+[ "$rc" = 0 ] || { cat "$fx/s-err" >&2; fail "log show --last boot failed (the fixed predicate): exit $rc"; }
 grep -q -E '(^|[[:space:]])log\[[0-9]+:[0-9a-f]+\][[:space:]]' "$fx/s-fix" && fail 'the fixed predicate still returned a log(1) line'
 verdict "$fx/s-fix" > "$fx/s-verdict"
 [ "$(cat "$fx/s-verdict")" = PASS ] || fail "the fixed verdict on this host's own store must PASS (got $(cat "$fx/s-verdict"))"
