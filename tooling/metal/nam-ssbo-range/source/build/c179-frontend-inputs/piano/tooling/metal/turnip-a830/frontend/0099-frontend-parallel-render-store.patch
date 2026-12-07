@@ -1,0 +1,171 @@
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -3284,6 +3284,7 @@
+ @property(atomic) BOOL committed,failedLocally;
+ @property(atomic) uint64_t queueSlot;
+ @property(nonatomic,strong) dispatch_group_t submissionGate;
++@property(nonatomic) BOOL parallelEncoderActive;
+ @property(atomic) BOOL submitted;   // the runtime has been given the commit (the encoding thread's half of it, -submit)
+ @property(nonatomic) uint64_t committedUs;
+ @property(nonatomic) uint32_t commitIndex;
+@@ -3512,6 +3513,14 @@
+ };
+ static thread_local bool tOnEncodeThread;
+ static thread_local EncodeBatch *tBatch;
++using ParallelRecording=std::vector<std::function<void()>>;
++static thread_local ParallelRecording *tParallelRecording;
++class RecordParallelCalls {
++ ParallelRecording *previous;
++public:
++ explicit RecordParallelCalls(ParallelRecording &recording):previous(tParallelRecording){tParallelRecording=&recording;}
++ ~RecordParallelCalls(){tParallelRecording=previous;}
++};
+ // In the render server (backboardd), and in any process while /private/var/ngpu/debug/encode-priority exists when it starts, the
+ // thread runs round-robin at a fixed priority (the file's number; 54, CoreAnimation's frame-info and completion threads', without
+ // one) instead of the user-interactive QoS, which backboardd clamps to 37-46: below every app's and SpringBoard's main thread (47),
+@@ -3570,6 +3579,7 @@
+ }
+ // A closure takes what it uses by value (C arrays as std::array) or strongly (the objects whose handles it passes), as the call made it.
+ template<class F> static void encodeLater(F &&work) {
++ if(tParallelRecording){tParallelRecording->emplace_back(std::forward<F>(work));return;}
+  if(!gEncodeThread || onEncodeQueue()){work();return;}
+  if(!tBatch) {
+   EncodeThread &t=encodeThread();
+@@ -4437,6 +4447,105 @@
+ }
+ - (void)updateFence:(id<MTLFence>)fence afterStages:(MTLRenderStages)stages {[self fence:fence stages:stages update:true];}
+ - (void)waitForFence:(id<MTLFence>)fence beforeStages:(MTLRenderStages)stages {[self fence:fence stages:stages update:false];}
++@end
++
++extern "C" bool nmb_render_next_parallel_child(NmbEncoder *);
++
++// Child callers capture their encoder's actions while the parent maintains the
++// shared Objective-C bookkeeping. Lower the recordings in creation order into
++// one pass so attachment contents and final resolves span every child.
++@interface NBParallelRenderEncoder : NBObject
++@property(nonatomic,strong) NBRenderEncoder *root;
++@property(nonatomic,strong) NSMutableArray *children;
++@property(nonatomic) BOOL ended;
++@end
++@interface NBParallelChild : NSProxy {
++@public
++ ParallelRecording recording;
++ BOOL ended;
++}
++@property(nonatomic,weak) NBParallelRenderEncoder *parent;
++@property(nonatomic,strong) NBRenderEncoder *target;
++@end
++@implementation NBParallelChild
++- (BOOL)conformsToProtocol:(Protocol *)protocol {return [_target conformsToProtocol:protocol];}
++- (BOOL)respondsToSelector:(SEL)selector {return selector==@selector(endEncoding) || [_target respondsToSelector:selector];}
++- (NSMethodSignature *)methodSignatureForSelector:(SEL)selector {return [_target methodSignatureForSelector:selector];}
++- (void)forwardInvocation:(NSInvocation *)invocation {
++ NBParallelRenderEncoder *parent=_parent;
++ @synchronized(parent) {
++  if(!parent || ended || parent.ended){[_target.commandBuffer refuse:@"parallel render child is closed"];answerMissing(self,invocation);return;}
++  RecordParallelCalls capture(recording);
++  [invocation invokeWithTarget:_target];
++ }
++}
++- (void)endEncoding {
++ NBParallelRenderEncoder *parent=_parent;
++ @synchronized(parent) {
++  if(!parent || ended || parent.ended){[_target.commandBuffer refuse:@"parallel render child endEncoding twice"];return;}
++  RecordParallelCalls capture(recording);
++  [_target recordEncoderInfo];
++  ended=YES;
++ }
++}
++@end
++
++@implementation NBParallelRenderEncoder
++- (id<MTLRenderCommandEncoder>)renderCommandEncoder {
++ @synchronized(self) {
++  if(_ended)return nil;
++  NBParallelChild *child=[NBParallelChild alloc];
++  child.parent=self;
++  child.target=[NBRenderEncoder new];
++  child.target.commandBuffer=_root.commandBuffer;
++  [_children addObject:child];
++  return (id<MTLRenderCommandEncoder>)child;
++ }
++}
++- (void)setColorStoreAction:(MTLStoreAction)action atIndex:(NSUInteger)index {
++ @synchronized(self){if(!_ended)[_root setColorStoreAction:action atIndex:index];}
++}
++- (void)setDepthStoreAction:(MTLStoreAction)action {
++ @synchronized(self){if(!_ended)[_root setDepthStoreAction:action];}
++}
++- (void)setStencilStoreAction:(MTLStoreAction)action {
++ @synchronized(self){if(!_ended)[_root setStencilStoreAction:action];}
++}
++- (void)setColorStoreActionOptions:(MTLStoreActionOptions)options atIndex:(NSUInteger)index {
++ @synchronized(self){if(!_ended)[_root setColorStoreActionOptions:options atIndex:index];}
++}
++- (void)setDepthStoreActionOptions:(MTLStoreActionOptions)options {
++ @synchronized(self){if(!_ended)[_root setDepthStoreActionOptions:options];}
++}
++- (void)setStencilStoreActionOptions:(MTLStoreActionOptions)options {
++ @synchronized(self){if(!_ended)[_root setStencilStoreActionOptions:options];}
++}
++- (void)pushDebugGroup:(NSString *)name {@synchronized(self){if(!_ended)[_root pushDebugGroup:name];}}
++- (void)popDebugGroup {@synchronized(self){if(!_ended)[_root popDebugGroup];}}
++- (void)insertDebugSignpost:(NSString *)name {@synchronized(self){if(!_ended)[_root insertDebugSignpost:name];}}
++- (void)endEncoding {
++ @synchronized(self) {
++  if(_ended){[_root.commandBuffer refuse:@"parallel render endEncoding twice"];return;}
++  _ended=YES;
++  NBRenderEncoder *root=_root;
++  NSArray<NBParallelChild *> *children=[_children copy];
++  for(NBParallelChild *child in children)
++   if(!child->ended)[root.commandBuffer refuse:@"parallel render child must end before its parent"];
++  [_children removeAllObjects];
++  root.label=self.label;
++  ENCODE(bool first=true;
++         for(NBParallelChild *child in children) {
++          if(!first && ![root check:nmb_render_next_parallel_child(root.handle) what:"parallel render child"])break;
++          first=false;
++          child.target.handle=root.handle;
++          for(auto &call:child->recording)call();
++          child.target.handle=nullptr;
++          child->recording.clear();
++         });
++  [root endEncoding];
++  root.commandBuffer.parallelEncoderActive=NO;
++ }
++}
+ @end
+ 
+ extern "C" bool nmb_blit_sync_resource(NmbEncoder *,NmbBuffer *,NmbTexture *);
+@@ -4859,6 +4968,7 @@
+ // nil it called address 0 (i568: WidgetRenderer_Default crashed eight launches running, then hit its open cap and lost the device).
+ - (id)encoder:(NBEncoder *)encoder make:(NmbEncoder *(^)(void))make what:(NSString *)what {
+  if(self.committed){[self refuse:[what stringByAppendingString:@" after commit"]];return nil;}
++ if(self.parallelEncoderActive){[self refuse:@"another encoder is open during a parallel render pass"];return nil;}
+  encoder.commandBuffer=self;
+  make=[make copy];   // the caller's block literal is on its stack; the encoding thread calls it later
+  ENCODE(NmbEncoder *handle=make();
+@@ -4905,6 +5015,15 @@
+ - (id<MTLBlitCommandEncoder>)blitCommandEncoderWithDescriptor:(MTLBlitPassDescriptor *)d {
+  noteSampleBuffers(d.sampleBufferAttachments,"blit pass");
+  return [self blitCommandEncoder];
++}
++- (id<MTLParallelRenderCommandEncoder>)parallelRenderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)descriptor {
++ NBRenderEncoder *root=(NBRenderEncoder *)[self renderCommandEncoderWithDescriptor:descriptor];
++ if(!root)return nil;
++ NBParallelRenderEncoder *parallel=[NBParallelRenderEncoder new];
++ parallel.root=root;
++ parallel.children=[NSMutableArray array];
++ self.parallelEncoderActive=YES;
++ return (id<MTLParallelRenderCommandEncoder>)parallel;
+ }
+ - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)d {
+  NmbRenderPassDescriptor pass={};
+@@ -7230,6 +7349,7 @@
+    {"NBComputePipeline","MTLComputePipelineState"},{"NBRenderPipeline","MTLRenderPipelineState"},{"NBSampler","MTLSamplerState"},
+    {"NBDepthStencil","MTLDepthStencilState"},{"NBEvent","MTLEvent"},{"NBSharedEvent","MTLSharedEvent"},{"NBFence","MTLFence"},
+    {"NBQueue","MTLCommandQueue"},{"NBCommandBuffer","MTLCommandBuffer"},{"NBEncoder","MTLCommandEncoder"},
++   {"NBParallelRenderEncoder","MTLParallelRenderCommandEncoder"},{"NBParallelChild","MTLRenderCommandEncoder"},
+    {"NBComputeEncoder","MTLComputeCommandEncoder"},{"NBRenderEncoder","MTLRenderCommandEncoder"},{"NBBlitEncoder","MTLBlitCommandEncoder"},
+    {"NBHeap","MTLHeap"},{"NBBinaryArchive","MTLBinaryArchive"},{"NBArgumentEncoder","MTLArgumentEncoder"},
+    {"NBArgument","MTLBinding"},{"NBReflectedBuffer","MTLBufferBinding"},

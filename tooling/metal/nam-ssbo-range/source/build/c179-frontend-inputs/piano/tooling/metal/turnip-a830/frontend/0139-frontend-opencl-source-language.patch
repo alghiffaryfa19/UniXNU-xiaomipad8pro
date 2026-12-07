@@ -1,0 +1,94 @@
+--- NativeBridgeMetalFrontend.mm
++++ NativeBridgeMetalFrontend.mm
+@@ -1178,8 +1178,23 @@
+ // pipeline's tessellation state and vertex inputs (what an app's tessellation asks of the bridge).
+ static const bool gDumpTessellation=getenv("NATIVE_METAL_DUMP_TESS")!=nullptr;
+ static void dumpText(NSString *text) {NSData *bytes=[text dataUsingEncoding:NSUTF8StringEncoding];(void)!write(2,bytes.bytes,bytes.length);}
++struct NBCompileDependency {
++ NmbDynamicLibrary *handle;
++ NSData *air;
++};
++static NSData *compileDependencyAIR(id library) {
++ SEL selector=sel_registerName("airData");
++ if(![library respondsToSelector:selector])return nil;
++ id air=((id (*)(id,SEL))objc_msgSend)(library,selector);
++ if([air isKindOfClass:[NSData class]])return air;
++ if(![air isKindOfClass:object_getClass(dispatch_data_empty)])return nil;
++ if(dispatch_data_get_size((dispatch_data_t)air)>UINT32_MAX)return nil;
++ const void *bytes=nullptr;size_t size=0;
++ __attribute__((objc_precise_lifetime)) dispatch_data_t mapped=dispatch_data_create_map((dispatch_data_t)air,&bytes,&size);
++ return mapped?[NSData dataWithBytes:bytes length:size]:nil;
++}
+ static NSData *compileMetalSource(NSString *source,NSString *arguments,bool dynamic,
+-                                  const std::vector<NmbDynamicLibrary *> &libraries,NSString **warnings,NSString **failure) {
++                                  const std::vector<NBCompileDependency> &libraries,NSString **warnings,NSString **failure) {
+  if(gDumpTessellation && [source containsString:@"[[patch"])
+   dumpText([NSString stringWithFormat:@"\n=== native-metal tessellation source (options %@) ===\n%@\n=== end ===\n",arguments,source]);
+  NSData *text=[source dataUsingEncoding:NSUTF8StringEncoding];
+@@ -1201,8 +1216,9 @@
+  struct Dependency {const uint8_t *bytes;uint32_t size;};
+  std::vector<Dependency> dependencies;
+  uint64_t libraryBytes=0;
+- for(NmbDynamicLibrary *library:libraries) {
+-  size_t size=0;const uint8_t *bytes=nmb_dynamic_library_air(library,&size);
++ for(const NBCompileDependency &library:libraries) {
++  size_t size=library.air.length;
++  const uint8_t *bytes=library.handle?nmb_dynamic_library_air(library.handle,&size):(const uint8_t *)library.air.bytes;
+   if(!bytes){*failure=@(nmb_last_error());return nil;}
+   if(size>UINT32_MAX || (libraryBytes+=sizeof(uint32_t)+size)>UINT32_MAX) {
+    *failure=@"dynamic libraries exceed the compiler request format";return nil;
+@@ -1232,10 +1248,17 @@
+  return [NSString stringWithFormat:@"\"%@\"",escaped];
+ }
+ static NSString *compileArguments(MTLCompileOptions *options) {
+- NSMutableArray<NSString *> *arguments=[NSMutableArray arrayWithObjects:@"--driver-mode=metal",@"-x",@"metal",nil];
+- const NSUInteger version=options && options.languageVersion?(NSUInteger)options.languageVersion:(NSUInteger)MTLLanguageVersion3_1;
+- const unsigned major=(unsigned)(version>>16),minor=(unsigned)(version&0xffff);
+- [arguments addObject:[NSString stringWithFormat:major>=3?@"-std=metal%u.%u":@"-std=ios-metal%u.%u",major,minor]];
++ SEL sourceLanguage=sel_registerName("sourceLanguage");
++ const bool openCL=[options respondsToSelector:sourceLanguage] &&
++  ((unsigned char (*)(id,SEL))objc_msgSend)(options,sourceLanguage)!=0;
++ NSMutableArray<NSString *> *arguments=[NSMutableArray arrayWithObjects:
++  openCL?@"--driver-mode=openclc":@"--driver-mode=metal",@"-x",openCL?@"cl":@"metal",nil];
++ // languageVersion is an MSL version. OpenCL's standard comes from the driver's additional arguments or the compiler default.
++ if(!openCL) {
++  const NSUInteger version=options && options.languageVersion?(NSUInteger)options.languageVersion:(NSUInteger)MTLLanguageVersion3_1;
++  const unsigned major=(unsigned)(version>>16),minor=(unsigned)(version&0xffff);
++  [arguments addObject:[NSString stringWithFormat:major>=3?@"-std=metal%u.%u":@"-std=ios-metal%u.%u",major,minor]];
++ }
+  const BOOL fast=options?((BOOL (*)(id,SEL))objc_msgSend)(options,sel_registerName("fastMathEnabled")):YES;
+  [arguments addObject:fast?@"-ffast-math":@"-fno-fast-math"];
+  if(options.libraryType==MTLLibraryTypeDynamic) {
+@@ -8962,9 +8985,30 @@
+  // Keep the Objective-C objects alive while their AIR bytes and bridge handles are borrowed.
+  __attribute__((objc_precise_lifetime)) NSArray *dependencies=options.libraries;
+  std::vector<NmbDynamicLibrary *> handles;
+- if(!preloadedHandles(dependencies,handles)){if(error)*error=nbError(@"foreign compile-options library");return nil;}
++ std::vector<std::unique_ptr<NmbDynamicLibrary,decltype(&nmb_dynamic_library_release)>> converted;
++ std::vector<NBCompileDependency> compilerLibraries;
++ for(id dependency:dependencies) {
++  NmbDynamicLibrary *handle=nullptr;
++  if([dependency isKindOfClass:[NBDynamicLibrary class]]) {
++   handle=[(NBDynamicLibrary *)dependency handle];
++  } else if([dependency isKindOfClass:[NBLibrary class]]) {
++   handle=nmb_dynamic_library_new(gDevice,[(NBLibrary *)dependency handle]);
++   if(!handle){if(error)*error=nbError(lastError());return nil;}
++   converted.emplace_back(handle,nmb_dynamic_library_release);
++  } else {
++   // Apple's dynamic library exposes compiler AIR independently of this device's runtime handles.
++   NSData *air=compileDependencyAIR(dependency);
++   if(!air.length){if(error)*error=nbError(@"compile-options library has no AIR data");return nil;}
++   compilerLibraries.push_back({nullptr,air});
++   continue;
++  }
++  if(!handle){if(error)*error=nbError(@"compile-options library has no handle");return nil;}
++  if(std::find(handles.begin(),handles.end(),handle)!=handles.end())continue;
++  handles.push_back(handle);
++  compilerLibraries.push_back({handle,nil});
++ }
+  NSString *warnings=nil,*failure=nil;
+- NSData *metallib=compileMetalSource(source,compileArguments(options),dynamic,handles,&warnings,&failure);
++ NSData *metallib=compileMetalSource(source,compileArguments(options),dynamic,compilerLibraries,&warnings,&failure);
+  if(!metallib) {
+   NBLOG(@"native-metal: newLibraryWithSource: %@ | compiler %s",[failure substringToIndex:MIN(failure.length,(NSUInteger)300)],gCompilerLoaded);
+   if(error)*error=[NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorCompileFailure userInfo:@{NSLocalizedDescriptionKey:failure}];

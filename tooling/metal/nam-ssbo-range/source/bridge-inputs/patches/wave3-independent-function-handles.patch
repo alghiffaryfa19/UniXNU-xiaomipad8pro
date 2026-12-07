@@ -1,0 +1,475 @@
+diff --git a/crates/metal2vulkan-runtime/src/function_table.rs b/crates/metal2vulkan-runtime/src/function_table.rs
+--- a/crates/metal2vulkan-runtime/src/function_table.rs
++++ b/crates/metal2vulkan-runtime/src/function_table.rs
+@@ -19,6 +19,9 @@
+ //!   bound to a dispatch is read by that dispatch's numbering; Apple calls tables and handles
+ //!   specific to their pipeline (WWDC21 "Discover compilation workflows in Metal"), and Metal's own
+ //!   numbering there differs (it counts private functions first), so nothing defines that run.
++//! - **Device handles.** A pipeline-independent binary function has a device handle
++//!   before any pipeline is made. Its table word is shared across pipelines that link
++//!   the same binary function and remains valid when a table is rebound.
+ //! - **Metal's answers.** A table is a `Shared`, tracked resource (options 512) outside any heap,
+ //!   with `allocatedSize` 256 bytes and 8 per entry, whole 16-KiB pages past 16 KiB; its
+ //!   purgeable state is always non-volatile; its resource ID is the lowest free one of a space of
+@@ -52,7 +55,7 @@
+ use super::address::AddressPlacement;
+ use super::buffer::{Buffer, Modes};
+ use super::device::lock;
+-use super::error::{internal, invalid, nil, Error, Problem, RuntimeGap};
++use super::error::{Error, Problem, RuntimeGap, internal, invalid, nil};
+ use super::library::Function;
+ use super::memory::MemoryClass;
+ use super::pipeline::{ComputePipelineState, GraphicsState, RenderPipelineState, RenderStateKind};
+@@ -63,7 +66,8 @@
+ };
+ use metal2vulkan::bind::{ArgumentFunctionTable, FunctionTableSnapshot, FunctionTableWords};
+ use metal2vulkan::error::{Feature, Unsupported};
+-use metal2vulkan::metal::RenderStages;
++use metal2vulkan::metal::{FunctionOptions, RenderStages};
++use metal2vulkan::pipeline::FunctionHandle as FunctionWord;
+ use metal2vulkan::pipeline::{LinkedFunction, LinkedFunctions, Stage};
+ use std::sync::{Arc, Mutex};
+ 
+@@ -138,13 +142,40 @@
+     },
+ }
+ 
+-/// `MTLFunctionHandle`: a function a pipeline state can place in its tables. Two handles are
+-/// equal when one state gave both for one function, as Metal gives that state's one object.
++/// `MTLFunctionHandle`: a callable function a pipeline can place in its
++/// tables. A pipeline-independent handle keeps its link identity until bound
++/// to a particular table.
+ #[derive(Clone)]
+ pub struct FunctionHandle {
+-    state: Maker,
+-    handle: metal2vulkan::pipeline::FunctionHandle,
++    origin: HandleOrigin,
+     name: String,
++}
++
++#[derive(Clone)]
++enum HandleOrigin {
++    Pipeline(Maker, FunctionWord),
++    Device(Device, FunctionWord),
++}
++
++impl Device {
++    /// `functionHandleWithFunction:` for functions compiled with both binary and
++    /// pipeline-independent options. Refuses functions of another device.
++    pub fn function_handle(&self, function: &Function) -> Result<Option<FunctionHandle>, Error> {
++        if !self.same(function.device()) {
++            return Err(invalid("function_handle", Problem::ForeignObject));
++        }
++        let needed = FunctionOptions::COMPILE_TO_BINARY | FunctionOptions::PIPELINE_INDEPENDENT;
++        if !function.options().contains(needed) {
++            return Ok(None);
++        }
++        Ok(function
++            .linked_function()
++            .independent_handle()
++            .map(|word| FunctionHandle {
++                origin: HandleOrigin::Device(self.clone(), word),
++                name: function.name().to_owned(),
++            }))
++    }
+ }
+ 
+ /// The pipeline state that gives a handle or makes a table, and which of its functions' linked
+@@ -199,8 +230,11 @@
+             .linked_functions()
+             .and_then(|linked| linked.function_handle(&function.linked_function()));
+         Ok(handle.map(|handle| FunctionHandle {
+-            state: self,
+-            handle,
++            origin: if handle.is_shared() {
++                HandleOrigin::Device(self.device().clone(), handle)
++            } else {
++                HandleOrigin::Pipeline(self, handle)
++            },
+             name: function.name().to_owned(),
+         }))
+     }
+@@ -223,23 +257,27 @@
+     /// [`handle_at_position_of`](Self::handle_at_position_of)'s. `None` where Metal's answer
+     /// was not measured: Metal numbers the added functions past the others
+     /// (`metal_numbering`), so where this state links only private functions, its last is one.
+-    fn entry_of(
+-        &self,
+-        handle: &FunctionHandle,
+-    ) -> Option<Option<metal2vulkan::pipeline::FunctionHandle>> {
+-        if !handle.state.is(self) {
+-            return self.handle_at_position_of(handle);
+-        }
++    fn entry_of(&self, handle: &FunctionHandle) -> Option<Option<FunctionWord>> {
++        let word = match &handle.origin {
++            HandleOrigin::Pipeline(state, word) if state.is(self) => *word,
++            HandleOrigin::Pipeline(state, word) => return self.handle_at_position_of(state, *word),
++            HandleOrigin::Device(device, function) => {
++                if !device.same(self.device()) {
++                    return None;
++                }
++                return Some(Some(*function));
++            }
++        };
+         let unsupported = self.added_unsupported();
+         let Some(linked) = self.linked_functions().filter(|_| unsupported > 0) else {
+-            return Some(Some(handle.handle));
++            return Some(Some(word));
+         };
+         let binary = &linked.binary_functions;
+         let added_without_flag = binary[binary.len().saturating_sub(unsupported)..]
+             .iter()
+-            .any(|f| linked.function_handle(f) == Some(handle.handle));
++            .any(|f| linked.function_handle(f) == Some(word));
+         if !added_without_flag {
+-            return Some(Some(handle.handle));
++            return Some(Some(word));
+         }
+         let (private, callable) = metal_numbering(linked, unsupported)?;
+         if callable.is_empty() && private > 0 {
+@@ -264,9 +302,10 @@
+     /// position past the others calls its last other one.
+     fn handle_at_position_of(
+         &self,
+-        handle: &FunctionHandle,
+-    ) -> Option<Option<metal2vulkan::pipeline::FunctionHandle>> {
+-        let measured = match (self, &handle.state) {
++        state: &Maker,
++        word: FunctionWord,
++    ) -> Option<Option<FunctionWord>> {
++        let measured = match (self, state) {
+             (Maker::Compute(own), Maker::Compute(other)) => !own.is_tile() && !other.is_tile(),
+             (Maker::Render(_, own), Maker::Render(_, other)) => {
+                 own == other && matches!(own, Stage::Vertex | Stage::Fragment)
+@@ -276,10 +315,10 @@
+         if !measured {
+             return None;
+         }
+-        let (other_private, other_callable) = metal_numbering(handle.state.linked_functions()?, 0)?;
++        let (other_private, other_callable) = metal_numbering(state.linked_functions()?, 0)?;
+         let (own_private, own_callable) =
+             metal_numbering(self.linked_functions()?, self.added_unsupported())?;
+-        let at = other_callable.iter().position(|h| *h == handle.handle)?;
++        let at = other_callable.iter().position(|h| *h == word)?;
+         let position = other_private + at;
+         let index = position.checked_sub(own_private)?;
+         if own_callable.is_empty() && own_private > 0 {
+@@ -396,16 +435,22 @@
+ 
+ impl std::fmt::Debug for FunctionHandle {
+     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+-        f.debug_struct("FunctionHandle")
+-            .field("name", &self.name)
+-            .field("word", &self.handle.word())
+-            .finish()
++        let mut debug = f.debug_struct("FunctionHandle");
++        debug.field("name", &self.name);
++        if let HandleOrigin::Pipeline(_, word) = &self.origin {
++            debug.field("word", &word.word());
++        }
++        debug.finish()
+     }
+ }
+ 
+ impl PartialEq for FunctionHandle {
+     fn eq(&self, other: &FunctionHandle) -> bool {
+-        self.state.is(&other.state) && self.handle == other.handle
++        match (&self.origin, &other.origin) {
++            (HandleOrigin::Pipeline(a, x), HandleOrigin::Pipeline(b, y)) => a.is(b) && x == y,
++            (HandleOrigin::Device(a, x), HandleOrigin::Device(b, y)) => a.same(b) && x == y,
++            _ => false,
++        }
+     }
+ }
+ 
+@@ -419,7 +464,10 @@
+ 
+     /// `device`.
+     pub fn device(&self) -> &Device {
+-        self.state.device()
++        match &self.origin {
++            HandleOrigin::Pipeline(state, _) => state.device(),
++            HandleOrigin::Device(device, _) => device,
++        }
+     }
+ }
+ 
+diff --git a/crates/metal2vulkan-runtime/src/library.rs b/crates/metal2vulkan-runtime/src/library.rs
+--- a/crates/metal2vulkan-runtime/src/library.rs
++++ b/crates/metal2vulkan-runtime/src/library.rs
+@@ -11,12 +11,13 @@
+ //! compiled to a binary is what Metal takes in a stage's `binaryFunctions` and adds to a made
+ //! pipeline state.
+ 
+-use super::device::device_error;
+-use super::error::{invalid, Problem, RuntimeGap};
+ use super::Device;
+ use super::Error;
++use super::device::device_error;
++use super::error::{Problem, RuntimeGap, invalid};
+ use crate::derived::{Derived, DerivedMap};
+-use crate::resource_ids::{function_name, FunctionHolds, LibraryHolds};
++use crate::resource_ids::{FunctionHolds, LibraryHolds, function_name};
++use metal2vulkan::Budget;
+ use metal2vulkan::bind::ArgumentBufferLayout;
+ use metal2vulkan::library::{FunctionConstantValues, LibraryType};
+ use metal2vulkan::metal::{FunctionOptions, FunctionType, PatchType};
+@@ -24,7 +25,6 @@
+ use metal2vulkan::reflection::{
+     Attribute, FunctionConstant, FunctionProperties, FunctionReflection,
+ };
+-use metal2vulkan::Budget;
+ use std::collections::BTreeMap;
+ use std::sync::{Arc, Mutex};
+ 
+@@ -475,10 +475,14 @@
+     ///
+     /// [`LinkedFunctions`]: metal2vulkan::pipeline::LinkedFunctions
+     pub fn linked_function(&self) -> LinkedFunction {
+-        LinkedFunction::new(self.function.clone())
++        let mut linked = LinkedFunction::new(self.function.clone())
+             .with_constants(self.constants.clone())
+             .with_precompiled(self.precompiled())
+-            .with_specialized_name(self.specialized_name.clone())
++            .with_specialized_name(self.specialized_name.clone());
++        linked.pipeline_independent = self
++            .options()
++            .contains(FunctionOptions::PIPELINE_INDEPENDENT);
++        linked
+     }
+ 
+     /// Make the function under `name` (`MTLFunctionDescriptor.specializedName`): it links under
+diff --git a/crates/metal2vulkan/src/pipeline/compile.rs b/crates/metal2vulkan/src/pipeline/compile.rs
+--- a/crates/metal2vulkan/src/pipeline/compile.rs
++++ b/crates/metal2vulkan/src/pipeline/compile.rs
+@@ -23,7 +23,7 @@
+ mod tests;
+ 
+ use std::collections::{BTreeMap, BTreeSet, VecDeque};
+-use std::panic::{catch_unwind, AssertUnwindSafe};
++use std::panic::{AssertUnwindSafe, catch_unwind};
+ use std::sync::Arc;
+ 
+ use crate::air::abi::{AbiInt, AirAbi, OutputRole, ParamRole, Stage as AbiStage};
+@@ -295,6 +295,7 @@
+                 symbol: name,
+                 air_hash: container::sha256(bitcode),
+                 constants,
++                independent_word: None,
+             },
+             bitcode,
+         }
+@@ -313,6 +314,7 @@
+                 symbol: info.name,
+                 air_hash: info.air_hash,
+                 constants: &f.constants,
++                independent_word: f.independent_handle(),
+             }
+         })
+         .collect()
+@@ -390,7 +392,7 @@
+                 return DynamicOrder {
+                     libraries: order,
+                     unloaded: Some(name),
+-                }
++                };
+             }
+         }
+     }
+@@ -2890,7 +2892,7 @@
+             return Ok(KeptAnswers {
+                 reflection: None,
+                 slot_writes: reflection::entry_slot_writes(&spec.ep),
+-            })
++            });
+         }
+         Err(error) => return Err(error),
+     };
+diff --git a/crates/metal2vulkan/src/pipeline/compile/key.rs b/crates/metal2vulkan/src/pipeline/compile/key.rs
+--- a/crates/metal2vulkan/src/pipeline/compile/key.rs
++++ b/crates/metal2vulkan/src/pipeline/compile/key.rs
+@@ -39,6 +39,8 @@
+     pub symbol: &'a str,
+     pub air_hash: Hash256,
+     pub constants: &'a FunctionConstantValues,
++    /// A pipeline-independent function's shared table word.
++    pub independent_word: Option<crate::pipeline::FunctionHandle>,
+ }
+ 
+ /// What a compile key records of the dynamic libraries a stage links: each library its imports are
+@@ -124,7 +126,7 @@
+ }
+ 
+ /// Function-constant values as supplied, by index and by name.
+-fn constants(h: &mut KeyHasher, consts: &FunctionConstantValues) {
++pub(crate) fn constants(h: &mut KeyHasher, consts: &FunctionConstantValues) {
+     h.u64(consts.by_index.len() as u64);
+     for (index, v) in &consts.by_index {
+         h.u64(u64::from(*index))
+@@ -494,6 +496,10 @@
+                 h.bytes(b"symbol").bytes(l.symbol.as_bytes());
+             }
+             constants(&mut h, l.constants);
++            if let Some(word) = l.independent_word {
++                h.bytes(b"independent-function-word")
++                    .u64(u64::from(word.word()));
++            }
+         }
+     }
+     // Appended only when present, as above.
+diff --git a/crates/metal2vulkan/src/pipeline/descriptor.rs b/crates/metal2vulkan/src/pipeline/descriptor.rs
+--- a/crates/metal2vulkan/src/pipeline/descriptor.rs
++++ b/crates/metal2vulkan/src/pipeline/descriptor.rs
+@@ -252,6 +252,8 @@
+     /// made pipeline state; the runtime checks it, refusing one that is not as Metal does. The
+     /// translation links the function's AIR either way, so it is not part of any key.
+     pub precompiled: bool,
++    /// This binary function has the same callable word in every pipeline that links it.
++    pub pipeline_independent: bool,
+     /// The name the function was made under (`MTLFunctionDescriptor.specializedName`): it links
+     /// under this name, which a visible-function reference names, while its module defines the
+     /// function it was made from. iPadOS 27's RenderBox makes IconRendering's `clampedPlusL_v1`
+@@ -266,6 +268,7 @@
+             function,
+             constants: FunctionConstantValues::defaults(),
+             precompiled: false,
++            pipeline_independent: false,
+             specialized_name: None,
+         }
+     }
+diff --git a/crates/metal2vulkan/src/pipeline/table.rs b/crates/metal2vulkan/src/pipeline/table.rs
+--- a/crates/metal2vulkan/src/pipeline/table.rs
++++ b/crates/metal2vulkan/src/pipeline/table.rs
+@@ -24,8 +24,11 @@
+ //! whatever it is, so what it reads past the table's words is the buffer's (robust buffer access
+ //! decides it). The consumer encodes a table's words with `bind::table::FunctionTableWords`.
+ 
+-use crate::library::FunctionConstantValues;
+-use crate::pipeline::compile::key::LinkedKey;
++use std::collections::BTreeMap;
++use std::sync::{Mutex, OnceLock};
++
++use crate::cache::Hash256;
++use crate::pipeline::compile::key::{KeyHasher, LinkedKey, constants};
+ use crate::pipeline::descriptor::{LinkedFunction, LinkedFunctions, LinkedList};
+ 
+ /// The handle of a function a pipeline stage can place in a visible-function table
+@@ -47,12 +50,61 @@
+     /// The handle of the `n`-th callable function of a stage.
+     fn nth(n: usize) -> Option<FunctionHandle> {
+         let n = u32::try_from(n).ok()?;
+-        n.checked_add(Self::FIRST).map(FunctionHandle)
++        n.checked_add(Self::FIRST)
++            .filter(|n| !Self::is_shared_word(*n))
++            .map(FunctionHandle)
++    }
++
++    const SHARED_BIT: u32 = 1 << 31;
++
++    /// Whether the word represents a pipeline-independent function.
++    pub fn is_shared(self) -> bool {
++        Self::is_shared_word(self.0)
++    }
++
++    const fn is_shared_word(word: u32) -> bool {
++        word & Self::SHARED_BIT != 0
+     }
+ 
+     /// The word a table entry holding this function has.
+     pub fn word(self) -> u32 {
+         self.0
++    }
++}
++
++impl LinkedFunction {
++    /// The stable word of a pipeline-independent binary function. A process-wide
++    /// registry prevents two different functions from occupying the same word.
++    /// A collision's selected word is also part of the compiled shader's key.
++    pub fn independent_handle(&self) -> Option<FunctionHandle> {
++        if !(self.precompiled && self.pipeline_independent) {
++            return None;
++        }
++        static HANDLES: OnceLock<Mutex<BTreeMap<u32, Hash256>>> = OnceLock::new();
++        let info = self.function.info();
++        let mut hash = KeyHasher::new(b"metal2vulkan/pipeline-independent-function/v1");
++        hash.bytes(&info.air_hash)
++            .bytes(info.name.as_bytes())
++            .bytes(
++                self.specialized_name
++                    .as_deref()
++                    .unwrap_or(info.name)
++                    .as_bytes(),
++            );
++        constants(&mut hash, &self.constants);
++        let hash = hash.finish();
++        let mut registry = HANDLES
++            .get_or_init(Mutex::default)
++            .lock()
++            .unwrap_or_else(|poisoned| poisoned.into_inner());
++        let low = u32::from_le_bytes(hash[..4].try_into().expect("four hash bytes"));
++        for offset in 0..FunctionHandle::SHARED_BIT {
++            let word = low.wrapping_add(offset) | FunctionHandle::SHARED_BIT;
++            if *registry.entry(word).or_insert(hash) == hash {
++                return Some(FunctionHandle(word));
++            }
++        }
++        None
+     }
+ }
+ 
+@@ -66,21 +118,33 @@
+ /// numbered in order, one function (its AIR hash, name, and constants) listed twice having one
+ /// handle. A function no callable list has has none.
+ pub(crate) fn handles(keys: &[LinkedKey<'_>]) -> Vec<Option<FunctionHandle>> {
+-    let mut callable_keys: Vec<(&[u8; 32], &str, &FunctionConstantValues)> = Vec::new();
++    let mut callable_keys = Vec::<&LinkedKey<'_>>::new();
+     for k in keys.iter().filter(|k| callable(k.list)) {
+-        let id = (&k.air_hash, k.name, k.constants);
+-        if !callable_keys.contains(&id) {
+-            callable_keys.push(id);
++        if let Some(known) = callable_keys
++            .iter_mut()
++            .find(|known| same_function(known, k))
++        {
++            if k.independent_word.is_some() {
++                *known = k;
++            }
++        } else {
++            callable_keys.push(k);
+         }
+     }
+     keys.iter()
+         .map(|k| {
+             let at = callable_keys
+                 .iter()
+-                .position(|&(h, n, c)| h == &k.air_hash && n == k.name && c == k.constants)?;
+-            FunctionHandle::nth(at)
++                .position(|known| same_function(known, k))?;
++            callable_keys[at]
++                .independent_word
++                .or_else(|| FunctionHandle::nth(at))
+         })
+         .collect()
++}
++
++fn same_function(a: &LinkedKey<'_>, b: &LinkedKey<'_>) -> bool {
++    a.air_hash == b.air_hash && a.name == b.name && a.constants == b.constants
+ }
+ 
+ impl LinkedFunctions {
+@@ -106,6 +170,7 @@
+ mod tests {
+     use super::*;
+     use crate::bind::FunctionTableWords;
++    use crate::library::FunctionConstantValues;
+ 
+     fn key<'a>(
+         list: LinkedList<'a>,
+@@ -119,6 +184,7 @@
+             symbol: name,
+             air_hash: [hash; 32],
+             constants,
++            independent_word: None,
+         }
+     }
+ 

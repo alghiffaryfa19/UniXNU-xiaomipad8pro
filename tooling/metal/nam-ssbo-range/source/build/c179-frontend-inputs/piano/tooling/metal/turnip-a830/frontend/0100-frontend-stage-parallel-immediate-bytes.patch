@@ -1,0 +1,95 @@
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -3326,6 +3326,7 @@
+ - (void)noteState:(uint32_t)kind key:(uint32_t)key object:(const void *)object value:(uint64_t)value;
+ - (void)noteDraw;
+ - (void)recordEncoderInfo;
++- (void)closeDebugGroups;
+ - (void)use:(id<MTLResource>)resource usage:(MTLResourceUsage)usage stages:(uint64_t)stages;
+ - (void)useResourceObject:(id<MTLResource>)resource usage:(MTLResourceUsage)usage stages:(uint64_t)stages;
+ - (void)useHeap:(id<MTLHeap>)heap stagesRaw:(uint64_t)stages;
+@@ -3782,8 +3783,8 @@
+  fclose(f);
+ }
+ @interface NBEncoderInfo : NSObject <MTLCommandBufferEncoderInfo>
+-@property(nonatomic,copy) NSString *label;
+-@property(nonatomic,copy) NSArray<NSString *> *debugSignposts;
++@property(nonatomic,strong) NSString *label;
++@property(nonatomic,strong) NSArray<NSString *> *debugSignposts;
+ @property(nonatomic) MTLCommandEncoderErrorState errorState;
+ @end
+ @implementation NBEncoderInfo
+@@ -3816,13 +3817,14 @@
+ - (void)recordEncoderInfo {
+  if(_commandBuffer.encoderInfo) {
+   NBEncoderInfo *info=[NBEncoderInfo new];
+-  info.label=self.label?:@"";
++  info.label=[self.label copy]?:@"";
+   info.debugSignposts=[_signposts copy]?:@[];
+   [_commandBuffer.encoderInfo addObject:info];
+  }
+ }
++- (void)closeDebugGroups {while(_debugGroups.count)[self popDebugGroup];}
+ - (void)endEncoding {
+- while(_debugGroups.count)[self popDebugGroup];
++ [self closeDebugGroups];
+  [self recordEncoderInfo];
+  if(self.label.length)for(NSMutableDictionary *entry in _dumpEntries)entry[@"encoder"]=self.label;
+  if(_dumpDraws)dumpLine(_commandBuffer,[NSString stringWithFormat:@"pass %u: %u draws %@",_commandBuffer.dumpPasses,_dumpDraws,self.label?:@""]);
+@@ -3978,8 +3980,9 @@
+ - (void)bytes:(const void *)bytes length:(NSUInteger)length index:(NSUInteger)index stage:(uint32_t)stage {
+  if(dumpMaybe(_commandBuffer))[self dumpBind:[NSData dataWithBytes:bytes length:length] index:index stage:stage];
+  if(gDrawStats)[self noteState:kDSBytes key:stage<<8|(uint32_t)index object:nullptr value:hashBytes(bytes,length)];
+- if(!gEncodeThread){[self check:nmb_encoder_set_bytes(_handle,stage,bytes,length,(uint32_t)index) what:"setBytes"];return;}
+- const std::vector<uint8_t> copy((const uint8_t *)bytes,(const uint8_t *)bytes+(bytes?length:0));   // the caller's bytes are its own again
++ if(!gEncodeThread && !tParallelRecording){[self check:nmb_encoder_set_bytes(_handle,stage,bytes,length,(uint32_t)index) what:"setBytes"];return;}
++ std::vector<uint8_t> copy;
++ if(bytes && length)copy.assign((const uint8_t *)bytes,(const uint8_t *)bytes+length);
+  ENCODE([self check:nmb_encoder_set_bytes(self->_handle,stage,copy.empty()?nullptr:copy.data(),length,(uint32_t)index) what:"setBytes"]);
+ }
+ - (void)setIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)icb atIndex:(NSUInteger)index {
+@@ -4475,6 +4478,7 @@
+  NBParallelRenderEncoder *parent=_parent;
+  @synchronized(parent) {
+   if(!parent || ended || parent.ended){[_target.commandBuffer refuse:@"parallel render child is closed"];answerMissing(self,invocation);return;}
++  if(![_target respondsToSelector:invocation.selector]){answerMissing(self,invocation);return;}
+   RecordParallelCalls capture(recording);
+   [invocation invokeWithTarget:_target];
+  }
+@@ -4484,6 +4488,7 @@
+  @synchronized(parent) {
+   if(!parent || ended || parent.ended){[_target.commandBuffer refuse:@"parallel render child endEncoding twice"];return;}
+   RecordParallelCalls capture(recording);
++  [_target closeDebugGroups];
+   [_target recordEncoderInfo];
+   ended=YES;
+  }
+@@ -5231,7 +5236,7 @@
+ }
+ - (void)waitForSubmission {
+  encodeDrain();
+- if(tQueueSubmitting!=(__bridge void *)self && !self.submitted)
++ if(!tQueueSubmitting && !self.submitted)
+   dispatch_group_wait(_submissionGate,DISPATCH_TIME_FOREVER);
+ }
+ // The runtime's half of a commit, on the encoding thread after the command buffer's encoders.
+@@ -5459,7 +5464,7 @@
+ - (NSUInteger)getBackgroundGPUPriority {return 3;}
+ - (id<MTLCommandBuffer>)commandBufferWithDescriptor:(MTLCommandBufferDescriptor *)d {
+  if(!d)return [self commandBuffer];
+- if([d respondsToSelector:@selector(logState)] && d.logState)NBLOG(@"native-metal: command buffer shader log state is unavailable");
++ if(@available(macOS 15.0,iOS 18.0,*))if(d.logState)NBLOG(@"native-metal: command buffer shader log state is unavailable");
+  return [self makeCommandBufferRetaining:d.retainedReferences options:d.errorOptions];
+ }
+ @end
+@@ -6582,8 +6587,8 @@
+  if(!handle){NBLOG(@"native-metal: command queue refused: %@",lastError());return nil;}
+  NBQueue *queue=[NBQueue new];queue.handle=handle;return (id<MTLCommandQueue>)queue;
+ }
+-- (id<MTLCommandQueue>)newCommandQueueWithDescriptor:(MTLCommandQueueDescriptor *)d {
+- if([d respondsToSelector:@selector(logState)] && d.logState)NBLOG(@"native-metal: command queue shader log state is unavailable");
++- (id<MTLCommandQueue>)newCommandQueueWithDescriptor:(MTLCommandQueueDescriptor *)d API_AVAILABLE(macos(15.0),ios(18.0)) {
++ if(d.logState)NBLOG(@"native-metal: command queue shader log state is unavailable");
+  if(!d.maxCommandBufferCount)return [(id<MTLDevice>)self newCommandQueue];
+  return [(id<MTLDevice>)self newCommandQueueWithMaxCommandBufferCount:d.maxCommandBufferCount];
+ }

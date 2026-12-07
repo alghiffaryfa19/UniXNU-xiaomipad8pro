@@ -1,0 +1,23 @@
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -9406,6 +9406,11 @@
+  return image;
+ }
+ 
++// Unclassified callers, including OpenCL, use the legacy capability view.
++static BOOL familyCapabilityForCaller(id,SEL cmd) {
++ return gAnswers.at(cmd)!=0 && callerImage(__builtin_return_address(0))!=FamilyImage::Other;
++}
++
+ // macOS 27.3 WebGPU::hardwareCapabilities calls from the private WebGPU
+ // image. WebKit and WebCore only relay the request and its result.
+ static bool webGPUHardwareCapabilitiesCaller(void *address) {
+@@ -9500,7 +9505,7 @@
+   uint64_t value=0;
+   if(!nmb_device_answer(gDevice,name,0,&value))NBLOG(@"native-metal: %s: %@",name,lastError());
+   gAnswers[sel]=value;
+-  class_addMethod(cls,sel,(IMP)flagAnswer,"B16@0:8");
++  class_addMethod(cls,sel,(IMP)familyCapabilityForCaller,"B16@0:8");
+  }
+  // SPDX-License-Identifier: MIT
+  // NativeMetal PR #2. Both SPI selectors report the same ordered-fetch capability.

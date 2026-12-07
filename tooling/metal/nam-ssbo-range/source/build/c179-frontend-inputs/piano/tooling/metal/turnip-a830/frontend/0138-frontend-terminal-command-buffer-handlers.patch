@@ -1,0 +1,117 @@
+# SPDX-License-Identifier: MIT
+# Adapted from AdrenoMetal e14b5d02e8155cc1e16d2bdd83f1619ba18fcbba and 8ae847d.
+--- NativeBridgeMetalFrontend.mm
++++ NativeBridgeMetalFrontend.mm
+@@ -4024,6 +4024,7 @@
+ @property(nonatomic,strong) dispatch_group_t handlers;
+ @property(nonatomic,strong) dispatch_group_t schedulingHandlers;
+ @property(atomic) BOOL schedulingDelivered;
++@property(nonatomic) BOOL completionDelivered;   // under the command buffer monitor
+ // NATIVE_METAL_DUMP_CB: the textures this command buffer wrote, met while it was encoded (dumpTargets), the render pass's attachments
+ // waiting for their encoder (dumpPending), how many passes and kernels it encoded so far, and whether it is the plugin's own readback.
+ @property(nonatomic,strong) NSMutableArray *dumpTargets,*dumpPending;
+@@ -6109,8 +6110,30 @@
+  }
+  return made;
+ }
+-- (void)addScheduledHandler:(MTLCommandBufferHandler)block {if(block)@synchronized(self){[_scheduledHandlers addObject:[block copy]];}}
+-- (void)addCompletedHandler:(MTLCommandBufferHandler)block {if(block)@synchronized(self){[_completedHandlers addObject:[block copy]];}}
++// Adapted from AdrenoMetal e14b5d0 (scheduled callbacks for failed command buffers).
++static void runCommandBufferHandlers(NSArray *handlers,NBCommandBuffer *commandBuffer);
++- (void)addScheduledHandler:(MTLCommandBufferHandler)block {
++ if(!block)return;
++ @synchronized(self) {
++  if(!_schedulingDelivered){
++   [_scheduledHandlers addObject:[block copy]];return;
++  }
++ }
++ dispatch_group_notify(_schedulingHandlers,[_queue handlerQueue],^{
++  runCommandBufferHandlers(@[block],self);
++ });
++}
++- (void)addCompletedHandler:(MTLCommandBufferHandler)block {
++ if(!block)return;
++ @synchronized(self) {
++  if(!_completionDelivered){
++   [_completedHandlers addObject:[block copy]];return;
++  }
++ }
++ dispatch_group_notify(_handlers,_queue.completionQueue?:[_queue handlerQueue],^{
++  runCommandBufferHandlers(@[block],self);
++ });
++}
+ // A drawable (RenderBox's CAMetalLayer path) is presented once the GPU has written it: this runtime's scheduling comes before completion.
+ - (void)presentDrawable:(id<MTLDrawable>)drawable {
+  [self addCompletedHandler:^(id<MTLCommandBuffer> command) {
+@@ -6148,6 +6171,14 @@
+   tInCommandBufferHandler=previous;
+  }
+ }
++static void dispatchScheduledHandlers(NSArray *handlers,NBCommandBuffer *commandBuffer) {
++ dispatch_group_t group=commandBuffer.schedulingHandlers;
++ if(!handlers.count){dispatch_group_leave(group);return;}
++ dispatch_async([commandBuffer.queue handlerQueue],^{
++  runCommandBufferHandlers(handlers,commandBuffer);
++  dispatch_group_leave(group);
++ });
++}
+ // The runtime has submitted the work. Deliver scheduling without waiting for GPU completion.
+ - (void)didSchedule {
+  displayhold::end(holdTicket);
+@@ -6159,14 +6190,11 @@
+  }
+  NSArray *handlers;
+  @synchronized(self){
++  if(_schedulingDelivered)return;
+   self.schedulingDelivered=YES;
+   handlers=[_scheduledHandlers copy];[_scheduledHandlers removeAllObjects];
+  }
+- if(!handlers.count){dispatch_group_leave(_schedulingHandlers);return;}
+- dispatch_async([_queue handlerQueue],^{
+-  runCommandBufferHandlers(handlers,self);
+-  dispatch_group_leave(self->_schedulingHandlers);
+- });
++ dispatchScheduledHandlers(handlers,self);
+ }
+ // After completion (or a refusal): invalidate the CPU's view of imported surfaces, then completed handlers, once.
+ - (void)finish {
+@@ -6195,21 +6223,20 @@
+  }
+  _residentAllocations=nil;
+  surfaceReadLeases.clear();
+- NSArray *failureScheduledHandlers=nil;
+- NSArray *completedHandlers;
++ NSArray *scheduledHandlers=nil,*completedHandlers;
++ bool needsScheduling=false;
+  @synchronized(self){
+   if(!self.schedulingDelivered){
++   // Deliver scheduling even when the submission was refused.
+    self.schedulingDelivered=YES;
+-   if(deliverFailure)failureScheduledHandlers=[_scheduledHandlers copy];
++   needsScheduling=true;
++   scheduledHandlers=[_scheduledHandlers copy];
+    [_scheduledHandlers removeAllObjects];
+-   if(!failureScheduledHandlers.count)dispatch_group_leave(_schedulingHandlers);
+   }
++  _completionDelivered=YES;
+   completedHandlers=[_completedHandlers copy];[_completedHandlers removeAllObjects];
+  }
+- if(failureScheduledHandlers.count)dispatch_async([_queue handlerQueue],^{
+-  runCommandBufferHandlers(failureScheduledHandlers,self);
+-  dispatch_group_leave(self->_schedulingHandlers);
+- });
++ if(needsScheduling)dispatchScheduledHandlers(scheduledHandlers,self);
+  if(!watched.empty()) {
+   // A command buffer refused before its commit never hashed its sources.
+   for(const WatchedSource &source:watched)
+@@ -6230,9 +6257,7 @@
+   dispatch_group_leave(self->_handlers);
+   if(lost)endRenderServerAfterGpuLoss();
+  };
+- dispatch_queue_t queue=_queue.completionQueue;
+- if(queue)dispatch_group_notify(_schedulingHandlers,queue,run);
+- else dispatch_async([_queue handlerQueue],run);
++ dispatch_group_notify(_schedulingHandlers,_queue.completionQueue?:[_queue handlerQueue],run);
+ }
+ - (void)useResidencySet:(id<MTLResidencySet>)set {
+  id<MTLResidencySet> __unsafe_unretained value=set;

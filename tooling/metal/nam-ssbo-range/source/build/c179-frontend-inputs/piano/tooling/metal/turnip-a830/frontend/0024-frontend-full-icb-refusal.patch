@@ -1,0 +1,20 @@
+--- frontend.mm
++++ frontend.mm
+@@ -5717,7 +5717,16 @@
+  descriptor.inherit_winding=inherits(@selector(inheritFrontFacingWinding));
+  descriptor.inherit_fill=inherits(@selector(inheritTriangleFillMode));
+  NmbIndirectCommandBuffer *handle=nmb_device_new_indirect_command_buffer(gDevice,&descriptor,count,options);
+- if(!handle){icbCheck(false,"newIndirectCommandBufferWithDescriptor");return nil;}
++ if(!handle){
++  NSString *text=[NSString stringWithFormat:@"native-metal: newIndirectCommandBufferWithDescriptor refused: %@ inheritRenderStates(stencilReference/depthBounds/scissorRects/viewports/blendColor)=%d/%d/%d/%d/%d",
++                    lastError(),inherits(@selector(inheritStencilReferenceValues)),inherits(@selector(inheritDepthTestBounds)),
++                    inherits(@selector(inheritScissorRects)),inherits(@selector(inheritViewports)),
++                    inherits(@selector(inheritBlendColor))];
++  os_log(OS_LOG_DEFAULT,"%{public}s",text.UTF8String?:"?");
++  noteProblem(text);
++  if(logToStderr())fprintf(stderr,"%s: %s\n",getprogname(),text.UTF8String?:"?");
++  return nil;
++ }
+  NBIndirectCommandBuffer *icb=[NBIndirectCommandBuffer new];icb.handle=handle;
+  return (id<MTLIndirectCommandBuffer>)icb;
+ }

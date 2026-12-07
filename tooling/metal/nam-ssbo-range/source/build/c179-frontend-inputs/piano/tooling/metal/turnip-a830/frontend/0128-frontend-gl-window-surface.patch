@@ -1,0 +1,135 @@
+--- frontend.mm
++++ frontend.mm
+@@ -7698,6 +7698,26 @@
+     return nullptr;
+ }
+-
++
++#include "GLWindowSurface.h"
++
++__attribute__((visibility("hidden")))
++@interface NBGLWindowBuffers : NSObject {
++@public
++    uint32_t connection, window, surface;
++    IOSurface *slots[2];
++}
++@end
++@implementation NBGLWindowBuffers
++@end
++
++static NSMapTable *nbGLWindowBufferCache() {
++    // A second context can attach to the same window. Only live drawables own its storage.
++    static NSMapTable *cache = [[NSMapTable alloc] initWithKeyOptions:NSPointerFunctionsWeakMemory |
++                                                                      NSPointerFunctionsObjectPointerPersonality
++                                                        valueOptions:NSPointerFunctionsWeakMemory capacity:0];
++    return cache;
++}
++
+ __attribute__((visibility("hidden")))
+ @interface NBGLDrawable : NSObject
+ // AppleMetalOpenGLRenderer releases each successful lookup with CFRelease.
+@@ -7706,15 +7726,83 @@
+-
++
+ @implementation NBGLDrawable {
+     id _surface;
++    NBGLWindowBuffers *_windowBuffers;
+     uint64_t _windowMode;
+ }
+ NB_REFLECTION_ANSWERS_MISSING
++
++- (IOReturn)resolveGLWindow:(uint32_t)sid shape:(NBGLWindowShape *)shape {
++    Class cls = objc_lookUpClass("NSCGLSurface");
++    SEL lookup = sel_registerName("surfaceWithID:");
++    if (![cls respondsToSelector:lookup]) return kIOReturnNotFound;
++    id owner = ((id (*)(id, SEL, unsigned long long))objc_msgSend)(cls, lookup, sid);
++    static void *sky = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LOCAL | RTLD_LAZY);
++    static const auto binding = sky ? (NBGLGetBinding)dlsym(sky, "SLSGetSurfaceBinding") : nullptr;
++    static const auto resolution = sky ? (NBGLGetResolution)dlsym(sky, "SLSGetSurfaceResolution") : nullptr;
++    return nbGetGLWindowShape(owner, sid, binding, resolution, *shape);
++}
++
++- (IOSurface *)newGLWindowBuffer:(uint32_t)width height:(uint32_t)height {
++    const size_t row = IOSurfaceAlignProperty(kIOSurfaceBytesPerRow, (size_t)width * 4);
++    return [[IOSurface alloc] initWithProperties:@{
++        IOSurfacePropertyKeyWidth: @(width), IOSurfacePropertyKeyHeight: @(height),
++        IOSurfacePropertyKeyBytesPerElement: @4, IOSurfacePropertyKeyBytesPerRow: @(row),
++        IOSurfacePropertyKeyPixelFormat: @((uint32_t)'BGRA')
++    }];
++}
++
++- (IOReturn)bindGLWindow:(uint32_t)sid mode:(uint64_t)mode depth:(uint32_t)depth
++             fixedSource:(uint32_t)fixed width:(uint32_t)width height:(uint32_t)height {
++    if ((mode & ~UINT64_C(0xc00)) || depth != 4) return kIOReturnUnsupported;
++    NBGLWindowShape shape = {};
++    IOReturn result = [self resolveGLWindow:sid shape:&shape];
++    if (result != kIOReturnSuccess) return result;
++    if (fixed && (width != shape.width || height != shape.height)) return kIOReturnUnsupported;
++    NSMapTable *cache = nbGLWindowBufferCache();
++    @synchronized (cache) {
++        NBGLWindowBuffers *buffers = [cache objectForKey:shape.owner];
++        if (!buffers || buffers->connection != shape.connection || buffers->window != shape.window ||
++            buffers->surface != sid || buffers->slots[0].width != shape.width ||
++            buffers->slots[0].height != shape.height) {
++            buffers = [NBGLWindowBuffers new];
++            if (!buffers) return kIOReturnNoMemory;
++            buffers->connection = shape.connection;
++            buffers->window = shape.window;
++            buffers->surface = sid;
++            for (IOSurface *__strong &slot : buffers->slots) {
++                slot = [self newGLWindowBuffer:shape.width height:shape.height];
++                if (!slot) return kIOReturnNoMemory;
++            }
++            [cache setObject:buffers forKey:shape.owner];
++            NBLOG(@"native-metal: GL drawable bound connection=%u window=%u surface=%u mode=%#llx size=%ux%u buffers=%u,%u",
++                  shape.connection, shape.window, sid, (unsigned long long)mode, shape.width, shape.height,
++                  IOSurfaceGetID((__bridge IOSurfaceRef)buffers->slots[0]),
++                  IOSurfaceGetID((__bridge IOSurfaceRef)buffers->slots[1]));
++        }
++        _windowBuffers = buffers;
++        _surface = buffers->slots[0];
++        _windowMode = mode;
++    }
++    return kIOReturnSuccess;
++}
+-
++
+ - (IOReturn)setDrawableSurface:(uint32_t)surfaceID mode:(uint64_t)mode colorDepthMode:(uint32_t)colorDepthMode
+                           face:(uint32_t)face level:(uint32_t)level volatile:(uint32_t)isVolatile
+                    fixedSource:(uint32_t)fixedSource scaleOptions:(uint32_t)scaleOptions
+                    scaledWidth:(uint32_t)scaledWidth scaledHeight:(uint32_t)scaledHeight {
+     @synchronized (self) {
++        if (mode && nbGLWindowSurfaceEnabled()) {
++            IOReturn result = (face || level) ? kIOReturnUnsupported :
++                [self bindGLWindow:surfaceID mode:mode depth:colorDepthMode fixedSource:fixedSource
++                             width:scaledWidth height:scaledHeight];
++            if (result != kIOReturnSuccess) {
++                [self clearDrawable];
++                NBLOG(@"native-metal: GL drawable bind failed surface=%u mode=%#llx depth=%u status=%#x",
++                      surfaceID, (unsigned long long)mode, colorDepthMode, (unsigned)result);
++            }
++            return result;
++        }
++        _windowBuffers = nil;
+         // Mode zero explicitly supplies a local IOSurface ID for a windowless drawable.
+         // Window modes must resolve through SkyLight even if the numbers collide.
+         _surface = CFBridgingRelease(!surfaceID ? nullptr :
+@@ -7731,7 +7819,8 @@
+-
++
+ - (id)lookupIOSurfaceAtIndex:(NSUInteger)index {
+     @synchronized (self) {
+-        // GL's client types 0 and 1 share the window's single userland backing surface.
++        if (_windowBuffers) return index < 2 ? _windowBuffers->slots[index] : nil;
++        // Mode zero and the final16 compatibility path use a single surface.
+         return index <= 1 ? _surface : nil;
+     }
+ }
+@@ -7749,6 +7838,7 @@
+ }
+ - (IOReturn)clearDrawable {
+     @synchronized (self) {
++        _windowBuffers = nil;
+         _surface = nil;
+         _windowMode = 0;
+         return kIOReturnSuccess;

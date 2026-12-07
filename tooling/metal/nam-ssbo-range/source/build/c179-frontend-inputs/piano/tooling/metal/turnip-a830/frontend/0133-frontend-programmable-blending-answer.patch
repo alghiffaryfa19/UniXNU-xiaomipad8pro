@@ -1,0 +1,19 @@
+--- NativeBridgeMetalFrontend.mm
++++ NativeBridgeMetalFrontend.mm
+@@ -9443,6 +9443,16 @@
+    class_addMethod(cls,sel,(IMP)flagAnswer,"B16@0:8");
+   }
+  }
++ // SPDX-License-Identifier: MIT
++ // NativeMetal PR #2. Both SPI selectors report the same ordered-fetch capability.
++ {
++  uint64_t value=0;
++  if(nmb_device_answer(gDevice,"isFramebufferReadSupported",0,&value)) {
++   SEL sel=sel_registerName("supportsProgrammableBlending");
++   gAnswers[sel]=value;
++   class_addMethod(cls,sel,(IMP)flagAnswer,"B16@0:8");
++  }
++ }
+  SEL familySelector=@selector(supportsFamily:);
+  Method family=class_getInstanceMethod(cls,familySelector);
+  if(family && family!=class_getInstanceMethod(class_getSuperclass(cls),familySelector)) {

@@ -1,0 +1,22 @@
+diff --git a/source/work/adapter/bridge/NativeMetalObjects.rs b/source/work/adapter/bridge/NativeMetalObjects.rs
+index 68fd140..4eabdcf 100644
+--- a/source/work/adapter/bridge/NativeMetalObjects.rs
++++ b/source/work/adapter/bridge/NativeMetalObjects.rs
+@@ -593,6 +593,7 @@ pub extern "C" fn nmb_device_max_threads_per_threadgroup(device: *const NmbDevic
+ /// The device selectors `nmb_device_answer` takes beyond Apple's private counts and flags: the selector and its kind
+ /// (the header's NMB_ANSWER_* values).
+ const PUBLIC_ANSWERS: &[(&str, u32)] = &[
++    ("maxConstantBufferArguments", 0),
+     ("maxThreadgroupMemoryLength", 0),
+     ("argumentBuffersSupport", 0),
+     ("readWriteTextureSupport", 0),
+@@ -734,6 +735,9 @@ fn device_answer(device: &NmbDevice, selector: &str, arg: u64) -> Result<u64, St
+     let gap = |r: Result<bool, metal2vulkan_runtime::RuntimeGap>| r.map(u64::from).map_err(|g| format!("{selector}: {g:?}"));
+     let format_supported = |f: PixelFormat| d.pixel_format_capabilities(f) != metal2vulkan_runtime::FormatCapabilities::NONE;
+     Ok(match selector {
++        // Constant buffers use the same argument slots and Vulkan binding path as other buffers.
++        // The runtime caps that table at the Apple family's 31 entries.
++        "maxConstantBufferArguments" => device.private().count(PrivateCount::MaxComputeBuffers).value().ok_or_else(none)?,
+         "maxThreadgroupMemoryLength" => p.max_threadgroup_memory_length,
+         "argumentBuffersSupport" => p.argument_buffers_support.as_raw() as u64,
+         "readWriteTextureSupport" => p.read_write_texture_support.as_raw() as u64,

@@ -28,7 +28,26 @@ class PolicyChecks(unittest.TestCase):
                                         env=dict(os.environ, TMPDIR=tmp), capture_output=True, text=True, timeout=10)
                 self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
                 if expected:
-                    self.assertIn('does not add', result.stderr)
+                    self.assertIn('does not give header.h byte for byte', result.stderr)
+
+    def test_only_the_leading_licence_line_is_skipped(self):
+        # 0097 adds the halt headers as BSD-2-Clause-Patent (patches/ stays BSD); the host copies in package/ are
+        # GPL-2.0-or-later since the 2026-12-01 relicence, so the checker skips a leading `// SPDX-License-Identifier:`
+        # line on both sides - and nothing else.
+        patch, = PATCHES.glob('0097-*.patch')
+        content = (HERE / 'piano-halt' / 'piano_halt_trace.h').read_bytes()
+        self.assertTrue(content.startswith(b'// SPDX-License-Identifier: GPL-2.0-or-later\n'))
+        self.assertIn(b'+// SPDX-License-Identifier: BSD-2-Clause-Patent\n', patch.read_bytes())
+        with tempfile.TemporaryDirectory() as tmp:
+            header = Path(tmp) / 'piano_halt_trace.h'
+            for expected, data in ((0, content), (1, content.replace(b'\n// Board ABI', b'\n// Board ABIx'))):
+                header.write_bytes(data)
+                result = subprocess.run([sys.executable, str(HERE / 'check-policy-header.py'), 'osfmk/arm64/piano_halt_trace.h',
+                                         str(header), str(patch)], env=dict(os.environ, TMPDIR=tmp), capture_output=True, text=True,
+                                        timeout=10)
+                self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+                if expected:
+                    self.assertIn('does not give piano_halt_trace.h byte for byte', result.stderr)
 
     def test_pm_contract_failure_even_with_an_object(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -40,7 +59,9 @@ class PolicyChecks(unittest.TestCase):
             shutil.copytree(HERE / 'piano-pm', k27 / 'piano-pm')
             patches = root / 'patches/k27'
             patches.mkdir(parents=True)
-            for prefix in ('0061', '0064'):
+            # The suite's header checks cover 0061, 0064, 0082, 0086+0087 (applied in order) and 0088; the
+            # fake worktree needs every patch the loop names, else the check exits before the --kext step.
+            for prefix in ('0061', '0064', '0082', '0086', '0087', '0088'):
                 patch, = PATCHES.glob(f'{prefix}-*.patch')
                 shutil.copyfile(patch, patches / patch.name)
             compiler = root / 'stub-cc'

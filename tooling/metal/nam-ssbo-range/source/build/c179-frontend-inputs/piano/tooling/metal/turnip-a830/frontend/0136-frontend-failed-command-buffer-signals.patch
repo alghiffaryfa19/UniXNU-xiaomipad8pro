@@ -1,0 +1,65 @@
+--- NativeBridgeMetalFrontend.mm
++++ NativeBridgeMetalFrontend.mm
+@@ -3972,8 +3972,17 @@
+  if(name.length)return path.length?[NSString stringWithFormat:@"%@ %@: %@",action,path,name]:name;
+  return [NSString stringWithFormat:@"%@ %@",action,path];
+ }
++// SPDX-License-Identifier: MIT
++// NativeMetal PR #8. Remember successful signal encodes until completion so a
++// failed submission can still advance waiters on either kind of Metal event.
++extern "C" bool nmb_event_signal_failed_command(NmbEvent *,uint64_t);
++struct NBEncodedSignal {
++ NBEvent *event;
++ uint64_t value;
++};
+ @interface NBCommandBuffer : NBObject {
+  std::vector<NBSurfaceLease> surfaceReadLeases;
++ std::vector<NBEncodedSignal> encodedSignals;
+ @public
+  EncodedWork encodedWork;   // the command buffer's single encoder thread, not global counter deltas
+  uint64_t createdUs;
+@@ -6088,7 +6097,8 @@
+  if(self.committed){[self refuse:@"event encoded after commit"];return;}
+  ENCODE(NmbEvent *handle=[(NBEvent *)event handle];
+         if(!(signal?nmb_command_buffer_signal_event(self->_handle,handle,value):nmb_command_buffer_wait_event(self->_handle,handle,value)))
+-         [self refuse:[NSString stringWithFormat:@"%s: %@",signal?"encodeSignalEvent":"encodeWaitForEvent",lastError()]]);
++         [self refuse:[NSString stringWithFormat:@"%s: %@",signal?"encodeSignalEvent":"encodeWaitForEvent",lastError()]];
++        else if(signal)self->encodedSignals.push_back({(NBEvent *)event,value}));
+ }
+ - (void)encodeSignalEvent:(id<MTLEvent>)event value:(uint64_t)value {[self event:event value:value signal:true];}
+ - (void)encodeWaitForEvent:(id<MTLEvent>)event value:(uint64_t)value {[self event:event value:value signal:false];}
+@@ -6125,6 +6135,10 @@
+ }
+ // After completion (or a refusal): invalidate the CPU's view of imported surfaces, then completed handlers, once.
+ - (void)finish {
++ const bool deliverFailure=self.failedLocally || nmb_command_buffer_status(_handle)==MTLCommandBufferStatusError;
++ if(deliverFailure)for(const NBEncodedSignal &signal:encodedSignals)
++  nmb_event_signal_failed_command(signal.event.handle,signal.value);
++ encodedSignals.clear();
+  displayhold::end(holdTicket);   // a command buffer that never scheduled (a refusal) holds no swap back
+  surfacesync::end(surfaceTicket);   // its GPU work is done: a lock of its surfaces waits for it no more
+  flushSurfaces(_surfaces);
+@@ -6146,12 +6160,21 @@
+  }
+  _residentAllocations=nil;
+  surfaceReadLeases.clear();
++ NSArray *failureScheduledHandlers=nil;
+  NSArray *completedHandlers;
+  @synchronized(self){
+-  // A frontend refusal or a failed submission never scheduled. Unblock its waiter without inventing a scheduled event.
+-  if(!self.schedulingDelivered){self.schedulingDelivered=YES;[_scheduledHandlers removeAllObjects];dispatch_group_leave(_schedulingHandlers);}
++  if(!self.schedulingDelivered){
++   self.schedulingDelivered=YES;
++   if(deliverFailure)failureScheduledHandlers=[_scheduledHandlers copy];
++   [_scheduledHandlers removeAllObjects];
++   if(!failureScheduledHandlers.count)dispatch_group_leave(_schedulingHandlers);
++  }
+   completedHandlers=[_completedHandlers copy];[_completedHandlers removeAllObjects];
+  }
++ if(failureScheduledHandlers.count)dispatch_async([_queue handlerQueue],^{
++  runCommandBufferHandlers(failureScheduledHandlers,self);
++  dispatch_group_leave(self->_schedulingHandlers);
++ });
+  if(!watched.empty()) {
+   // A command buffer refused before its commit never hashed its sources.
+   for(const WatchedSource &source:watched)

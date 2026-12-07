@@ -1,0 +1,34 @@
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -4871,11 +4871,12 @@
+ - (void)waitForFence:(id<MTLFence>)fence beforeStages:(MTLRenderStages)stages {[self fence:fence stages:stages update:false];}
+ @end
+ 
++extern "C" bool nmb_render_begin_parallel_children(NmbEncoder *);
+ extern "C" bool nmb_render_next_parallel_child(NmbEncoder *);
+ 
+ // Child callers capture their encoder's actions while the parent maintains the
+-// shared Objective-C bookkeeping. Lower the recordings in creation order into
+-// one pass so attachment contents and final resolves span every child.
++// shared Objective-C bookkeeping. Each child gets a Vulkan secondary in
++// creation order, sharing the same attachment pass and its final resolves.
+ @interface NBParallelRenderEncoder : NBObject
+ @property(nonatomic,strong) NBRenderEncoder *root;
+ @property(nonatomic,strong) NSMutableArray *children;
+@@ -4924,6 +4925,8 @@
+   child.parent=self;
+   child.target=[NBRenderEncoder new];
+   child.target.commandBuffer=_root.commandBuffer;
++  child.target.passKey=_root.passKey;
++  child.target.passPixels=_root.passPixels;
+   [_children addObject:child];
+   return (id<MTLRenderCommandEncoder>)child;
+  }
+@@ -5474,6 +5477,7 @@
+  if(!descriptor){[self refuse:@"a parallel render pass descriptor is required"];return nil;}
+  NBRenderEncoder *root=(NBRenderEncoder *)[self renderCommandEncoderWithDescriptor:descriptor];
+  if(!root)return nil;
++ ENCODE([root check:nmb_render_begin_parallel_children(root.handle) what:"parallel render begin"]);
+  NBParallelRenderEncoder *parallel=[NBParallelRenderEncoder new];
+  parallel.root=root;
+  parallel.children=[NSMutableArray array];

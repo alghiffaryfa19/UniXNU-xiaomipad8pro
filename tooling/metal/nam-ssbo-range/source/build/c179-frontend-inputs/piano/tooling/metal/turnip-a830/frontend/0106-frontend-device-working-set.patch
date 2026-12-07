@@ -1,0 +1,72 @@
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -6463,7 +6463,7 @@
+  if(!descriptor.computeFunction)return nil;
+  descriptor.linkedFunctions=compilerLinkedFunctions(source.staticLinkingDescriptor,error);
+  if(!descriptor.linkedFunctions)return nil;
+- descriptor.label=source.label;
++ if(source.label)descriptor.label=source.label;
+  descriptor.maxTotalThreadsPerThreadgroup=source.maxTotalThreadsPerThreadgroup;
+  descriptor.threadGroupSizeIsMultipleOfThreadExecutionWidth=source.threadGroupSizeIsMultipleOfThreadExecutionWidth;
+  descriptor.supportAddingBinaryFunctions=source.supportBinaryLinking;
+@@ -6488,7 +6488,7 @@
+  descriptor.vertexLinkedFunctions=compilerLinkedFunctions(source.vertexStaticLinkingDescriptor,error);
+  descriptor.fragmentLinkedFunctions=compilerLinkedFunctions(source.fragmentStaticLinkingDescriptor,error);
+  if(!descriptor.vertexLinkedFunctions || !descriptor.fragmentLinkedFunctions)return nil;
+- descriptor.label=source.label;
++ if(source.label)descriptor.label=source.label;
+  descriptor.vertexDescriptor=source.vertexDescriptor;
+  descriptor.rasterSampleCount=source.rasterSampleCount;
+  descriptor.rasterizationEnabled=source.rasterizationEnabled;
+@@ -6548,7 +6548,7 @@
+ - (id) pipelineDataSetSerializer {return nil;}
+ - (id<MTLLibrary>)newLibraryWithDescriptor:(MTL4LibraryDescriptor *)descriptor error:(NSError **)error {
+  id<MTLLibrary> library=[self.device newLibraryWithSource:descriptor.source options:descriptor.options error:error];
+- library.label=descriptor.name;return library;
++ if(descriptor.name)library.label=descriptor.name;return library;
+ }
+ - (id<MTLDynamicLibrary>)newDynamicLibrary:(id<MTLLibrary>)library error:(NSError **)error {
+  return [self.device newDynamicLibrary:library error:error];
+@@ -6893,6 +6893,7 @@
+ - (id)copyWithZone:(NSZone *)zone {(void)zone;return self;}
+ @end
+ 
++extern "C" uint64_t nmb_device_working_set_budget(const NmbDevice *);
+ @interface NBDeviceMethods : NSObject
+ @end
+ @implementation NBDeviceMethods
+@@ -6954,14 +6955,16 @@
+  return architecture;
+ }
+ - (uint64_t)recommendedMaxWorkingSetSize {
+- uint64_t budget=0;
+- nmb_device_answer(gDevice,"deviceLocalHeapSize",0,&budget);
++ uint64_t budget=nmb_device_working_set_budget(gDevice);
+  for(uint64_t limit : {gTurnipLimits[1],gTurnipLimits[3]})
+   if(limit)budget=budget?std::min(budget,limit):limit;
+  return budget;
+ }
+ - (NSUInteger)currentAllocatedSize {uint64_t mc[10]={};return gDevice && nmb_device_memory_counts(gDevice,mc)?(NSUInteger)(mc[0]+mc[2]+mc[3]+mc[4]):0;}
++// Peer transfer rate is undefined on a single unified-memory GPU. Preserve
++// Metal's zero answer on both spellings of the legacy query.
+ - (uint64_t)maxTransferRate {return 0;}
++- (uint64_t)maximumTransferRate {return [self maxTransferRate];}
+ - (BOOL)supportsRaytracing {return NO;}
+ - (BOOL)supportsRaytracingFromRender {return NO;}
+ - (BOOL)supportsPrimitiveMotionBlur {return NO;}
+@@ -7372,10 +7375,13 @@
+ // _MTLDevice's limits (private, iPadOS 27): a pointer to the device's limits struct, whose layout is not published. IconRendering reads
+ // the 2D texture size limits from it at +0x84 and +0x88 (its only use, by disassembly) and refused every icon texture as too large
+ // ("Attempting to create too large MTLTexture (max: 0x0)") with the selector unanswered: Settings' and Spotlight's icons were blank.
+-// Those two words hold the device's 2D size limit (Adreno's 16384); every other word is zero, as the unanswered selector gave.
++// Those two words hold the runtime's current device 2D size limit.
+ - (const void *)limits {
+  static uint32_t words[1024];static dispatch_once_t once;
+- dispatch_once(&once,^{words[0x84/4]=16384;words[0x88/4]=16384;});
++ dispatch_once(&once,^{
++  uint64_t dimension=0;nmb_device_answer(gDevice,"maxTextureDimension2D",0,&dimension);
++  words[0x84/4]=words[0x88/4]=(uint32_t)dimension;
++ });
+  return words;
+ }
+ - (BOOL)supportsDynamicLibraries {return YES;}

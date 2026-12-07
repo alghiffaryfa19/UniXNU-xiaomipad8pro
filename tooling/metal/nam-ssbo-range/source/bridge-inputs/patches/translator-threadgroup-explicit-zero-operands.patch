@@ -1,0 +1,127 @@
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -60,7 +60,7 @@
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 1928;
++pub const SEMANTICS_VERSION: u32 = 1929;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
+--- a/crates/metal2vulkan/src/lower/access/local.rs
++++ b/crates/metal2vulkan/src/lower/access/local.rs
+@@ -92,8 +92,10 @@
+ use crate::pipeline::sym::Stage;
+ use crate::spirv::builder::constructs::{ArmEnd, ArmFn};
+ use crate::spirv::builder::{FunctionBuilder, ModuleBuilder};
+-use crate::spirv::error::BResult;
+-use crate::spirv::ids::{DemoteTy, GlobalId, Value as SValue};
++use crate::spirv::error::{BResult, BuildError, ConstRule};
++use crate::spirv::ids::{
++    ConstId as SConstId, DemoteTy, GlobalId, TypeId as STypeId, Value as SValue,
++};
+ use crate::spirv::ir::{
+     BinOp, ConstBits, Constant, GlslOp, MemAccess, StorageClass, Type as SType,
+ };
+@@ -2291,6 +2293,7 @@
+             strided(fb, words, &each)?;
+         }
+     }
++    let mut zeros = BTreeMap::new();
+     for i in typed {
+         let Some(&(_, g)) = decl.families.access.local.typed.get(i) else {
+             return Err(cx.fail("a zero-filled typed object out of range"));
+@@ -2311,21 +2314,21 @@
+             match inner {
+                 Some((leaf_ty, len)) => {
+                     let len = fb.module().const_value(len)?;
+-                    let null = fb.module().constant(Constant::Null { ty: leaf_ty })?;
+-                    let null = fb.module().const_value(null)?;
++                    let zero = explicit_zero(fb, leaf_ty, &mut zeros)?;
++                    let zero = fb.module().const_value(zero)?;
+                     let each = move |fb: &mut FunctionBuilder<'_>, i: SValue| -> BResult<()> {
+                         let p = fb.access_chain(base, &[c, i])?;
+-                        fb.store(p, null, MemAccess::default())
++                        fb.store(p, zero, MemAccess::default())
+                     };
+                     strided(fb, len, &each)?;
+                 }
+                 None => {
+-                    let null = fb.module().constant(Constant::Null { ty: elem })?;
+-                    let null = fb.module().const_value(null)?;
++                    let zero = explicit_zero(fb, elem, &mut zeros)?;
++                    let zero = fb.module().const_value(zero)?;
+                     let first = fb.binary(BinOp::IEqual, lin, zero_u32)?;
+                     let store: ArmFn<'_, ()> = Box::new(move |fb, _| {
+                         let p = fb.access_chain(base, &[c])?;
+-                        fb.store(p, null, MemAccess::default())?;
++                        fb.store(p, zero, MemAccess::default())?;
+                         Ok(ArmEnd::FallThrough(Vec::new()))
+                     });
+                     fb.if_(&mut (), first, store, None)?;
+@@ -2349,6 +2352,46 @@
+     )
+ }
+ 
++/// A typed fill operand made of scalar zeros and their composites. The memo shares constants
++/// for repeated types within the fixed-size workgroup objects.
++fn explicit_zero(
++    fb: &mut FunctionBuilder<'_>,
++    ty: STypeId,
++    zeros: &mut BTreeMap<STypeId, SConstId>,
++) -> BResult<SConstId> {
++    if let Some(&zero) = zeros.get(&ty) {
++        return Ok(zero);
++    }
++    let value = match fb.module().types().get(ty)?.clone() {
++        SType::Bool | SType::Int { .. } | SType::Float { .. } => Constant::Scalar {
++            ty,
++            bits: ConstBits(0),
++        },
++        SType::Vector { elem, len } => Constant::Composite {
++            ty,
++            parts: vec![explicit_zero(fb, elem, zeros)?; usize::from(len)].into(),
++        },
++        SType::Array { elem, len, .. } => {
++            let count = scalar_const(fb, len)? as usize;
++            Constant::Composite {
++                ty,
++                parts: vec![explicit_zero(fb, elem, zeros)?; count].into(),
++            }
++        }
++        SType::Struct { members, .. } => Constant::Composite {
++            ty,
++            parts: members
++                .iter()
++                .map(|&member| explicit_zero(fb, member, zeros))
++                .collect::<BResult<Box<[_]>>>()?,
++        },
++        _ => return Err(BuildError::Constant(ConstRule::CompositeType)),
++    };
++    let zero = fb.module().constant(value)?;
++    zeros.insert(ty, zero);
++    Ok(zero)
++}
++
+ /// The value of `u32` scalar constant `c`.
+ fn scalar_const(fb: &mut FunctionBuilder<'_>, c: crate::spirv::ids::ConstId) -> BResult<u32> {
+     match &fb.module().consts().get(c)?.kind {
+--- a/crates/metal2vulkan/src/tests/engine_threadgroup_zero_init.rs
++++ b/crates/metal2vulkan/src/tests/engine_threadgroup_zero_init.rs
+@@ -191,6 +191,15 @@
+             "{stem}: zero fill planned"
+         );
+         assert_eq!(initialized_workgroup_variables(&m), 0, "{stem}: no initializer");
++        if zero && !atomic {
++            assert!(
++                m.consts().iter().all(|(_, constant)| !matches!(
++                    constant.kind,
++                    crate::spirv::ir::ConstKind::Plain(crate::spirv::ir::Constant::Null { .. })
++                )),
++                "{stem}: the typed fill uses explicit zero operands"
++            );
++        }
+         let out = run_both(&m, &resources(&plan));
+         if zero {
+             assert_eq!(out, Some(vec![0u32; 64]), "{stem}: every element reads zero");

@@ -12,6 +12,8 @@ import time
 import unittest
 from unittest.mock import patch
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
 from pad_install import INTERRUPT_SIGNALS, Install, Stop, UNITS
 
 HERE = Path(__file__).resolve().parent
@@ -180,3 +182,7 @@ class UnitLockTests(unittest.TestCase):
         with self.run.locks():
             self.assertIn(f"pid={os.getpid()}", self.owner.read_text())
         self.assertFalse(list(self.locks.iterdir()))
+
+
+if __name__ == "__main__":
+    unittest.main()

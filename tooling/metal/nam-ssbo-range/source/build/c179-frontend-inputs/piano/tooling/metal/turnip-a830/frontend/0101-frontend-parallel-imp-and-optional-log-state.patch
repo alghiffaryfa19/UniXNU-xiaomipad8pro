@@ -1,0 +1,23 @@
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -4472,6 +4472,9 @@
+ @end
+ @implementation NBParallelChild
+ - (BOOL)conformsToProtocol:(Protocol *)protocol {return [_target conformsToProtocol:protocol];}
++- (IMP)methodForSelector:(SEL)selector {
++ return [self respondsToSelector:selector]?class_getMethodImplementation(object_getClass(self),selector):nullptr;
++}
+ - (BOOL)respondsToSelector:(SEL)selector {return selector==@selector(endEncoding) || [_target respondsToSelector:selector];}
+ - (NSMethodSignature *)methodSignatureForSelector:(SEL)selector {return [_target methodSignatureForSelector:selector];}
+ - (void)forwardInvocation:(NSInvocation *)invocation {
+@@ -5464,7 +5467,9 @@
+ - (NSUInteger)getBackgroundGPUPriority {return 3;}
+ - (id<MTLCommandBuffer>)commandBufferWithDescriptor:(MTLCommandBufferDescriptor *)d {
+  if(!d)return [self commandBuffer];
+- if(@available(macOS 15.0,iOS 18.0,*))if(d.logState)NBLOG(@"native-metal: command buffer shader log state is unavailable");
++ SEL logState=sel_registerName("logState");
++ if([d respondsToSelector:logState] && ((id (*)(id,SEL))objc_msgSend)(d,logState))
++  NBLOG(@"native-metal: command buffer shader log state is unavailable");
+  return [self makeCommandBufferRetaining:d.retainedReferences options:d.errorOptions];
+ }
+ @end

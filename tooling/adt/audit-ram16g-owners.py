@@ -61,13 +61,14 @@ SOURCES = {
     'running-dt': ('docs/hyp-evidence/memory-map-running-dt.txt',
                    'db825201fbea06a9f4beced20a081f98623dbe3aed31c8df6197cc1c45041f08'),
     'native-dts': ('dts/piano.dts',
-                   'e0e3b0bc128af152ebf0be1994c973e2cfc0d0b5cb8b360d79c49196f10e5568'),
+                   'b505f46dee9ffc8fc6ee1de0962a0f754a5e0583b95983cef34f3451224d4d10'),
     'dt-streams': ('docs/hyp-evidence/iommus-running-dt.txt',
                    'd78e4bf143031fe9f3d9d42bd3148f59145ed859ee58a744ba30f66c860c31b0'),
     'firmware-policy': ('firmware/patches/darwinboot/region0-allow.json',
-                        '63dff9f5bf7fb802366dd524ff404df60cadd1c29c38438b6ce123fedc224245'),
+                        'a3f4d12d5b4ad8b42e88be084ab00fc66862664878961aa05b0ddc652688836f'),
+    # The optional DP arena uses L1[0] in the existing MDSS bank. The identity blocks use L1[2:4].
     'dpu-identity': ('package/PianoDpu/DpuSmmu.h',
-                     '6e12ab4007e64f4e9a2ea2b29f3d2de4cd2c94d984ae32583ad36e84de0fb3ff'),
+                     '3397ecb873b2d8d7ba94e6e5900dcb73f64ed5ae9a20a147fbf6ce2a47326fb9'),
     'publication-contract': ('firmware/patches/darwinboot/0002-DarwinBoot-region1-extra-ram-reserve-and-publish.patch',
                              '8c057187bfa07505354f5268254ba7489047688e74520b136a89a1adfe9046dd'),
 }

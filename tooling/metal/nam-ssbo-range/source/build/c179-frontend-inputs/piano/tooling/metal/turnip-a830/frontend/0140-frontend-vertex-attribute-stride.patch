@@ -1,0 +1,99 @@
+# SPDX-License-Identifier: MIT
+--- NativeBridgeMetalFrontend.mm
++++ NativeBridgeMetalFrontend.mm
+@@ -63,6 +63,9 @@
+ extern "C" bool nmb_command_buffer_may_write_texture(const NmbCommandBuffer *,const NmbTexture *);
+ extern "C" uint32_t nmb_function_constant_bytes(uint64_t);
+ 
++extern "C" bool nmb_render_set_vertex_buffer_with_stride(NmbEncoder *,NmbBuffer *,uint64_t,uint64_t,uint32_t);
++extern "C" bool nmb_render_set_vertex_buffer_offset_with_stride(NmbEncoder *,uint64_t,uint64_t,uint32_t);
++extern "C" bool nmb_render_set_vertex_bytes_with_stride(NmbEncoder *,const void *,size_t,uint64_t,uint32_t);
+ extern "C" const uint8_t *nmb_dynamic_library_air(const NmbDynamicLibrary *,size_t *);
+ extern "C" bool nmb_dynamic_library_serialize(const NmbDynamicLibrary *,const char *);
+ extern "C" bool nmb_library_set_dependencies(NmbLibrary *,NmbDynamicLibrary *const *,uint64_t);
+@@ -4750,11 +4753,21 @@
+ }
+ // Use the bridge's stage numbering for ABI calls and binding diagnostics.
+ - (void)buffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset index:(NSUInteger)index stage:(uint32_t)stage {
++ [self buffer:buffer offset:offset index:index stage:stage stride:MTLAttributeStrideStatic];
++}
++- (void)buffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset index:(NSUInteger)index
++         stage:(uint32_t)stage stride:(NSUInteger)stride {
+  if(buffer && ![(id)buffer isKindOfClass:[NBBuffer class]]){[_commandBuffer refuse:@"foreign buffer"];return;}
+  if(buffer)[_commandBuffer.resourceOwners addObject:buffer];
+  if(gDrawStats)[self noteState:kDSBuffer key:stage<<8|(uint32_t)index object:(__bridge const void *)buffer value:offset];
+  if(dumpMaybe(_commandBuffer))[self dumpBind:buffer?@[buffer,@(offset)]:nil index:index stage:stage];
+- ENCODE([self check:nmb_encoder_set_buffer(self->_handle,stage,buffer?[(NBBuffer *)buffer handle]:nullptr,offset,(uint32_t)index) what:"setBuffer"]);
++ ENCODE(NmbBuffer *handle=buffer?[(NBBuffer *)buffer handle]:nullptr;
++  if(stride==MTLAttributeStrideStatic) {
++   [self check:nmb_encoder_set_buffer(self->_handle,stage,handle,offset,(uint32_t)index) what:"setBuffer"];
++  } else {
++   [self check:nmb_render_set_vertex_buffer_with_stride(self->_handle,handle,offset,stride,(uint32_t)index)
++          what:"setVertexBuffer:offset:attributeStride:atIndex:"];
++  });
+ }
+ - (void)texture:(id<MTLTexture>)texture index:(NSUInteger)index stage:(uint32_t)stage {
+  if(texture && ![(id)texture isKindOfClass:[NBTexture class]]){[_commandBuffer refuse:@"foreign texture"];return;}
+@@ -4823,12 +4836,23 @@
+  [self sampler:(id<MTLSamplerState>)clamped index:index stage:stage];
+ }
+ - (void)bytes:(const void *)bytes length:(NSUInteger)length index:(NSUInteger)index stage:(uint32_t)stage {
++ [self bytes:bytes length:length index:index stage:stage stride:MTLAttributeStrideStatic];
++}
++- (void)bytes:(const void *)bytes length:(NSUInteger)length index:(NSUInteger)index
++        stage:(uint32_t)stage stride:(NSUInteger)stride {
+  if(dumpMaybe(_commandBuffer))[self dumpBind:[NSData dataWithBytes:bytes length:length] index:index stage:stage];
+  if(gDrawStats)[self noteState:kDSBytes key:stage<<8|(uint32_t)index object:nullptr value:hashBytes(bytes,length)];
+- if(!gEncodeThread && !tParallelRecording){[self check:nmb_encoder_set_bytes(_handle,stage,bytes,length,(uint32_t)index) what:"setBytes"];return;}
++ auto bind=[=](const void *data) {
++  if(stride==MTLAttributeStrideStatic)
++   [self check:nmb_encoder_set_bytes(self->_handle,stage,data,length,(uint32_t)index) what:"setBytes"];
++  else
++   [self check:nmb_render_set_vertex_bytes_with_stride(self->_handle,data,length,stride,(uint32_t)index)
++          what:"setVertexBytes:length:attributeStride:atIndex:"];
++ };
++ if(!gEncodeThread && !tParallelRecording){bind(bytes);return;}
+  std::vector<uint8_t> copy;
+  if(bytes && length)copy.assign((const uint8_t *)bytes,(const uint8_t *)bytes+length);
+- ENCODE([self check:nmb_encoder_set_bytes(self->_handle,stage,copy.empty()?nullptr:copy.data(),length,(uint32_t)index) what:"setBytes"]);
++ ENCODE(bind(copy.empty()?nullptr:copy.data()));
+ }
+ - (void)setIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)icb atIndex:(NSUInteger)index {
+  if(icb && ![(id)icb isKindOfClass:[NBIndirectCommandBuffer class]]){[_commandBuffer refuse:@"foreign ICB binding"];return;}
+@@ -4870,10 +4894,18 @@
+ - (void)updateFence:(id<MTLFence>)fence {[self fence:fence stages:0 update:true];}
+ - (void)waitForFence:(id<MTLFence>)fence {[self fence:fence stages:0 update:false];}
+ - (void)offset:(NSUInteger)offset index:(NSUInteger)index stage:(uint32_t)stage {
++ [self offset:offset index:index stage:stage stride:MTLAttributeStrideStatic];
++}
++- (void)offset:(NSUInteger)offset index:(NSUInteger)index stage:(uint32_t)stage stride:(NSUInteger)stride {
+  id bound=_dumpBound[@(stage<<8|(uint32_t)index)];
+  if(gDrawStats)[self noteState:kDSOffset key:stage<<8|(uint32_t)index object:nullptr value:offset];
+  if([bound isKindOfClass:[NSArray class]])[self dumpBind:@[bound[0],@(offset)] index:index stage:stage];
+- ENCODE([self check:nmb_encoder_set_buffer_offset(self->_handle,stage,offset,(uint32_t)index) what:"setBufferOffset"]);
++ ENCODE(if(stride==MTLAttributeStrideStatic) {
++   [self check:nmb_encoder_set_buffer_offset(self->_handle,stage,offset,(uint32_t)index) what:"setBufferOffset"];
++  } else {
++   [self check:nmb_render_set_vertex_buffer_offset_with_stride(self->_handle,offset,stride,(uint32_t)index)
++          what:"setVertexBufferOffset:attributeStride:atIndex:"];
++  });
+ }
+ @end
+ 
+@@ -5057,6 +5089,16 @@
+  ENCODE([self check:nmb_render_set_pipeline(self.handle,pipeline.handle) what:"setRenderPipelineState"]);
+ }
+ - (void)setVertexBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i {[self buffer:b offset:o index:i stage:1];}
++// MoltenVK uses this selector with MTLAttributeStrideStatic even for a static layout.
++- (void)setVertexBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o attributeStride:(NSUInteger)s atIndex:(NSUInteger)i {
++ [self buffer:b offset:o index:i stage:1 stride:s];
++}
++- (void)setVertexBufferOffset:(NSUInteger)o attributeStride:(NSUInteger)s atIndex:(NSUInteger)i {
++ [self offset:o index:i stage:1 stride:s];
++}
++- (void)setVertexBytes:(const void *)p length:(NSUInteger)n attributeStride:(NSUInteger)s atIndex:(NSUInteger)i {
++ [self bytes:p length:n index:i stage:1 stride:s];
++}
+ - (void)setFragmentBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i {[self buffer:b offset:o index:i stage:2];}
+ - (void)setVertexBufferOffset:(NSUInteger)o atIndex:(NSUInteger)i {[self offset:o index:i stage:1];}
+ - (void)setFragmentBufferOffset:(NSUInteger)o atIndex:(NSUInteger)i {[self offset:o index:i stage:2];}

@@ -1,3 +1,4 @@
+diff --git a/bsd/dev/arm64/sysctl.c b/bsd/dev/arm64/sysctl.c
 --- a/bsd/dev/arm64/sysctl.c
 +++ b/bsd/dev/arm64/sysctl.c
 @@ -254,6 +254,10 @@
@@ -11,6 +12,7 @@
  extern size_t piano_boot_guard_format(char *buf, size_t len);
  
  static int
+diff --git a/bsd/kern/kern_shutdown.c b/bsd/kern/kern_shutdown.c
 --- a/bsd/kern/kern_shutdown.c
 +++ b/bsd/kern/kern_shutdown.c
 @@ -184,11 +184,13 @@
@@ -110,6 +112,7 @@
  
  static int
  sd_openlog(vfs_context_t ctx)
+diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
 --- a/iokit/Kernel/IOPMrootDomain.cpp
 +++ b/iokit/Kernel/IOPMrootDomain.cpp
 @@ -29,6 +29,9 @@
@@ -138,6 +141,7 @@
  			service->systemWillShutdown( gPMHaltMessageType);
  
  			// Wait for driver acknowledgement
+diff --git a/iokit/Kernel/IOPlatformExpert.cpp b/iokit/Kernel/IOPlatformExpert.cpp
 --- a/iokit/Kernel/IOPlatformExpert.cpp
 +++ b/iokit/Kernel/IOPlatformExpert.cpp
 @@ -881,6 +881,7 @@
@@ -169,6 +173,8 @@
  	if (gIOPlatform) {
  		// note that this will not necessarily halt or restart the system...
  		// Implementors of this function will check the type and take action accordingly
+diff --git a/osfmk/arm64/halt_site.h b/osfmk/arm64/halt_site.h
+new file mode 100644
 --- /dev/null
 +++ b/osfmk/arm64/halt_site.h
 @@ -0,0 +1,12 @@
@@ -184,6 +190,7 @@
 +};
 +static inline int piano_fw_ours(unsigned v) { return v >= PF_SELECTOR && v <= PF_FASTBOOT; }
 +#endif
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
 --- a/osfmk/arm64/machine_routines.c
 +++ b/osfmk/arm64/machine_routines.c
 @@ -976,6 +976,34 @@
@@ -608,6 +615,8 @@
  		if (piano_halt_trace) {
  			printf("piano-halt: PSCI %s returned %d\n", reboot ? "SYSTEM_RESET" : "SYSTEM_OFF", (int32_t)x0);
  			__builtin_arm_dsb(0xf);
+diff --git a/osfmk/arm64/piano_halt_record.h b/osfmk/arm64/piano_halt_record.h
+new file mode 100644
 --- /dev/null
 +++ b/osfmk/arm64/piano_halt_record.h
 @@ -0,0 +1,65 @@
@@ -676,6 +685,8 @@
 +    }
 +}
 +#endif
+diff --git a/osfmk/arm64/piano_halt_trace.h b/osfmk/arm64/piano_halt_trace.h
+new file mode 100644
 --- /dev/null
 +++ b/osfmk/arm64/piano_halt_trace.h
 @@ -0,0 +1,36 @@
@@ -715,6 +726,8 @@
 +}
 +#endif
 +#endif
+diff --git a/osfmk/arm64/piano_spmi_words.h b/osfmk/arm64/piano_spmi_words.h
+new file mode 100644
 --- /dev/null
 +++ b/osfmk/arm64/piano_spmi_words.h
 @@ -0,0 +1,12 @@
@@ -730,6 +743,7 @@
 +    volatile uint32_t wait_max_us, hold_max_us, last_waiter, last_holder;   // last_*: the latest wait, who waited for whom
 +    volatile uint64_t wait_total_us;
 +} PianoSpmiWords;
+diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
 --- a/osfmk/kern/debug.c
 +++ b/osfmk/kern/debug.c
 @@ -1257,6 +1257,10 @@

@@ -1,0 +1,461 @@
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -2196,6 +2196,7 @@
+ static void completeCompilation(dispatch_block_t handler) {
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),handler);
+ }
++extern "C" bool nmb_function_set_options(NmbFunction *,uint64_t);
+ @interface NBLibrary : NBObject
+ @property(nonatomic) NmbLibrary *handle;
+ @property(nonatomic,strong) id storage;          // what keeps the metallib's bytes mapped: its functions' bitcode, for stitching
+@@ -2208,6 +2209,7 @@
+ @property(nonatomic) NmbFunction *handle;
+ @property(nonatomic,copy) NSString *name;
+ @property(nonatomic) MTLFunctionType functionType;
++@property(nonatomic) MTLFunctionOptions options;
+ @property(nonatomic) std::string constantsText;   // name:type:hex of each constant value it was specialized with (the journal's)
+ @property(nonatomic,strong) NBLibrary *library;      // where it came from (stitching reads its bitcode), and the values it was
+ @property(nonatomic,strong) NSData *bitCodeHashData;
+@@ -2716,6 +2718,10 @@
+  if(!d.name){if(error)*error=nbError(@"a function name is required");return nil;}
+  id<MTLFunction> function=d.constantValues?[self newFunctionWithName:d.name constantValues:d.constantValues error:error]:[self newFunctionWithName:d.name];
+  if(!function){if(error && !d.constantValues)*error=nbError([NSString stringWithFormat:@"function %@: %@",d.name,lastError()]);return nil;}
++ if([(id)function isKindOfClass:[NBFunction class]] && [(NBFunction *)function handle]) {
++  nmb_function_set_options([(NBFunction *)function handle],d.options);
++  [(NBFunction *)function setOptions:d.options];
++ }
+  // The specialized name is the function's name and the name it links under: RenderBox makes IconRendering's clampedPlusL_v1 as
+  // custom_blend, which its fragment functions call (iconservicesagent's custom blends were refused and Core Image crashed).
+  NSString *specialized=d.specializedName;
+@@ -2847,6 +2853,61 @@
+  });
+  return found;
+ }
++struct NmbFunctionHandle;
++extern "C" NmbFunctionHandle *nmb_pipeline_function_handle(const NmbComputePipeline *,const NmbRenderPipeline *,uint64_t,const NmbFunction *);
++extern "C" void nmb_function_handle_release(NmbFunctionHandle *);
++extern "C" bool nmb_function_handle_matches(const NmbFunctionHandle *,const NmbFunctionHandle *);
++extern "C" NmbComputePipeline *nmb_compute_pipeline_add_binary(const NmbComputePipeline *,NmbFunction *const *,size_t);
++extern "C" NmbRenderPipeline *nmb_render_pipeline_new_linkable(NmbDevice *,const NmbRenderPipelineDescriptor *,const NmbPipelineOptions *,uint64_t);
++extern "C" NmbRenderPipeline *nmb_render_pipeline_add_binary(const NmbRenderPipeline *,NmbFunction *const *,size_t,NmbFunction *const *,size_t);
++
++__attribute__((visibility("hidden")))
++@interface NBFunctionHandle : NBObject
++@property(nonatomic) NmbFunctionHandle *handle;
++@property(nonatomic,copy) NSString *name;
++@property(nonatomic) MTLFunctionType functionType;
++@end
++@implementation NBFunctionHandle
++- (void)dealloc {nmb_function_handle_release(_handle);}
++- (NSUInteger)hash {return _name.hash;}
++- (BOOL)isEqual:(id)other {
++ return [other isKindOfClass:[NBFunctionHandle class]] && nmb_function_handle_matches(_handle,[(NBFunctionHandle *)other handle]);
++}
++@end
++
++__attribute__((visibility("hidden")))
++@interface NBBinaryFunction : NBObject
++@property(nonatomic,strong) NBFunction *function;
++@property(nonatomic,copy) NSString *name;
++@end
++@implementation NBBinaryFunction
++- (MTLFunctionType)functionType {return _function.functionType;}
++@end
++
++static NBFunction *binaryFunctionSource(id function) {
++ return [function isKindOfClass:[NBBinaryFunction class]]?[(NBBinaryFunction *)function function]:nil;
++}
++static id<MTLFunctionHandle> pipelineFunctionHandle(const NmbComputePipeline *compute,const NmbRenderPipeline *render,
++                                                   MTLRenderStages stage,id function) {
++ if(![function isKindOfClass:[NBFunction class]])return nil;
++ NBFunction *source=(NBFunction *)function;
++ if(!source.handle)return nil;
++ NmbFunctionHandle *handle=nmb_pipeline_function_handle(compute,render,stage,source.handle);
++ if(!handle)return nil;
++ NBFunctionHandle *result=[NBFunctionHandle new];
++ result.handle=handle;result.name=source.name;result.functionType=source.functionType;
++ return (id<MTLFunctionHandle>)result;
++}
++static bool binaryFunctionHandles(NSArray *functions,std::vector<NmbFunction *> &handles,NSError **error) {
++ for(id function in functions) {
++  if(![function isKindOfClass:[NBBinaryFunction class]]) {
++   if(error)*error=nbError(@"binary function belongs to another device");
++   return false;
++  }
++  handles.push_back([(NBBinaryFunction *)function function].handle);
++ }
++ return true;
++}
+ @interface NBComputePipeline : NBObject
+ @property(nonatomic) NmbComputePipeline *handle;
+ @end
+@@ -2855,6 +2916,33 @@
+ - (MTLResourceID)gpuResourceID {MTLResourceID id_;id_._impl=nmb_compute_pipeline_resource_id(_handle);return id_;}
+ - (NSUInteger)maxTotalThreadsPerThreadgroup {return nmb_compute_pipeline_max_threads(_handle);}
+ - (NSUInteger)threadExecutionWidth {return nmb_compute_pipeline_execution_width(_handle);}
++- (id<MTLFunctionHandle>)functionHandleWithFunction:(id<MTLFunction>)function {
++ return pipelineFunctionHandle(_handle,nullptr,(MTLRenderStages)0,function);
++}
++- (id<MTLFunctionHandle>)functionHandleWithBinaryFunction:(id<MTL4BinaryFunction>)function {
++ return pipelineFunctionHandle(_handle,nullptr,(MTLRenderStages)0,binaryFunctionSource(function));
++}
++- (id<MTLComputePipelineState>)newComputePipelineStateWithBinaryFunctions:(NSArray *)functions error:(NSError **)error {
++ std::vector<NmbFunction *> handles;
++ if(!binaryFunctionHandles(functions,handles,error))return nil;
++ NmbComputePipeline *handle=nmb_compute_pipeline_add_binary(_handle,handles.data(),handles.size());
++ if(!handle){if(error)*error=nbError(lastError());return nil;}
++ NBComputePipeline *state=[NBComputePipeline new];state.handle=handle;state.label=self.label;
++ if(error)*error=nil;return (id<MTLComputePipelineState>)state;
++}
++- (id<MTLComputePipelineState>)newComputePipelineStateWithAdditionalBinaryFunctions:(NSArray *)functions error:(NSError **)error {
++ std::vector<NmbFunction *> handles;
++ for(id function in functions) {
++  if(![function isKindOfClass:[NBFunction class]] || ![(NBFunction *)function handle]) {
++   if(error)*error=nbError(@"foreign function");return nil;
++  }
++  handles.push_back([(NBFunction *)function handle]);
++ }
++ NmbComputePipeline *handle=nmb_compute_pipeline_add_binary(_handle,handles.data(),handles.size());
++ if(!handle){if(error)*error=nbError(lastError());return nil;}
++ NBComputePipeline *state=[NBComputePipeline new];state.handle=handle;state.label=self.label;
++ if(error)*error=nil;return (id<MTLComputePipelineState>)state;
++}
+ @end
+ @interface NBRenderPipeline : NBObject
+ @property(nonatomic) NmbRenderPipeline *handle;
+@@ -2867,6 +2955,26 @@
+ // These states have vertex and fragment stages. Tile pipeline creation is unavailable.
+ - (NSUInteger)maxTotalThreadsPerThreadgroup {return 0;}
+ - (BOOL)threadgroupSizeMatchesTileSize {return NO;}
++- (id<MTLFunctionHandle>)functionHandleWithFunction:(id<MTLFunction>)function stage:(MTLRenderStages)stage {
++ return pipelineFunctionHandle(nullptr,_handle,stage,function);
++}
++- (id<MTLFunctionHandle>)functionHandleWithBinaryFunction:(id<MTL4BinaryFunction>)function stage:(MTLRenderStages)stage {
++ return pipelineFunctionHandle(nullptr,_handle,stage,binaryFunctionSource(function));
++}
++- (id<MTLRenderPipelineState>)newRenderPipelineStateWithBinaryFunctions:(MTL4RenderPipelineBinaryFunctionsDescriptor *)d
++                                                                  error:(NSError **)error {
++ if(!d || d.tileAdditionalBinaryFunctions.count || d.objectAdditionalBinaryFunctions.count || d.meshAdditionalBinaryFunctions.count) {
++  if(error)*error=nbError(@"binary linking requires vertex or fragment stages");return nil;
++ }
++ std::vector<NmbFunction *> vertex,fragment;
++ if(!binaryFunctionHandles(d.vertexAdditionalBinaryFunctions,vertex,error) ||
++    !binaryFunctionHandles(d.fragmentAdditionalBinaryFunctions,fragment,error))return nil;
++ NmbRenderPipeline *handle=nmb_render_pipeline_add_binary(_handle,vertex.data(),vertex.size(),fragment.data(),fragment.size());
++ if(!handle){if(error)*error=nbError(lastError());return nil;}
++ NBRenderPipeline *state=[NBRenderPipeline new];state.handle=handle;state.label=self.label;
++ state.dumpInfo=self.dumpInfo;state.stateFormat=self.stateFormat;
++ if(error)*error=nil;return (id<MTLRenderPipelineState>)state;
++}
+ @end
+ @interface NBSampler : NBObject
+ @property(nonatomic) NmbSampler *handle;
+@@ -6164,6 +6272,234 @@
+ }
+ 
+ // ---- binary archives ----
++static id<MTLFunction> compilerFunction(MTL4FunctionDescriptor *descriptor,MTLFunctionOptions options,
++                                       NSString *name,NSError **error) {
++ MTLFunctionDescriptor *function=[MTLFunctionDescriptor new];
++ function.options=options;
++ if([descriptor isKindOfClass:[MTL4SpecializedFunctionDescriptor class]]) {
++  MTL4SpecializedFunctionDescriptor *specialized=(MTL4SpecializedFunctionDescriptor *)descriptor;
++  function.constantValues=specialized.constantValues;
++  function.specializedName=specialized.specializedName;
++  descriptor=specialized.functionDescriptor;
++ }
++ if(![descriptor isKindOfClass:[MTL4LibraryFunctionDescriptor class]]) {
++  if(error)*error=nbError(@"expected a library function descriptor");return nil;
++ }
++ MTL4LibraryFunctionDescriptor *source=(MTL4LibraryFunctionDescriptor *)descriptor;
++ if(!source.name.length || ![(id)source.library isKindOfClass:[NBLibrary class]]) {
++  if(error)*error=nbError(@"expected a named function from a library on this device");return nil;
++ }
++ function.name=source.name;
++ if(name.length)function.specializedName=name;
++ return [source.library newFunctionWithDescriptor:function error:error];
++}
++
++static NSArray<id<MTLFunction>> *compilerFunctions(NSArray<MTL4FunctionDescriptor *> *descriptors,NSError **error) {
++ NSMutableArray<id<MTLFunction>> *functions=[NSMutableArray arrayWithCapacity:descriptors.count];
++ for(MTL4FunctionDescriptor *descriptor in descriptors) {
++  id<MTLFunction> function=compilerFunction(descriptor,MTLFunctionOptionNone,nil,error);
++  if(!function)return nil;
++  [functions addObject:function];
++ }
++ return functions;
++}
++static MTLLinkedFunctions *compilerLinkedFunctions(MTL4StaticLinkingDescriptor *descriptor,NSError **error) {
++ MTLLinkedFunctions *link=[MTLLinkedFunctions linkedFunctions];
++ link.functions=compilerFunctions(descriptor.functionDescriptors,error);
++ link.privateFunctions=compilerFunctions(descriptor.privateFunctionDescriptors,error);
++ if(!link.functions || !link.privateFunctions)return nil;
++ if(descriptor.groups.count) {
++  if(error)*error=nbError(@"compiler function groups are unavailable");return nil;
++ }
++ return link;
++}
++static MTLComputePipelineDescriptor *compilerCompute(MTL4ComputePipelineDescriptor *source,NSError **error) {
++ MTLSize required=source.requiredThreadsPerThreadgroup;
++ if(!source || required.width || required.height || required.depth || source.options.shaderReflection ||
++    source.supportIndirectCommandBuffers!=MTL4IndirectCommandBufferSupportStateDisabled) {
++  if(error)*error=nbError(@"unsupported Metal 4 compute pipeline options");return nil;
++ }
++ MTLComputePipelineDescriptor *descriptor=[MTLComputePipelineDescriptor new];
++ descriptor.computeFunction=compilerFunction(source.computeFunctionDescriptor,MTLFunctionOptionNone,nil,error);
++ if(!descriptor.computeFunction)return nil;
++ descriptor.linkedFunctions=compilerLinkedFunctions(source.staticLinkingDescriptor,error);
++ if(!descriptor.linkedFunctions)return nil;
++ descriptor.label=source.label;
++ descriptor.maxTotalThreadsPerThreadgroup=source.maxTotalThreadsPerThreadgroup;
++ descriptor.threadGroupSizeIsMultipleOfThreadExecutionWidth=source.threadGroupSizeIsMultipleOfThreadExecutionWidth;
++ descriptor.supportAddingBinaryFunctions=source.supportBinaryLinking;
++ return descriptor;
++}
++static MTLRenderPipelineDescriptor *compilerRender(MTL4PipelineDescriptor *base,NSError **error) {
++ if(![base isKindOfClass:[MTL4RenderPipelineDescriptor class]]) {
++  if(error)*error=nbError(@"expected a vertex render pipeline descriptor");return nil;
++ }
++ MTL4RenderPipelineDescriptor *source=(MTL4RenderPipelineDescriptor *)base;
++ if(source.options.shaderReflection || source.colorAttachmentMappingState ||
++    source.supportIndirectCommandBuffers!=MTL4IndirectCommandBufferSupportStateDisabled) {
++  if(error)*error=nbError(@"unsupported Metal 4 render pipeline options");return nil;
++ }
++ MTLRenderPipelineDescriptor *descriptor=[MTLRenderPipelineDescriptor new];
++ descriptor.vertexFunction=compilerFunction(source.vertexFunctionDescriptor,MTLFunctionOptionNone,nil,error);
++ if(!descriptor.vertexFunction)return nil;
++ if(source.fragmentFunctionDescriptor) {
++  descriptor.fragmentFunction=compilerFunction(source.fragmentFunctionDescriptor,MTLFunctionOptionNone,nil,error);
++  if(!descriptor.fragmentFunction)return nil;
++ }
++ descriptor.vertexLinkedFunctions=compilerLinkedFunctions(source.vertexStaticLinkingDescriptor,error);
++ descriptor.fragmentLinkedFunctions=compilerLinkedFunctions(source.fragmentStaticLinkingDescriptor,error);
++ if(!descriptor.vertexLinkedFunctions || !descriptor.fragmentLinkedFunctions)return nil;
++ descriptor.label=source.label;
++ descriptor.vertexDescriptor=source.vertexDescriptor;
++ descriptor.rasterSampleCount=source.rasterSampleCount;
++ descriptor.rasterizationEnabled=source.rasterizationEnabled;
++ descriptor.alphaToCoverageEnabled=source.alphaToCoverageState==MTL4AlphaToCoverageStateEnabled;
++ descriptor.alphaToOneEnabled=source.alphaToOneState==MTL4AlphaToOneStateEnabled;
++ descriptor.inputPrimitiveTopology=source.inputPrimitiveTopology;
++ descriptor.maxVertexAmplificationCount=source.maxVertexAmplificationCount;
++ descriptor.supportAddingVertexBinaryFunctions=source.supportVertexBinaryLinking;
++ descriptor.supportAddingFragmentBinaryFunctions=source.supportFragmentBinaryLinking;
++ for(NSUInteger i=0;i<8;++i) {
++  MTL4RenderPipelineColorAttachmentDescriptor *color=source.colorAttachments[i];
++  if(color.blendingState==MTL4BlendStateUnspecialized) {
++   if(error)*error=nbError(@"unspecialized blend state is unavailable");return nil;
++  }
++  auto target=descriptor.colorAttachments[i];
++  target.pixelFormat=color.pixelFormat;
++  target.writeMask=color.writeMask;
++  target.blendingEnabled=color.blendingState==MTL4BlendStateEnabled;
++  target.sourceRGBBlendFactor=color.sourceRGBBlendFactor;
++  target.destinationRGBBlendFactor=color.destinationRGBBlendFactor;
++  target.rgbBlendOperation=color.rgbBlendOperation;
++  target.sourceAlphaBlendFactor=color.sourceAlphaBlendFactor;
++  target.destinationAlphaBlendFactor=color.destinationAlphaBlendFactor;
++  target.alphaBlendOperation=color.alphaBlendOperation;
++ }
++ return descriptor;
++}
++
++__attribute__((visibility("hidden")))
++@interface NBCompilerTask : NSObject <MTL4CompilerTask>
++@property(nonatomic,strong) id<MTL4Compiler> compiler;
++@property(atomic) MTL4CompilerTaskStatus status;
++@property(nonatomic,strong) dispatch_group_t done;
++@end
++@implementation NBCompilerTask
++- (void)waitUntilCompleted {dispatch_group_wait(_done,DISPATCH_TIME_FOREVER);}
++@end
++
++static id<MTL4CompilerTask> compilerTask(id<MTL4Compiler> compiler,id (^work)(NSError **),void (^completion)(id,NSError *)) {
++ NBCompilerTask *task=[NBCompilerTask new];
++ task.compiler=compiler;task.done=dispatch_group_create();task.status=MTL4CompilerTaskStatusScheduled;
++ dispatch_group_enter(task.done);
++ compileAsync(^{
++  task.status=MTL4CompilerTaskStatusCompiling;
++  NSError *error=nil;
++  id result=work(&error);
++  task.status=MTL4CompilerTaskStatusFinished;
++  dispatch_group_leave(task.done);
++  if(completion)completeCompilation(^{completion(result,error);});
++ });
++ return task;
++}
++__attribute__((visibility("hidden")))
++@interface NBCompiler : NBObject
++@end
++@implementation NBCompiler
++- (id) pipelineDataSetSerializer {return nil;}
++- (id<MTLLibrary>)newLibraryWithDescriptor:(MTL4LibraryDescriptor *)descriptor error:(NSError **)error {
++ id<MTLLibrary> library=[self.device newLibraryWithSource:descriptor.source options:descriptor.options error:error];
++ library.label=descriptor.name;return library;
++}
++- (id<MTLDynamicLibrary>)newDynamicLibrary:(id<MTLLibrary>)library error:(NSError **)error {
++ return [self.device newDynamicLibrary:library error:error];
++}
++- (id<MTLDynamicLibrary>)newDynamicLibraryWithURL:(NSURL *)url error:(NSError **)error {
++ return [self.device newDynamicLibraryWithURL:url error:error];
++}
++- (id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTL4ComputePipelineDescriptor *)source
++                                                compilerTaskOptions:(MTL4CompilerTaskOptions *)options error:(NSError **)error {
++ return [self newComputePipelineStateWithDescriptor:source dynamicLinkingDescriptor:nil compilerTaskOptions:options error:error];
++}
++- (id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTL4ComputePipelineDescriptor *)source
++                                          dynamicLinkingDescriptor:(MTL4PipelineStageDynamicLinkingDescriptor *)linking
++                                                compilerTaskOptions:(MTL4CompilerTaskOptions *)options error:(NSError **)error {
++ MTLComputePipelineDescriptor *descriptor=compilerCompute(source,error);
++ if(!descriptor)return nil;
++ descriptor.binaryArchives=(NSArray *)options.lookupArchives;
++ descriptor.preloadedLibraries=linking.preloadedLibraries;
++ if(linking.maxCallStackDepth)descriptor.maxCallStackDepth=linking.maxCallStackDepth;
++ if(linking.binaryLinkedFunctions.count)descriptor.supportAddingBinaryFunctions=YES;
++ id<MTLComputePipelineState> pipeline=[self.device newComputePipelineStateWithDescriptor:descriptor options:MTLPipelineOptionNone
++                                                                             reflection:nil error:error];
++ if(pipeline && linking.binaryLinkedFunctions.count)
++  return [pipeline newComputePipelineStateWithBinaryFunctions:linking.binaryLinkedFunctions error:error];
++ return pipeline;
++}
++- (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTL4PipelineDescriptor *)source
++                                               compilerTaskOptions:(MTL4CompilerTaskOptions *)options error:(NSError **)error {
++ return [self newRenderPipelineStateWithDescriptor:source dynamicLinkingDescriptor:nil compilerTaskOptions:options error:error];
++}
++- (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTL4PipelineDescriptor *)source
++                                         dynamicLinkingDescriptor:(MTL4RenderPipelineDynamicLinkingDescriptor *)linking
++                                               compilerTaskOptions:(MTL4CompilerTaskOptions *)options error:(NSError **)error {
++ if(linking.vertexLinkingDescriptor.binaryLinkedFunctions.count || linking.fragmentLinkingDescriptor.binaryLinkedFunctions.count ||
++    linking.tileLinkingDescriptor.binaryLinkedFunctions.count || linking.objectLinkingDescriptor.binaryLinkedFunctions.count ||
++    linking.meshLinkingDescriptor.binaryLinkedFunctions.count) {
++  if(error)*error=nbError(@"compile the render pipeline before adding binary functions");return nil;
++ }
++ MTLRenderPipelineDescriptor *descriptor=compilerRender(source,error);
++ if(!descriptor)return nil;
++ descriptor.binaryArchives=(NSArray *)options.lookupArchives;
++ descriptor.vertexPreloadedLibraries=linking.vertexLinkingDescriptor.preloadedLibraries;
++ descriptor.fragmentPreloadedLibraries=linking.fragmentLinkingDescriptor.preloadedLibraries;
++ return [self.device newRenderPipelineStateWithDescriptor:descriptor error:error];
++}
++- (id<MTL4BinaryFunction>)newBinaryFunctionWithDescriptor:(MTL4BinaryFunctionDescriptor *)descriptor
++                                      compilerTaskOptions:(MTL4CompilerTaskOptions *)options error:(NSError **)error {
++ (void)options;
++ if(!descriptor.name.length || descriptor.options & ~MTL4BinaryFunctionOptionPipelineIndependent) {
++  if(error)*error=nbError(@"unsupported binary function descriptor");return nil;
++ }
++ MTLFunctionOptions flags=MTLFunctionOptionCompileToBinary;
++ if(descriptor.options & MTL4BinaryFunctionOptionPipelineIndependent)flags|=MTLFunctionOptionPipelineIndependent;
++ NBFunction *function=(NBFunction *)compilerFunction(descriptor.functionDescriptor,flags,descriptor.name,error);
++ if(!function || !function.handle)return nil;
++ NBBinaryFunction *result=[NBBinaryFunction new];result.name=descriptor.name;result.function=function;
++ return (id<MTL4BinaryFunction>)result;
++}
++- (id<MTL4CompilerTask>)newLibraryWithDescriptor:(MTL4LibraryDescriptor *)descriptor
++                               completionHandler:(MTLNewLibraryCompletionHandler)handler {
++ MTL4LibraryDescriptor *copy=[descriptor copy];
++ return compilerTask((id<MTL4Compiler>)self,^id(NSError **error){return [self newLibraryWithDescriptor:copy error:error];},
++                     ^(id result,NSError *error){if(handler)handler(result,error);});
++}
++- (id<MTL4CompilerTask>)newComputePipelineStateWithDescriptor:(MTL4ComputePipelineDescriptor *)descriptor
++                                         compilerTaskOptions:(MTL4CompilerTaskOptions *)options
++                                           completionHandler:(MTLNewComputePipelineStateCompletionHandler)handler {
++ MTL4ComputePipelineDescriptor *copy=[descriptor copy];MTL4CompilerTaskOptions *taskOptions=[options copy];
++ return compilerTask((id<MTL4Compiler>)self,^id(NSError **error){
++  return [self newComputePipelineStateWithDescriptor:copy compilerTaskOptions:taskOptions error:error];
++ },^(id result,NSError *error){if(handler)handler(result,error);});
++}
++- (id<MTL4CompilerTask>)newRenderPipelineStateWithDescriptor:(MTL4PipelineDescriptor *)descriptor
++                                        compilerTaskOptions:(MTL4CompilerTaskOptions *)options
++                                          completionHandler:(MTLNewRenderPipelineStateCompletionHandler)handler {
++ MTL4PipelineDescriptor *copy=[descriptor copy];MTL4CompilerTaskOptions *taskOptions=[options copy];
++ return compilerTask((id<MTL4Compiler>)self,^id(NSError **error){
++  return [self newRenderPipelineStateWithDescriptor:copy compilerTaskOptions:taskOptions error:error];
++ },^(id result,NSError *error){if(handler)handler(result,error);});
++}
++- (id<MTL4CompilerTask>)newBinaryFunctionWithDescriptor:(MTL4BinaryFunctionDescriptor *)descriptor
++                                    compilerTaskOptions:(MTL4CompilerTaskOptions *)options
++                                      completionHandler:(MTL4NewBinaryFunctionCompletionHandler)handler {
++ MTL4BinaryFunctionDescriptor *copy=[descriptor copy];MTL4CompilerTaskOptions *taskOptions=[options copy];
++ return compilerTask((id<MTL4Compiler>)self,^id(NSError **error){
++  return [self newBinaryFunctionWithDescriptor:copy compilerTaskOptions:taskOptions error:error];
++ },^(id result,NSError *error){if(handler)handler(result,error);});
++}
++@end
++
+ @interface NBBinaryArchive : NBObject
+ @property(nonatomic) NmbBinaryArchive *handle;
+ @end
+@@ -6188,6 +6524,24 @@
+  if(!nmb_binary_archive_serialize(_handle,url.fileSystemRepresentation))return failWith<BOOL>(error,@"archive serialize",NO);
+  if(error)*error=nil;return YES;
+ }
++- (id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTL4ComputePipelineDescriptor *)source error:(NSError **)error {
++ MTLComputePipelineDescriptor *descriptor=compilerCompute(source,error);
++ if(!descriptor)return nil;
++ descriptor.binaryArchives=@[(id<MTLBinaryArchive>)self];
++ return [self.device newComputePipelineStateWithDescriptor:descriptor options:MTLPipelineOptionFailOnBinaryArchiveMiss
++                                               reflection:nil error:error];
++}
++- (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTL4PipelineDescriptor *)source error:(NSError **)error {
++ MTLRenderPipelineDescriptor *descriptor=compilerRender(source,error);
++ if(!descriptor)return nil;
++ descriptor.binaryArchives=@[(id<MTLBinaryArchive>)self];
++ return [self.device newRenderPipelineStateWithDescriptor:descriptor options:MTLPipelineOptionFailOnBinaryArchiveMiss
++                                              reflection:nil error:error];
++}
++- (id<MTL4BinaryFunction>)newBinaryFunctionWithDescriptor:(MTL4BinaryFunctionDescriptor *)source error:(NSError **)error {
++ (void)source;
++ if(error)*error=nbError(@"archive does not contain a compatible standalone binary function");return nil;
++}
+ @end
+ 
+ static bool pipelineArchives(NSArray *list,std::vector<NmbBinaryArchive *> &archives,NSError **error) {
+@@ -7090,7 +7444,9 @@
+  const uint64_t pipelineBegan=nowUs();const NBCost costBegan=NBCost::now();
+  uint64_t cacheBefore[10]={};if(!gJournalPath.empty())nmb_device_work_stats(gDevice,cacheBefore);
+  uint32_t programVs=0,programFs=0;nbLastProgram(&programVs,&programFs);   // clear what an earlier creation on this thread left
+- NmbRenderPipeline *handle=nmb_render_pipeline_new_with_options(gDevice,p,&creation);gTimePipeline.add(pipelineBegan);
++ const uint64_t binaryStages=(d.supportAddingVertexBinaryFunctions?MTLRenderStageVertex:0) |
++                             (d.supportAddingFragmentBinaryFunctions?MTLRenderStageFragment:0);
++ NmbRenderPipeline *handle=nmb_render_pipeline_new_linkable(gDevice,p,&creation,binaryStages);gTimePipeline.add(pipelineBegan);
+  nbLastProgram(&programVs,&programFs);
+  if(handle && reflection && wantsReflection(options))*reflection=(MTLRenderPipelineReflection *)renderReflection(p);
+  delete p;
+@@ -7166,8 +7522,28 @@
+ // error and builds its pipelines from the shader library instead (RB::Device::render_pipeline_state).
+ - (id)newPipelineLibraryWithFilePath:(NSString *)path error:(NSError **)error {
+  if(error)*error=nbError([NSString stringWithFormat:@"no pipeline library on this GPU: %@",path.lastPathComponent]);
++ return nil;
++}
++- (id<MTL4Compiler>)newCompilerWithDescriptor:(MTL4CompilerDescriptor *)descriptor error:(NSError **)error {
++ if(!descriptor || descriptor.pipelineDataSetSerializer) {
++  if(error)*error=nbError(@"a compiler descriptor without a dataset serializer is required");return nil;
++ }
++ NBCompiler *compiler=[NBCompiler new];compiler.label=descriptor.label;
++ if(error)*error=nil;return (id<MTL4Compiler>)compiler;
++}
++- (id<MTL4Archive>)newArchiveWithURL:(NSURL *)url error:(NSError **)error {
++ if(!url.isFileURL){if(error)*error=nbError(@"a file URL is required");return nil;}
++ MTLBinaryArchiveDescriptor *descriptor=[MTLBinaryArchiveDescriptor new];descriptor.url=url;
++ return (id<MTL4Archive>)[(id<MTLDevice>)self newBinaryArchiveWithDescriptor:descriptor error:error];
++}
++- (id<MTLFunctionHandle>)functionHandleWithFunction:(id<MTLFunction>)function {
++ (void)function;
++ // The backend can only number functions within a concrete pipeline's dispatch table.
+  return nil;
+ }
++- (id<MTLFunctionHandle>)functionHandleWithBinaryFunction:(id<MTL4BinaryFunction>)function {
++ return [self functionHandleWithFunction:(id<MTLFunction>)binaryFunctionSource(function)];
++}
+ - (id<MTLBinaryArchive>)newBinaryArchiveWithDescriptor:(MTLBinaryArchiveDescriptor *)d error:(NSError **)error {
+  if(d.url && !d.url.isFileURL){if(error)*error=nbError(@"a file URL is required");return nil;}
+  NmbBinaryArchive *handle=nmb_binary_archive_new(gDevice,d.url?d.url.fileSystemRepresentation:nullptr);
+@@ -7376,7 +7752,7 @@
+    {"NBQueue","MTLCommandQueue"},{"NBCommandBuffer","MTLCommandBuffer"},{"NBEncoder","MTLCommandEncoder"},
+    {"NBParallelRenderEncoder","MTLParallelRenderCommandEncoder"},{"NBParallelChild","MTLRenderCommandEncoder"},
+    {"NBComputeEncoder","MTLComputeCommandEncoder"},{"NBRenderEncoder","MTLRenderCommandEncoder"},{"NBBlitEncoder","MTLBlitCommandEncoder"},
+-   {"NBHeap","MTLHeap"},{"NBBinaryArchive","MTLBinaryArchive"},{"NBArgumentEncoder","MTLArgumentEncoder"},
++   {"NBHeap","MTLHeap"},{"NBBinaryArchive","MTLBinaryArchive"},{"NBBinaryArchive","MTL4Archive"},{"NBCompiler","MTL4Compiler"},{"NBFunctionHandle","MTLFunctionHandle"},{"NBBinaryFunction","MTL4BinaryFunction"},{"NBArgumentEncoder","MTLArgumentEncoder"},
+    {"NBArgument","MTLBinding"},{"NBReflectedBuffer","MTLBufferBinding"},
+    {"NBReflectedTexture","MTLTextureBinding"},{"NBReflectedThreadgroup","MTLThreadgroupBinding"}};
+   for(const auto &c:conformances){Class k=objc_getClass(c[0]);Protocol *pr=objc_getProtocol(c[1]);if(k&&pr)class_addProtocol(k,pr);}}

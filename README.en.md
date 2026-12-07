@@ -122,6 +122,56 @@ what never does), install (a read-only RAM-boot preview first), upgrade, recover
 **Not possible yet:** a complete build still needs four inputs that are not public; units other than the reference units cannot
 be written; no Linux build host. Details: INSTALL.en.md, "Not yet in place". Nothing from Apple and no vendor firmware is in this
 repository or its releases: the root image and kernel collection are built on your own Mac from the IPSW you download from Apple.
+What is attached to a release and what can be rebuilt from the source: [How to build](#how-to-build).
+
+## How to build
+
+**What is downloadable.** No binary for installation is attached to a release, and none will be: an image carries Apple software
+(macOS, the kernel collection, the trust cache), Microsoft boot files, vendor firmware and per-unit calibration, none of which may
+be redistributed, so every user builds those on their own Mac from their own IPSW and their own tablet. The only binaries attached
+to `v0.2.0-dp2` are the three GPU driver bundle files, `NativeAdrenoMetal`, `nam-gl-compiler` and `libvulkan_freedreno.dylib` with
+`SHA256SUMS`: the trust cache identifies a driver by its CDHash, so the reference build's driver identities should be checkable.
+`tooling/metal/fetch-dp2-gpu-assets.sh` downloads them and checks each against the rows in `tooling/w49-ultimate-r5u9d/release.py`.
+
+What can be rebuilt, in three tiers:
+
+| Tier | What | Needs | Recipe |
+|---|---|---|---|
+| T1 | every userland tool and app; the Turnip Vulkan driver; the Metal driver (`NativeAdrenoMetal`) and its GL compiler | the tag and public sources the scripts fetch | `tooling/userland/stage.py` with `configs/userland.toml`; `tooling/metal/build-turnip-a830.sh` (Mesa `cecc0e96`, Droid-VM/UniXNU `527b8b7a`, the macOS-DroidVM patches and 0001–0023, `MESA_PIN 72651a5e`); [tooling/metal/nam-ssbo-range/README.md](tooling/metal/nam-ssbo-range/README.md) |
+| T2 | the kernel collection | T1 plus Apple's files you supply yourself: the KDK, `ld-classic`, the kext header sets and the IPSW's base kernel collection | [docs/building.md](docs/building.md) |
+| T3 | a bootable image | not yet: the KDK headers and `ld-classic`, the base trust bundle and a clean Data seed are not public (the fourth gap, the GPU driver inputs, is closed by T1) | [docs/INSTALL.en.md](docs/INSTALL.en.md#not-yet-in-place-for-new-users) |
+
+The Metal driver of the reference build was not public before; its complete source (the bridge manifest with its 116 byte-pinned
+patches, the adapter and frontend trees, the plugin and frontend series, the link recipe and the GL compiler) is now under
+`tooling/metal/nam-ssbo-range/`. The kernel collection of the reference build was linked from the developers' private tree, not
+from the tag (second correction below).
+
+**Build identities.** The commit hashes quoted in the tree's docstrings, records and the v0.2.0-dp2 message belong to the
+developers' private lineage and resolve to nothing on GitHub. The same changes are on `main` under these public commits; where a
+row says *private build record*, the source of that binary is not in the public tree.
+
+| Quoted (private) | What it is | On GitHub |
+|---|---|---|
+| `e95034ab` | PianoTouch busy pace (the touch fix) | `291e4a530` |
+| `cb4bd433c` | PianoPower 9 V charge current (the charge fix) | in the tag (`ChargePolicy.c`) |
+| `8675d22a` | per-zone tsens (the A830 source of the kernel link) | `3a6cdb6d3` |
+| `67fd68dc` (`e95034ab` + `cb4bd433c`) | the reference kernel collection's own source tree | private build record: the tag is not this tree |
+| `f6ee055f9`, `3a622114e`, `c8ff2993b` | the on-screen keyboard watcher line | `1777a5ac6` |
+| `35df14c0`, `dcce8fda` | Piano Monitor's signed power readout | `84cf488df` |
+| `18dd3c375` | the installer's panel pre-gate | `81cefb3af` |
+| `145a45bf0`, `3015ccd2` | the still wallpaper, the userland manifest rows | content in the tag |
+| `bffac679` | Turnip's null `cs` to device guard | `tooling/metal/turnip-a830/mesa/0023-turnip-darwin-null-cs-device.patch` |
+| `d8c33782`, `f94fec00`, `293b05c2` | the Metal driver line (head and two bases) | private build record; the source is `tooling/metal/nam-ssbo-range/` |
+| `624bab39` | the metal2vulkan translator base | public: steelbrain/metal2vulkan |
+
+Two corrections to earlier text:
+
+- The tag is **not** the reference kernel's source tree. The kernel collection of `w49-r5u9d` was linked from a private tree
+  (`67fd68dc`) that differs from the tag in 427 compiled-source files; the tag carries the later `main` content, which includes
+  the same three fixes.
+- The maintenance image is pinned to v1.1.0 of the companion Ubuntu port, while that project now serves v1.6.4 to v1.6.7. The
+  reference build's copies under `EFI/UniXNU/Payloads/maint/` hash to `7051dc04` (`Image`), `67a8e4d5` (`initrd.gz`) and
+  `50636eff` (`piano.dtb`); a later release of the port has not been tried.
 
 ## FAQ
 

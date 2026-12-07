@@ -1,0 +1,433 @@
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index f455b663608a3ce99b5a8f8be60844ec96d137c8..b29b1f74793ca4a85780b48812865bba1e9b252f 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -60,7 +60,7 @@ mod tests;
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 1922;
++pub const SEMANTICS_VERSION: u32 = 1923;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
+diff --git a/crates/metal2vulkan/src/memory/alloca.rs b/crates/metal2vulkan/src/memory/alloca.rs
+index 2697dc03c70e6936d5d721582dd32feb9aeb119e..07bacb0f18d568aa8f2259060d0b0cbfff5847d1 100644
+--- a/crates/metal2vulkan/src/memory/alloca.rs
++++ b/crates/metal2vulkan/src/memory/alloca.rs
+@@ -45,9 +45,9 @@ use crate::budget::{tree_bytes, Meter};
+ use crate::device::DeviceProfile;
+ use crate::error::{Error, Feature, LowerFamily, Unsupported};
+ use crate::lower::arith::{self, LoweredConst};
+-use crate::spirv::builder::ModuleBuilder;
++use crate::spirv::builder::{FunctionBuilder, ModuleBuilder};
+ use crate::spirv::error::{BResult, BuildError, Dangling};
+-use crate::spirv::ids::{ConstId, DemoteTy, ScalarTy, TypeId};
++use crate::spirv::ids::{ConstId, DemoteTy, ScalarTy, TypeId, Value as SValue};
+ use crate::spirv::ir::{ConstBits, Constant, Type as SType};
+ 
+ fn not_lowered() -> Error {
+@@ -419,6 +419,83 @@ pub fn spirv_types(mb: &mut ModuleBuilder, t: &TypedTy) -> BResult<(TypeId, Vec<
+     Ok((root, ids))
+ }
+ 
++/// The register representation and emission cost of an aggregate access. The arithmetic
++/// family's scalar and depth bounds also bound the work of changing the composite's shape.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct AggregateAccess {
++    pub register: DemoteTy,
++    pub words: u32,
++}
++
++impl AggregateAccess {
++    pub fn new(register: DemoteTy, m: &mut Meter) -> Result<Self, Error> {
++        fn nodes(ty: &DemoteTy) -> u32 {
++            match ty {
++                DemoteTy::Composite(members) => 1 + members.iter().map(nodes).sum::<u32>(),
++                _ => 1,
++            }
++        }
++        let nodes = nodes(&register);
++        m.tick(nodes)?;
++        m.charge(std::mem::size_of::<Self>() + nodes as usize * std::mem::size_of::<DemoteTy>())?;
++        // Type declarations, extracts, constructs and possible Boolean-vector conversions.
++        Ok(Self {
++            register,
++            words: 32 * nodes,
++        })
++    }
++}
++
++/// Convert a whole typed memory value to its register shape or vice versa. Typed memory keeps
++/// its arrays so their elements can be indexed dynamically. Register aggregates use structs,
++/// and hold Boolean vector members as integer masks. Equal types need no conversion.
++pub fn reshape(fb: &mut FunctionBuilder<'_>, value: SValue, to: TypeId) -> BResult<SValue> {
++    let from = fb.value_ty(value)?;
++    if from == to {
++        return Ok(value);
++    }
++    let mb = fb.module();
++    if let (SType::Vector { elem: src, len }, SType::Vector { elem: dst, .. }) =
++        (mb.types().get(from)?, mb.types().get(to)?)
++    {
++        let lanes = *len;
++        return match (mb.types().get(*src)?, mb.types().get(*dst)?) {
++            (
++                SType::Bool,
++                SType::Int {
++                    width: 32,
++                    signed: false,
++                },
++            ) => arith::ops::bools_to_member(fb, value, lanes),
++            (
++                SType::Int {
++                    width: 32,
++                    signed: false,
++                },
++                SType::Bool,
++            ) => arith::ops::member_to_bools(fb, value, lanes),
++            _ => Err(missing()),
++        };
++    }
++    let members = match mb.types().get(to)? {
++        SType::Struct { members, .. } => members.to_vec(),
++        SType::Array { elem, len, .. } => {
++            let count = mb
++                .consts()
++                .array_len(*len, mb.types())?
++                .ok_or_else(missing)?;
++            vec![*elem; count as usize]
++        }
++        _ => return Err(missing()),
++    };
++    let mut values = Vec::with_capacity(members.len());
++    for (index, member) in members.into_iter().enumerate() {
++        let part = fb.composite_extract(value, &[index as u32])?;
++        values.push(reshape(fb, part, member)?);
++    }
++    fb.composite_construct(to, &values)
++}
++
+ /// One part of an [`Init`], in the held form of its node of the object's [`TypedTy`].
+ #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+ pub enum InitNode {
+diff --git a/crates/metal2vulkan/src/lower/access/local.rs b/crates/metal2vulkan/src/lower/access/local.rs
+index 10eb5c1728b5b3cc172cbc999483ea724a8261cd..c8e0d536a135f376817f439914b02e483997e9f1 100644
+--- a/crates/metal2vulkan/src/lower/access/local.rs
++++ b/crates/metal2vulkan/src/lower/access/local.rs
+@@ -59,7 +59,7 @@
+ //! Not lowered here (`Unsupported{Lowering(Access), NotImplemented}`): pointers into these homes
+ //! stored anywhere else or converted to integers, a compare of pointers into different homes or
+ //! of a pointer that may be null, a signed compare with null, a phi with a constant pointer
+-//! operand, a `select` on a constant condition, and aggregate accesses.
++//! operand, a `select` on a constant condition, and aggregate accesses through an arena.
+ //!
+ //! **An integer threadgroup address** (`inttoptr` of an integer literal) names a byte of Metal's
+ //! threadgroup layout, which the arena is (`memory::plan` places the static objects as Metal does).
+@@ -166,6 +166,8 @@ pub struct TypedAccess {
+     /// An access of a held matrix's elements 0 and 1, or of one of them: the path ends at the
+     /// fragment, which the access loads or stores as is, or one lane of.
+     pub part: Option<alloca::FragmentPart>,
++    /// The value of a whole struct or array, with registers shaped by the arithmetic family.
++    pub aggregate: Option<Box<alloca::AggregateAccess>>,
+ }
+ 
+ impl TypedAccess {
+@@ -181,7 +183,8 @@ impl TypedAccess {
+         };
+         // A held element's lane index.
+         let lane = u32::from(matches!(self.part, Some(alloca::FragmentPart::Lane(_)))) * 4;
+-        chain + dynamic + clamp + fragment + lane + 16
++        let aggregate = self.aggregate.as_ref().map_or(0, |a| a.words);
++        chain + dynamic + clamp + fragment + lane + 16 + aggregate
+     }
+ }
+ 
+@@ -1367,21 +1370,18 @@ fn typed_access(
+     m: &mut Meter,
+ ) -> Result<TypedAccess, Error> {
+     use_home(cx, home, m)?;
+-    // Only scalar and vector accesses (an aggregate access is not lowered).
+-    let leaf = matches!(
+-        cx.entry.module.types().get(ty),
++    let aggregate = match cx.entry.module.types().get(ty) {
++        Some(Type::Struct { .. } | Type::Array { .. }) if !fragments(cx, home) => true,
+         Some(
+             Type::Int(_)
+-                | Type::Half
+-                | Type::BFloat
+-                | Type::Float
+-                | Type::Double
+-                | Type::Vector { .. }
+-        )
+-    );
+-    if !leaf {
+-        return Err(refuse());
+-    }
++            | Type::Half
++            | Type::BFloat
++            | Type::Float
++            | Type::Double
++            | Type::Vector { .. },
++        ) => false,
++        _ => return Err(refuse()),
++    };
+     let held = crate::lower::arith::lowered_type(cx.entry, cx.profile, ty)?;
+     let (obj, count) = object(cx, home)?;
+     let shape = match shape_of(cx, ptr, m)? {
+@@ -1409,7 +1409,7 @@ fn typed_access(
+             if !fits {
+                 return Err(refuse());
+             }
+-            (path, None, Some(part))
++            (path, false, Some(part))
+         }
+         None => {
+             let path = alloca::path(cx.entry, &cx.memory.layouts, obj, count, shape, ty)
+@@ -1419,9 +1419,9 @@ fn typed_access(
+             // hold more (`memory::fragment`).
+             let types = cx.entry.module.types();
+             let fragment = match (fragment::is_matrix(types, ty), fragments(cx, home)) {
+-                (false, false) => None,
+-                (false, true) if !fragment::enters_matrix(types, obj, &path.steps) => None,
+-                (true, true) => Some(held),
++                (false, false) => false,
++                (false, true) if !fragment::enters_matrix(types, obj, &path.steps) => false,
++                (true, true) => true,
+                 _ => return Err(cx.invariant("an access into a simdgroup matrix's fragment")),
+             };
+             (path, fragment, None)
+@@ -1435,6 +1435,11 @@ fn typed_access(
+     };
+     let ptr = local_ptr(cx, ptr, home)?;
+     let value = stored_value(cx, value)?;
++    let (fragment, aggregate) = match (fragment, aggregate) {
++        (true, _) => (Some(held), None),
++        (false, true) => (None, Some(Box::new(alloca::AggregateAccess::new(held, m)?))),
++        (false, false) => (None, None),
++    };
+     Ok(TypedAccess {
+         home,
+         ptr,
+@@ -1445,6 +1450,7 @@ fn typed_access(
+         volatile: false,
+         fragment,
+         part,
++        aggregate,
+     })
+ }
+ 
+@@ -2006,12 +2012,26 @@ fn emit_typed(
+     match stored {
+         None => {
+             let v = fb.load(p, load_access)?;
+-            match &a.fragment {
+-                Some(d) => rebuild(cx, fb, d, v).map(Some),
+-                None => Ok(Some(v)),
++            if let Some(d) = &a.fragment {
++                return rebuild(cx, fb, d, v).map(Some);
+             }
++            if let Some(aggregate) = &a.aggregate {
++                let ty = crate::lower::arith::spirv_type(fb.module(), &aggregate.register)?
++                    .ok_or_else(|| cx.fail("an aggregate load without a register type"))?;
++                return alloca::reshape(fb, v, ty).map(Some);
++            }
++            Ok(Some(v))
+         }
+         Some(v) => {
++            let v = if a.aggregate.is_some() {
++                let ptr_ty = fb.value_ty(p)?;
++                let SType::Pointer { pointee, .. } = *fb.module().types().get(ptr_ty)? else {
++                    return Err(cx.fail("a typed aggregate store without a pointer type"));
++                };
++                alloca::reshape(fb, v, pointee)?
++            } else {
++                v
++            };
+             fb.store(p, v, store_access)?;
+             Ok(None)
+         }
+diff --git a/crates/metal2vulkan/src/tests/engine_access.rs b/crates/metal2vulkan/src/tests/engine_access.rs
+index 4e1d3aa12cc93f30073a48a3af51c72019812c21..e3ec8c27ea87796dd2522fdf8396b8c440e8868a 100644
+--- a/crates/metal2vulkan/src/tests/engine_access.rs
++++ b/crates/metal2vulkan/src/tests/engine_access.rs
+@@ -47,7 +47,7 @@ use crate::pipeline::testing::{
+     compile, engine_dir, link_and_validate, llvm_assemble, meter, typed_module, AssembleError,
+ };
+ use crate::spirv::interp::{run, Buffer, Config, InterpError, Resources};
+-use crate::spirv::ir::{GlobalKind, TypedModule};
++use crate::spirv::ir::{GlobalKind, Inst, Type, TypedModule};
+ use crate::spirv::verify::verify;
+ 
+ /// Profiles with and without 64-bit integers and 8/16-bit storage.
+@@ -466,6 +466,170 @@ fn meta(name: &str) -> String {
+     )
+ }
+ 
++#[test]
++fn typed_aggregate_round_trip_in_private_and_threadgroup_memory() {
++    for (name, space, globals, objects, kind) in [
++        (
++            "private_aggregate",
++            "ptr",
++            "",
++            "%objs = alloca [2 x %Light], align 8",
++            "access.typed",
++        ),
++        (
++            "shared_aggregate",
++            "ptr addrspace(3)",
++            "@objs = internal addrspace(3) global [2 x %Light] undef, align 8",
++            "",
++            "access.threadgroup.typed",
++        ),
++    ] {
++        let objs = if globals.is_empty() { "%objs" } else { "@objs" };
++        let text = format!(
++            r#"{HEADER}
++%Light = type {{ i16, [2 x {{ i64, <2 x i1> }}] }}
++{globals}
++define void @{name}(ptr addrspace(1) %data, ptr addrspace(1) %out, ptr addrspace(1) %params) {{
++entry:
++  {objects}
++  %idx = load i32, ptr addrspace(1) %params, align 4
++  %p = getelementptr [2 x %Light], {space} {objs}, i32 0, i32 %idx
++  %q = getelementptr [2 x %Light], {space} {objs}, i32 0, i32 1
++  store %Light zeroinitializer, {space} %q, align 8
++  store volatile %Light {{ i16 4660, [2 x {{ i64, <2 x i1> }}] [{{ i64, <2 x i1> }} {{ i64 17, <2 x i1> <i1 false, i1 true> }}, {{ i64, <2 x i1> }} {{ i64 81985529216486895, <2 x i1> <i1 true, i1 false> }}] }}, {space} %p, align 8
++  %whole = load volatile %Light, {space} %p, align 8
++  %a = extractvalue %Light %whole, 0
++  %bits = zext i16 %a to i64
++  store i64 %bits, ptr addrspace(1) %out, align 8
++  %field = getelementptr %Light, {space} %p, i32 0, i32 1
++  %other = getelementptr %Light, {space} %q, i32 0, i32 1
++  %array = load [2 x {{ i64, <2 x i1> }}], {space} %field, align 8
++  store [2 x {{ i64, <2 x i1> }}] %array, {space} %other, align 8
++  %check = load %Light, {space} %q, align 8
++  %wide = extractvalue %Light %check, 1, 1, 0
++  %flags = extractvalue %Light %check, 1, 1, 1
++  %flag = extractelement <2 x i1> %flags, i32 0
++  %next = getelementptr i64, ptr addrspace(1) %out, i32 1
++  store i64 %wide, ptr addrspace(1) %next, align 8
++  %last = getelementptr i64, ptr addrspace(1) %out, i32 2
++  %bool = zext i1 %flag to i64
++  store i64 %bool, ptr addrspace(1) %last, align 8
++  %q_head = getelementptr %Light, {space} %q, i32 0, i32 0
++  %tail = load i16, {space} %q_head, align 2
++  %tail_bits = zext i16 %tail to i64
++  %tail_out = getelementptr i64, ptr addrspace(1) %out, i32 3
++  store i64 %tail_bits, ptr addrspace(1) %tail_out, align 8
++  ret void
++}}
++{}"#,
++            meta(name)
++        );
++        let Some(bc) = assemble_text(name, &text) else {
++            return;
++        };
++        for stem in PROFILES {
++            let p = profile_with(stem, true, true);
++            check_l3(&bc, name, &p, stem);
++            let (plan, module) = typed_module(&bc, name, &p).expect("aggregate module");
++            let census = plan.census();
++            for (op, expected) in [("load", 2), ("store", 1)] {
++                let op = if space == "ptr" {
++                    format!("{kind}.{op}.clamped")
++                } else {
++                    format!("{kind}_{op}.clamped")
++                };
++                assert_eq!(census[&op].0, expected, "{stem} {name}: {op}");
++            }
++            let mut volatile = (0, 0);
++            for node in module.blocks().iter().flat_map(|b| &b.insts) {
++                let ptr = match node.inst {
++                    Inst::Load { ptr, access } if access.volatile => {
++                        volatile.0 += 1;
++                        ptr
++                    }
++                    Inst::Store { ptr, access, .. } if access.volatile => {
++                        volatile.1 += 1;
++                        ptr
++                    }
++                    _ => continue,
++                };
++                let ptr = module.value(ptr).expect("pointer value");
++                let Type::Pointer { pointee, .. } =
++                    module.types().get(ptr.ty).expect("pointer type")
++                else {
++                    panic!("{stem} {name}: volatile access without a pointer");
++                };
++                assert!(matches!(
++                    module.types().get(*pointee),
++                    Ok(Type::Struct { .. })
++                ));
++            }
++            assert_eq!(volatile, (1, 1), "{stem} {name}");
++            for index in [0u32, 1, 19] {
++                let res = Resources {
++                    buffers: vec![
++                        bound(1, 0, &[0; 32], 0),
++                        bound(2, 0, &index.to_le_bytes(), 0),
++                    ],
++                    push: push_bytes(&plan, &[]),
++                    spec: Default::default(),
++                };
++                let out = run(&module, &Config::default(), res).expect("aggregate execution");
++                let tail = if index == 0 { 0 } else { 0x1234 };
++                let expected = [0x1234u64, 0x0123_4567_89ab_cdef, 1, tail];
++                let bytes: Vec<_> = expected.into_iter().flat_map(u64::to_le_bytes).collect();
++                assert_eq!(&out.buffers[0], &bytes, "{stem} {name} at {index}");
++            }
++        }
++    }
++}
++
++#[test]
++fn whole_array_load_from_a_typed_constant_global() {
++    let name = "constant_aggregate";
++    let text = format!(
++        r#"{HEADER}
++@table = internal addrspace(2) constant [2 x [2 x i32]] [[2 x i32] [i32 17, i32 42], [2 x i32] [i32 -5, i32 81]], align 4
++define void @{name}(ptr addrspace(1) %data, ptr addrspace(1) %out, ptr addrspace(1) %params) {{
++  %idx = load i32, ptr addrspace(1) %params, align 4
++  %p = getelementptr [2 x [2 x i32]], ptr addrspace(2) @table, i32 0, i32 %idx
++  %array = load [2 x i32], ptr addrspace(2) %p, align 4
++  %a = extractvalue [2 x i32] %array, 0
++  %b = extractvalue [2 x i32] %array, 1
++  %result = sub i32 %b, %a
++  store i32 %result, ptr addrspace(1) %out, align 4
++  ret void
++}}
++{}"#,
++        meta(name)
++    );
++    let Some(bc) = assemble_text(name, &text) else {
++        return;
++    };
++    for stem in PROFILES {
++        let p = profile_with(stem, true, true);
++        check_l3(&bc, name, &p, stem);
++        let (plan, module) = typed_module(&bc, name, &p).expect("constant array module");
++        assert_eq!(plan.census()["access.constant.load.clamped"].0, 1);
++        for (index, expected) in [(0u32, 25u32), (1, 86), (19, 86)] {
++            let res = Resources {
++                buffers: vec![
++                    bound(1, 0, &[0; 4], 0),
++                    bound(2, 0, &index.to_le_bytes(), 0),
++                ],
++                push: push_bytes(&plan, &[]),
++                spec: Default::default(),
++            };
++            let out = run(&module, &Config::default(), res).expect("constant array execution");
++            assert_eq!(
++                out.buffers[0][..4],
++                expected.to_le_bytes(),
++                "{stem} at {index}"
++            );
++        }
++    }
++}
++
+ /// One generated leaf kernel: load `ty` from `data + params[0]` (align `align`) into `out`, or
+ /// store `value` there.
+ struct LeafKernel {

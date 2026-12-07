@@ -1,0 +1,69 @@
+--- a/frontend.mm
++++ b/frontend.mm
+@@ -3675,9 +3675,10 @@
+                           [_dumpPipeline dumpInfo]?:@"no pipeline",_dumpDepth?[_dumpDepth dumpInfo]:@"none"]);
+  for(NSNumber *key in [_dumpBound.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+   const uint32_t k=key.unsignedIntValue;id value=_dumpBound[key];
+-  // Key stage << 8 | index: stages 0-2 buffers and bytes, 4-6 textures, 8-10 samplers (compute, vertex, fragment).
+-  const uint32_t stage=(k>>8)&3,kind=(k>>8)>>2;
+-  NSString *where=[NSString stringWithFormat:@"  %s %s %u",stage==1?"vertex":stage==2?"fragment":"kernel",kind==1?"texture":kind==2?"sampler":"",
++  // The high byte packs three stage bits below the resource kind.
++  const uint32_t stage=(k>>8)&7,kind=(k>>8)>>3;
++  const char *const stages[]={"kernel","vertex","fragment","object","mesh"};
++  NSString *where=[NSString stringWithFormat:@"  %s %s %u",stage<5?stages[stage]:"unknown",kind==1?"texture":kind==2?"sampler":"",
+                    k&0xff];
+   if(kind==1 && [value isKindOfClass:[NBTexture class]]) {
+    NBTexture *t=value;const NmbTextureDescriptor d=t.descriptor;
+@@ -3701,7 +3702,7 @@
+   } else dumpLine(_commandBuffer,[where stringByAppendingString:@" nil"]);
+  }
+ }
+-// Stage 0 compute, 1 vertex, 2 fragment (the bridge's numbering).
++// Use the bridge's stage numbering for ABI calls and binding diagnostics.
+ - (void)buffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset index:(NSUInteger)index stage:(uint32_t)stage {
+  if(buffer && ![(id)buffer isKindOfClass:[NBBuffer class]]){[_commandBuffer refuse:@"foreign buffer"];return;}
+  if(buffer)[_commandBuffer.resourceOwners addObject:buffer];
+@@ -3721,7 +3722,7 @@
+   if(_commandBuffer.dumpTargets.count>before)[_dumpEntries addObject:_commandBuffer.dumpTargets.lastObject];
+  }
+  if(texture)[_commandBuffer.resourceOwners addObject:texture];
+- [self dumpBind:texture index:index stage:stage+4];
++ [self dumpBind:texture index:index stage:stage+8];
+  if(texture && [(NBTexture *)texture surface]) {
+   [_commandBuffer.surfaces addObject:texture];
+   if(texture.usage&MTLTextureUsageShaderWrite)[_commandBuffer.writtenSurfaces addObject:texture];
+@@ -3758,7 +3759,7 @@
+ }
+ - (void)sampler:(id<MTLSamplerState>)sampler index:(NSUInteger)index stage:(uint32_t)stage {
+  if(sampler && ![(id)sampler isKindOfClass:[NBSampler class]]){[_commandBuffer refuse:@"foreign sampler"];return;}
+- [self dumpBind:sampler index:index stage:stage+8];
++ [self dumpBind:sampler index:index stage:stage+16];
+  if(gDrawStats)[self noteState:kDSSampler key:stage<<8|(uint32_t)index object:(__bridge const void *)sampler value:0];
+  ENCODE([self check:nmb_encoder_set_sampler(self->_handle,stage,sampler?[(NBSampler *)sampler handle]:nullptr,(uint32_t)index) what:"setSamplerState"]);
+ }
+@@ -3986,6 +3987,25 @@
+ - (void)setFragmentSamplerStates:(const id<MTLSamplerState> __unsafe_unretained [])s lodMinClamps:(const float [])a lodMaxClamps:(const float [])b withRange:(NSRange)r {
+  for(NSUInteger k=0;k<r.length;k++)[self sampler:s[k] lodMin:a[k] max:b[k] index:r.location+k stage:2];
+ }
++- (void)setObjectBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i {[self buffer:b offset:o index:i stage:NMB_ENCODER_STAGE_OBJECT];}
++- (void)setObjectBufferOffset:(NSUInteger)o atIndex:(NSUInteger)i {[self offset:o index:i stage:NMB_ENCODER_STAGE_OBJECT];}
++- (void)setObjectBuffers:(const id<MTLBuffer> __unsafe_unretained [])b offsets:(const NSUInteger [])o withRange:(NSRange)r {
++ for(NSUInteger k=0;k<r.length;k++)[self buffer:b[k] offset:o[k] index:r.location+k stage:NMB_ENCODER_STAGE_OBJECT];
++}
++- (void)setObjectBytes:(const void *)p length:(NSUInteger)n atIndex:(NSUInteger)i {[self bytes:p length:n index:i stage:NMB_ENCODER_STAGE_OBJECT];}
++- (void)setObjectTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {[self texture:t index:i stage:NMB_ENCODER_STAGE_OBJECT];}
++- (void)setObjectTextures:(const id<MTLTexture> __unsafe_unretained [])t withRange:(NSRange)r {
++ for(NSUInteger k=0;k<r.length;k++)[self texture:t[k] index:r.location+k stage:NMB_ENCODER_STAGE_OBJECT];
++}
++- (void)setObjectSamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)i {[self sampler:s index:i stage:NMB_ENCODER_STAGE_OBJECT];}
++- (void)setObjectSamplerState:(id<MTLSamplerState>)s lodMinClamp:(float)a lodMaxClamp:(float)b atIndex:(NSUInteger)i {[self sampler:s lodMin:a max:b index:i stage:NMB_ENCODER_STAGE_OBJECT];}
++- (void)setObjectSamplerStates:(const id<MTLSamplerState> __unsafe_unretained [])s withRange:(NSRange)r {
++ for(NSUInteger k=0;k<r.length;k++)[self sampler:s[k] index:r.location+k stage:NMB_ENCODER_STAGE_OBJECT];
++}
++- (void)setObjectSamplerStates:(const id<MTLSamplerState> __unsafe_unretained [])s lodMinClamps:(const float [])a lodMaxClamps:(const float [])b withRange:(NSRange)r {
++ for(NSUInteger k=0;k<r.length;k++)[self sampler:s[k] lodMin:a[k] max:b[k] index:r.location+k stage:NMB_ENCODER_STAGE_OBJECT];
++}
++- (void)setMeshBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i {[self buffer:b offset:o index:i stage:NMB_ENCODER_STAGE_MESH];}
+ - (void)setDepthStencilState:(id<MTLDepthStencilState>)state {
+  if(state && ![(id)state isKindOfClass:[NBDepthStencil class]]){[self.commandBuffer refuse:@"foreign depth/stencil state"];return;}
+  if(dumpDescribes())self.dumpDepth=state;

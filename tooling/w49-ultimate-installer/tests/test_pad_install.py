@@ -22,6 +22,8 @@ import unittest
 from unittest.mock import Mock, patch
 from zoneinfo import ZoneInfo
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
 from pad_install import (
     MAILBOX_SIZE, MIB, NVMEM, PAD1_GPT, RAM_WINDOW, UNITS, Install, Stop, main, module_count, sdam_command, verify_live,
 )

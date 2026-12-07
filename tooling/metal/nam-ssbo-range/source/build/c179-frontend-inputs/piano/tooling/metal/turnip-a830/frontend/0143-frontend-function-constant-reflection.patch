@@ -1,0 +1,56 @@
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -2862,8 +2862,53 @@
+  }
+  *result=made;*arguments=list;
+  return true;
++}
++extern "C" bool nmb_function_visit_constants(const NmbFunction *,void *,
++    void (*)(void *,const uint8_t *,size_t,uint32_t,uint32_t,bool));
++
++__attribute__((visibility("hidden")))
++@interface NBFunctionConstant : MTLFunctionConstant
++- (instancetype)initWithName:(NSString *)name type:(MTLDataType)type index:(NSUInteger)index required:(BOOL)required;
++@end
++
++@implementation NBFunctionConstant {
++ NSString *_constantName;
++ MTLDataType _constantType;
++ NSUInteger _constantIndex;
++ BOOL _constantRequired;
++}
++NB_REFLECTION_ANSWERS_MISSING
++- (instancetype)initWithName:(NSString *)name type:(MTLDataType)type index:(NSUInteger)index required:(BOOL)required {
++ if((self=[super init])) {
++  _constantName=[name copy];
++  _constantType=type;
++  _constantIndex=index;
++  _constantRequired=required;
++ }
++ return self;
+ }
++- (NSString *)name {return _constantName;}
++- (MTLDataType)type {return _constantType;}
++- (NSUInteger)index {return _constantIndex;}
++- (BOOL)required {return _constantRequired;}
++@end
++
++static void addFunctionConstant(void *context,const uint8_t *bytes,size_t length,uint32_t type,uint32_t index,bool required) {
++ NSMutableDictionary<NSString *,MTLFunctionConstant *> *constants=(__bridge NSMutableDictionary *)context;
++ NSString *name=[[NSString alloc] initWithBytes:bytes length:length encoding:NSUTF8StringEncoding];
++ constants[name]=[[NBFunctionConstant alloc] initWithName:name type:(MTLDataType)type index:index required:required];
++}
++
+ @implementation NBFunction
++- (NSDictionary<NSString *,MTLFunctionConstant *> *)functionConstantsDictionary {
++ if(!_handle)return @{};
++ NSMutableDictionary<NSString *,MTLFunctionConstant *> *constants=[NSMutableDictionary dictionary];
++ if(!nmb_function_visit_constants(_handle,(__bridge void *)constants,addFunctionConstant)) {
++  NBLOG(@"native-metal: function constants for %@: %@",_name,lastError());
++  return @{};
++ }
++ return [constants copy];
++}
+ // _MTLFunction's returnType and arguments (function reflection above): read once from the function's AIR; nil with one log line
+ // when it states no visible signature or one outside the qualified set.
+ - (void)nb_reflect {

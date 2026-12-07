@@ -1,0 +1,86 @@
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -4007,6 +4007,9 @@
+ @interface NBCommandBuffer : NBObject {
+  std::vector<NBSurfaceLease> surfaceReadLeases;
+  std::vector<NBEncodedSignal> encodedSignals;
++@private
++ // Clients can hold @synchronized(commandBuffer) while waiting for delivery.
++ std::mutex _callbackLock;
+ @public
+  EncodedWork encodedWork;   // the command buffer's single encoder thread, not global counter deltas
+  uint64_t createdUs;
+@@ -4048,7 +4051,7 @@
+ @property(nonatomic,strong) dispatch_group_t handlers;
+ @property(nonatomic,strong) dispatch_group_t schedulingHandlers;
+ @property(atomic) BOOL schedulingDelivered;
+-@property(nonatomic) BOOL completionDelivered;   // under the command buffer monitor
++@property(nonatomic) BOOL completionDelivered;   // under _callbackLock
+ // NATIVE_METAL_DUMP_CB: the textures this command buffer wrote, met while it was encoded (dumpTargets), the render pass's attachments
+ // waiting for their encoder (dumpPending), how many passes and kernels it encoded so far, and whether it is the plugin's own readback.
+ @property(nonatomic,strong) NSMutableArray *dumpTargets,*dumpPending;
+@@ -5921,11 +5924,10 @@
+ // IOGPUMetalCommandBuffer's userDictionary: a mutable dictionary per command buffer, which MPS keeps its per-buffer state in (nil lost it).
+ static char kUserDictionaryKey;
+ - (id)userDictionary {
+- @synchronized(self) {
+-  NSMutableDictionary *dictionary=objc_getAssociatedObject(self,&kUserDictionaryKey);
+-  if(!dictionary){dictionary=[NSMutableDictionary dictionary];objc_setAssociatedObject(self,&kUserDictionaryKey,dictionary,OBJC_ASSOCIATION_RETAIN_NONATOMIC);}
+-  return dictionary;
+- }
++ std::lock_guard<std::mutex> lock(_callbackLock);
++ NSMutableDictionary *dictionary=objc_getAssociatedObject(self,&kUserDictionaryKey);
++ if(!dictionary){dictionary=[NSMutableDictionary dictionary];objc_setAssociatedObject(self,&kUserDictionaryKey,dictionary,OBJC_ASSOCIATION_RETAIN_NONATOMIC);}
++ return dictionary;
+ }
+ // iPadOS 27: QuartzCore names the tasks a command buffer works for (GPU time attribution), on every buffer; there is no such accounting here.
+ - (void)setResponsibleTaskIDs:(const void *)ids count:(NSUInteger)count {(void)ids;(void)count;}
+@@ -6177,7 +6179,8 @@
+ static void runCommandBufferHandlers(NSArray *handlers,NBCommandBuffer *commandBuffer);
+ - (void)addScheduledHandler:(MTLCommandBufferHandler)block {
+  if(!block)return;
+- @synchronized(self) {
++ {
++  std::lock_guard<std::mutex> lock(_callbackLock);
+   if(!_schedulingDelivered){
+    [_scheduledHandlers addObject:[block copy]];return;
+   }
+@@ -6188,7 +6191,8 @@
+ }
+ - (void)addCompletedHandler:(MTLCommandBufferHandler)block {
+  if(!block)return;
+- @synchronized(self) {
++ {
++  std::lock_guard<std::mutex> lock(_callbackLock);
+   if(!_completionDelivered){
+    [_completedHandlers addObject:[block copy]];return;
+   }
+@@ -6252,7 +6256,8 @@
+   if(r.index==self.commitIndex)r.scheduledUs=took;
+  }
+  NSArray *handlers;
+- @synchronized(self){
++ {
++  std::lock_guard<std::mutex> lock(_callbackLock);
+   if(_schedulingDelivered)return;
+   self.schedulingDelivered=YES;
+   handlers=[_scheduledHandlers copy];[_scheduledHandlers removeAllObjects];
+@@ -6288,7 +6293,8 @@
+  surfaceReadLeases.clear();
+  NSArray *scheduledHandlers=nil,*completedHandlers;
+  bool needsScheduling=false;
+- @synchronized(self){
++ {
++  std::lock_guard<std::mutex> lock(_callbackLock);
+   if(!self.schedulingDelivered){
+    // Deliver scheduling even when the submission was refused.
+    self.schedulingDelivered=YES;
+@@ -6412,7 +6418,7 @@
+ - (void)fireEarly {
+  if(!earlyEligible || encodedWork.passes==0 || !earlyOn())return;
+  NSArray *handlers;
+- @synchronized(self){handlers=[_completedHandlers copy];[_completedHandlers removeAllObjects];}
++ {std::lock_guard<std::mutex> lock(_callbackLock);handlers=[_completedHandlers copy];[_completedHandlers removeAllObjects];}
+  if(!handlers.count)return;
+  dispatch_queue_t queue=_queue.completionQueue?:[_queue handlerQueue];
+  dispatch_async(queue,^{runCommandBufferHandlers(handlers,self);});

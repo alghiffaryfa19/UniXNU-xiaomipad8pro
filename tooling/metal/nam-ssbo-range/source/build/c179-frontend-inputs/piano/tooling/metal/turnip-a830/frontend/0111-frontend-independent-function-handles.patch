@@ -1,0 +1,237 @@
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -2938,7 +2938,15 @@
+ }
+ struct NmbFunctionHandle;
+ extern "C" NmbFunctionHandle *nmb_pipeline_function_handle(const NmbComputePipeline *,const NmbRenderPipeline *,uint64_t,const NmbFunction *);
++extern "C" NmbFunctionHandle *nmb_device_function_handle(const NmbDevice *,const NmbFunction *);
+ extern "C" void nmb_function_handle_release(NmbFunctionHandle *);
++struct NmbVisibleTable;
++extern "C" NmbVisibleTable *nmb_visible_table_new(const NmbComputePipeline *,const NmbRenderPipeline *,uint64_t,uint64_t);
++extern "C" void nmb_visible_table_release(NmbVisibleTable *);
++extern "C" uint64_t nmb_visible_table_size(const NmbVisibleTable *);
++extern "C" uint64_t nmb_visible_table_resource_id(const NmbVisibleTable *);
++extern "C" bool nmb_visible_table_set(const NmbVisibleTable *,const NmbFunctionHandle *const *,uint32_t,size_t);
++extern "C" bool nmb_visible_tables_bind(NmbEncoder *,const NmbArgumentEncoder *,uint32_t,const NmbVisibleTable *const *,uint32_t,size_t);
+ extern "C" bool nmb_function_handle_matches(const NmbFunctionHandle *,const NmbFunctionHandle *);
+ extern "C" NmbComputePipeline *nmb_compute_pipeline_add_binary(const NmbComputePipeline *,NmbFunction *const *,size_t);
+ extern "C" NmbRenderPipeline *nmb_render_pipeline_new_linkable(NmbDevice *,const NmbRenderPipelineDescriptor *,const NmbPipelineOptions *,uint64_t);
+@@ -2952,6 +2960,7 @@
+ @end
+ @implementation NBFunctionHandle
+ - (void)dealloc {nmb_function_handle_release(_handle);}
++- (id<MTLDevice>)device {return (id<MTLDevice>)gDeviceObject;}
+ - (NSUInteger)hash {return _name.hash;}
+ - (BOOL)isEqual:(id)other {
+  return [other isKindOfClass:[NBFunctionHandle class]] && nmb_function_handle_matches(_handle,[(NBFunctionHandle *)other handle]);
+@@ -2975,7 +2984,8 @@
+  if(![function isKindOfClass:[NBFunction class]])return nil;
+  NBFunction *source=(NBFunction *)function;
+  if(!source.handle)return nil;
+- NmbFunctionHandle *handle=nmb_pipeline_function_handle(compute,render,stage,source.handle);
++ NmbFunctionHandle *handle=compute || render?nmb_pipeline_function_handle(compute,render,stage,source.handle):
++                                             nmb_device_function_handle(gDevice,source.handle);
+  if(!handle)return nil;
+  NBFunctionHandle *result=[NBFunctionHandle new];
+  result.handle=handle;result.name=source.name;result.functionType=source.functionType;
+@@ -2991,10 +3001,82 @@
+  }
+  return true;
+ }
++__attribute__((visibility("hidden")))
++@interface NBVisibleFunctionTable : NBObject
++@property(nonatomic) NmbVisibleTable *handle;
++@property(nonatomic) NSUInteger functionCount;
++@end
++
++@implementation NBVisibleFunctionTable
++- (void)dealloc {nmb_visible_table_release(_handle);}
++- (NSUInteger)allocatedSize {return nmb_visible_table_size(_handle);}
++- (MTLStorageMode)storageMode {return MTLStorageModeShared;}
++- (MTLCPUCacheMode)cpuCacheMode {return MTLCPUCacheModeDefaultCache;}
++- (MTLHazardTrackingMode)hazardTrackingMode {return MTLHazardTrackingModeTracked;}
++- (MTLResourceOptions)resourceOptions {return MTLResourceHazardTrackingModeTracked;}
++- (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state {(void)state;return MTLPurgeableStateNonVolatile;}
++- (id<MTLHeap>)heap {return nil;}
++- (NSUInteger)heapOffset {return 0;}
++- (BOOL)isAliasable {return NO;}
++- (void)makeAliasable {}
++- (MTLResourceID)gpuResourceID {return {nmb_visible_table_resource_id(_handle)};}
++- (void)setFunction:(id<MTLFunctionHandle>)function atIndex:(NSUInteger)index {
++ id<MTLFunctionHandle> __unsafe_unretained slot=function;
++ [self setFunctions:&slot withRange:NSMakeRange(index,1)];
++}
++- (void)setFunctions:(const id<MTLFunctionHandle> __unsafe_unretained [])functions withRange:(NSRange)range {
++ if(range.location>_functionCount || range.length>_functionCount-range.location || (range.length && !functions)) {
++  NBLOG(@"native-metal: visible function table range is out of bounds");return;
++ }
++ std::vector<const NmbFunctionHandle *> handles;
++ handles.reserve(range.length);
++ for(NSUInteger k=0;k<range.length;++k) {
++  id function=functions[k];
++  if(function && ![function isKindOfClass:[NBFunctionHandle class]]) {
++   NBLOG(@"native-metal: foreign visible function handle");return;
++  }
++  handles.push_back([(NBFunctionHandle *)function handle]);
++ }
++ if(!nmb_visible_table_set(_handle,handles.data(),(uint32_t)range.location,handles.size()))
++  NBLOG(@"native-metal: visible function table: %@",lastError());
++}
++@end
++
++static id<MTLVisibleFunctionTable> newVisibleTable(const NmbComputePipeline *compute,const NmbRenderPipeline *render,
++                                                  uint64_t stage,MTLVisibleFunctionTableDescriptor *descriptor) {
++ if(!descriptor)return nil;
++ NmbVisibleTable *handle=nmb_visible_table_new(compute,render,stage,descriptor.functionCount);
++ if(!handle){NBLOG(@"native-metal: new visible function table: %@",lastError());return nil;}
++ NBVisibleFunctionTable *table=[NBVisibleFunctionTable new];
++ table.handle=handle;table.functionCount=descriptor.functionCount;
++ return (id<MTLVisibleFunctionTable>)table;
++}
++
++static NSArray *visibleTables(const id<MTLVisibleFunctionTable> __unsafe_unretained tables[],NSRange range) {
++ if(range.location>UINT32_MAX || range.length>UINT32_MAX-range.location || (range.length && !tables))return nil;
++ NSMutableArray *owners=[NSMutableArray array];
++ for(NSUInteger i=0;i<range.length;++i) {
++  id table=tables[i];
++  if(table && ![table isKindOfClass:[NBVisibleFunctionTable class]])return nil;
++  [owners addObject:table?:[NSNull null]];
++ }
++ return owners;
++}
++
++static bool bindVisibleTables(NSArray *owners,NSRange range,NmbEncoder *encoder,NmbArgumentEncoder *arguments,uint32_t stage) {
++ std::vector<const NmbVisibleTable *> handles;
++ handles.reserve(owners.count);
++ for(id table in owners)handles.push_back(table==[NSNull null]?nullptr:[(NBVisibleFunctionTable *)table handle]);
++ return nmb_visible_tables_bind(encoder,arguments,stage,handles.data(),(uint32_t)range.location,handles.size());
++}
++
+ @interface NBComputePipeline : NBObject
+ @property(nonatomic) NmbComputePipeline *handle;
+ @end
+ @implementation NBComputePipeline
++- (id<MTLVisibleFunctionTable>)newVisibleFunctionTableWithDescriptor:(MTLVisibleFunctionTableDescriptor *)descriptor {
++ return newVisibleTable(_handle,nullptr,0,descriptor);
++}
+ - (void)dealloc {nmb_compute_pipeline_release(_handle);}
+ - (MTLResourceID)gpuResourceID {MTLResourceID id_;id_._impl=nmb_compute_pipeline_resource_id(_handle);return id_;}
+ - (NSUInteger)maxTotalThreadsPerThreadgroup {return nmb_compute_pipeline_max_threads(_handle);}
+@@ -3033,6 +3115,10 @@
+ @property(nonatomic) uint32_t stateFormat;   // its colour 0 pixel format (the DF rows)
+ @end
+ @implementation NBRenderPipeline
++- (id<MTLVisibleFunctionTable>)newVisibleFunctionTableWithDescriptor:(MTLVisibleFunctionTableDescriptor *)descriptor
++                                                              stage:(MTLRenderStages)stage {
++ return newVisibleTable(nullptr,_handle,stage,descriptor);
++}
+ - (void)dealloc {nmb_render_pipeline_release(_handle);}
+ - (MTLResourceID)gpuResourceID {MTLResourceID id_;id_._impl=nmb_render_pipeline_resource_id(_handle);return id_;}
+ // These states have vertex and fragment stages. Tile pipeline creation is unavailable.
+@@ -3239,6 +3325,15 @@
+ @property(nonatomic,strong) id<MTLBuffer> argumentBuffer;   // the buffer the encoder writes, kept while it is set
+ @end
+ @implementation NBArgumentEncoder
++- (void)setVisibleFunctionTable:(id<MTLVisibleFunctionTable>)table atIndex:(NSUInteger)index {
++ id<MTLVisibleFunctionTable> __unsafe_unretained slot=table;
++ [self setVisibleFunctionTables:&slot withRange:NSMakeRange(index,1)];
++}
++- (void)setVisibleFunctionTables:(const id<MTLVisibleFunctionTable> __unsafe_unretained [])tables withRange:(NSRange)range {
++ NSArray *owners=visibleTables(tables,range);
++ if(!owners){[self foreign:"setVisibleFunctionTables"];return;}
++ if(!bindVisibleTables(owners,range,nullptr,_handle,0))[self refused:"setVisibleFunctionTables"];
++}
+ - (void)dealloc {nmb_argument_encoder_release(_handle);}
+ - (NSUInteger)encodedLength {return (NSUInteger)nmb_argument_encoder_encoded_length(_handle);}
+ - (NSUInteger)alignment {return (NSUInteger)nmb_argument_encoder_alignment(_handle);}
+@@ -3727,6 +3822,8 @@
+ - (void)noteState:(uint32_t)kind key:(uint32_t)key object:(const void *)object value:(uint64_t)value;
+ - (void)noteDraw;
+ - (void)recordEncoderInfo;
++- (void)bindVisibleTables:(const id<MTLVisibleFunctionTable> __unsafe_unretained [])tables
++                    range:(NSRange)range stage:(uint32_t)stage;
+ - (void)closeDebugGroups;
+ - (void)use:(id<MTLResource>)resource usage:(MTLResourceUsage)usage stages:(uint64_t)stages;
+ - (void)useResourceObject:(id<MTLResource>)resource usage:(MTLResourceUsage)usage stages:(uint64_t)stages;
+@@ -4223,6 +4320,12 @@
+   info.debugSignposts=[_signposts copy]?:@[];
+   [_commandBuffer.encoderInfo addObject:info];
+  }
++}
++- (void)bindVisibleTables:(const id<MTLVisibleFunctionTable> __unsafe_unretained [])tables
++                    range:(NSRange)range stage:(uint32_t)stage {
++ NSArray *owners=visibleTables(tables,range);
++ if(!owners){[self.commandBuffer refuse:@"invalid visible function tables"];return;}
++ ENCODE([self check:bindVisibleTables(owners,range,self.handle,nullptr,stage) what:"setVisibleFunctionTables"]);
+ }
+ - (void)sampleCountersInBuffer:(id<MTLCounterSampleBuffer>)buffer atSampleIndex:(NSUInteger)index withBarrier:(BOOL)barrier {
+  if(![(id)buffer isKindOfClass:[NBTimestampSamples class]] || buffer.device!=(id<MTLDevice>)gDeviceObject ||
+@@ -4358,6 +4461,10 @@
+ // an app's argument buffers), made resident by the runtime and kept alive with the command buffer as a bound one is.
+ - (void)use:(id<MTLResource>)resource usage:(MTLResourceUsage)usage stages:(uint64_t)stages {
+  if(!resource)return;
++ if([(id)resource isKindOfClass:[NBVisibleFunctionTable class]]) {
++  [_commandBuffer.resourceOwners addObject:resource];
++  return;
++ }
+  NmbBuffer *buffer=nullptr;NBTexture *target=nil;
+  if([(id)resource isKindOfClass:[NBBuffer class]])buffer=[(NBBuffer *)resource handle];
+  else if([(id)resource isKindOfClass:[NBTexture class]]) {
+@@ -4451,6 +4558,14 @@
+ @property(nonatomic) MTLDispatchType dispatchType;
+ @end
+ @implementation NBComputeEncoder
++- (void)setVisibleFunctionTable:(id<MTLVisibleFunctionTable>)table atBufferIndex:(NSUInteger)index {
++ id<MTLVisibleFunctionTable> __unsafe_unretained slot=table;
++ [self bindVisibleTables:&slot range:NSMakeRange(index,1) stage:0];
++}
++- (void)setVisibleFunctionTables:(const id<MTLVisibleFunctionTable> __unsafe_unretained [])tables
++                withBufferRange:(NSRange)range {
++ [self bindVisibleTables:tables range:range stage:0];
++}
+ - (void)setComputePipelineState:(id<MTLComputePipelineState>)state {
+  if(![(id)state isKindOfClass:[NBComputePipeline class]]){[self.commandBuffer refuse:@"foreign compute pipeline"];return;}
+  ENCODE([self check:nmb_compute_set_pipeline(self.handle,[(NBComputePipeline *)state handle]) what:"setComputePipelineState"]);
+@@ -4557,6 +4672,22 @@
+ }
+ static bool nbRenderBarriers() {return nbBarrierPolicy()!=NBBarriersNone;}
+ @implementation NBRenderEncoder
++- (void)setVertexVisibleFunctionTable:(id<MTLVisibleFunctionTable>)table atBufferIndex:(NSUInteger)index {
++ id<MTLVisibleFunctionTable> __unsafe_unretained slot=table;
++ [self bindVisibleTables:&slot range:NSMakeRange(index,1) stage:1];
++}
++- (void)setVertexVisibleFunctionTables:(const id<MTLVisibleFunctionTable> __unsafe_unretained [])tables
++                      withBufferRange:(NSRange)range {
++ [self bindVisibleTables:tables range:range stage:1];
++}
++- (void)setFragmentVisibleFunctionTable:(id<MTLVisibleFunctionTable>)table atBufferIndex:(NSUInteger)index {
++ id<MTLVisibleFunctionTable> __unsafe_unretained slot=table;
++ [self bindVisibleTables:&slot range:NSMakeRange(index,1) stage:2];
++}
++- (void)setFragmentVisibleFunctionTables:(const id<MTLVisibleFunctionTable> __unsafe_unretained [])tables
++                        withBufferRange:(NSRange)range {
++ [self bindVisibleTables:tables range:range stage:2];
++}
+ // A panel-sized pass into an IOSurface (WindowServer's and the windows' framebuffers): no barrier there (see kBarrierMaxPassPixels)
+ // unless piano-metal-barriers=all. Each one left out is on stderr (rate-limited), so a run shows whether a client asked for them.
+ - (BOOL)barrierUnsafePass {
+@@ -8024,9 +8155,7 @@
+  return (id<MTL4Archive>)[(id<MTLDevice>)self newBinaryArchiveWithDescriptor:descriptor error:error];
+ }
+ - (id<MTLFunctionHandle>)functionHandleWithFunction:(id<MTLFunction>)function {
+- (void)function;
+- // The backend can only number functions within a concrete pipeline's dispatch table.
+- return nil;
++ return pipelineFunctionHandle(nullptr,nullptr,(MTLRenderStages)0,function);
+ }
+ - (id<MTLFunctionHandle>)functionHandleWithBinaryFunction:(id<MTL4BinaryFunction>)function {
+  return [self functionHandleWithFunction:(id<MTLFunction>)binaryFunctionSource(function)];
+@@ -8238,7 +8367,7 @@
+    {"NBDepthStencil","MTLDepthStencilState"},{"NBEvent","MTLEvent"},{"NBSharedEvent","MTLSharedEvent"},{"NBFence","MTLFence"},
+    {"NBQueue","MTLCommandQueue"},{"NBCommandBuffer","MTLCommandBuffer"},{"NBEncoder","MTLCommandEncoder"},
+    {"NBParallelRenderEncoder","MTLParallelRenderCommandEncoder"},{"NBParallelChild","MTLRenderCommandEncoder"},
+-   {"NBTimestampHeap","MTL4CounterHeap"},
++   {"NBTimestampHeap","MTL4CounterHeap"},{"NBVisibleFunctionTable","MTLVisibleFunctionTable"},
+    {"NBComputeEncoder","MTLComputeCommandEncoder"},{"NBRenderEncoder","MTLRenderCommandEncoder"},{"NBBlitEncoder","MTLBlitCommandEncoder"},
+    {"NBHeap","MTLHeap"},{"NBResidencySet","MTLResidencySet"},{"NBBinaryArchive","MTLBinaryArchive"},{"NBBinaryArchive","MTL4Archive"},{"NBCompiler","MTL4Compiler"},{"NBFunctionHandle","MTLFunctionHandle"},{"NBBinaryFunction","MTL4BinaryFunction"},{"NBArgumentEncoder","MTLArgumentEncoder"},
+    {"NBArgument","MTLBinding"},{"NBReflectedBuffer","MTLBufferBinding"},

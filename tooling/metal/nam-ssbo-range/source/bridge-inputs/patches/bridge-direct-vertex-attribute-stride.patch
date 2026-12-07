@@ -1,0 +1,71 @@
+# SPDX-License-Identifier: MIT
+--- a/bridge/NativeMetalObjects.rs
++++ b/bridge/NativeMetalObjects.rs
+@@ -2651,7 +2651,9 @@
+                 inputs.attributes.insert(i as u32, VertexAttributeDescriptor::new(raw::<VertexFormat>(a.format, "vertex format")?,
+                                                                                     a.offset as u32, a.buffer as u32));
+                 if let Some(l) = d.layouts.get(a.buffer as usize) {
+-                    let mut layout = VertexBufferLayoutDescriptor::new(Some(l.stride as u32));
++                    // Metal's MTLBufferLayoutStrideDynamic is NSUIntegerMax.
++                    let stride = (l.stride != u64::MAX).then_some(l.stride as u32);
++                    let mut layout = VertexBufferLayoutDescriptor::new(stride);
+                     layout.step_function = raw::<VertexStepFunction>(l.step_function, "step function")?;
+                     layout.step_rate = l.step_rate as u32;
+                     inputs.layouts.insert(a.buffer as u32, layout);
+@@ -4392,6 +4394,56 @@
+     })
+ }
+ 
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_render_set_vertex_buffer_with_stride(
++    encoder: *mut NmbEncoder, buffer: *const NmbBuffer, offset: u64, stride: u64, index: u32,
++) -> bool {
++    guard(false, || {
++        let buffer = optional(buffer)?.map(|b| &b.0);
++        let NmbEncoder::Render(render) = get_mut(encoder)? else {
++            return Err(bad_stage(VERTEX));
++        };
++        render.set_vertex_buffer_with_stride(buffer, offset, stride, index)
++            .map_err(e("set vertex buffer with stride"))?;
++        Ok(true)
++    })
++}
++
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_render_set_vertex_buffer_offset_with_stride(
++    encoder: *mut NmbEncoder, offset: u64, stride: u64, index: u32,
++) -> bool {
++    guard(false, || {
++        let NmbEncoder::Render(render) = get_mut(encoder)? else {
++            return Err(bad_stage(VERTEX));
++        };
++        render.set_vertex_buffer_offset_with_stride(offset, stride, index)
++            .map_err(e("set vertex buffer offset with stride"))?;
++        Ok(true)
++    })
++}
++
++/// # Safety
++/// `bytes` holds `length` bytes.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn nmb_render_set_vertex_bytes_with_stride(
++    encoder: *mut NmbEncoder, bytes: *const c_void, length: usize, stride: u64, index: u32,
++) -> bool {
++    guard(false, || {
++        if bytes.is_null() {
++            return Err("null bytes".into());
++        }
++        let NmbEncoder::Render(render) = get_mut(encoder)? else {
++            return Err(bad_stage(VERTEX));
++        };
++        // SAFETY: the caller's contract.
++        let bytes = unsafe { std::slice::from_raw_parts(bytes.cast::<u8>(), length) };
++        render.set_vertex_bytes_with_stride(bytes, stride, index)
++            .map_err(e("set vertex bytes with stride"))?;
++        Ok(true)
++    })
++}
++
+ /// # Safety
+ /// `bytes` holds `length` bytes.
+ #[unsafe(no_mangle)]

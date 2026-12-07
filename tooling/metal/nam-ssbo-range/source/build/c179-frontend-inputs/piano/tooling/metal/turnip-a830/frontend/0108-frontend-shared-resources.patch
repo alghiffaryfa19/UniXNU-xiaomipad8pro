@@ -1,0 +1,276 @@
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -5,10 +5,10 @@
+ // Every result comes from the runtime and the GPU: a refused call returns nil/NO with the runtime's reason, an encoder call the runtime
+ // refuses fails its command buffer (status Error, handlers run) instead of being dropped. A selector this frontend does not implement is
+ // reported through the missing-selector hook before the usual exception, so a hardware run names the gap.
+-// Shared events work within this process (no cross-process handle yet). Not yet implemented here: heaps, argument buffers, indirect commands, drawables/presentation.
+ #import <Foundation/Foundation.h>
+ #import <Metal/Metal.h>
+ #import <IOSurface/IOSurfaceRef.h>
++#import <IOSurface/IOSurfaceObjC.h>
+ #include <IOKit/IOReturn.h>
+ #import <objc/runtime.h>
+ #import <objc/message.h>
+@@ -1458,6 +1458,7 @@
+ };
+ using NBSurfaceLease=std::shared_ptr<NBSurfaceGeneration>;
+ using NBSurfaceRestore=NBSurfaceLease (^)(void);
++@class NBSharedTextureHandle;
+ @interface NBTexture : NBObject {
+  std::unique_ptr<SurfaceResidency<NBSurfaceGeneration>> _residency;
+  NBSurfaceRestore _restore;
+@@ -1474,6 +1475,8 @@
+ @property(nonatomic) NmbTextureDescriptor descriptor;
+ @property(nonatomic,strong) NBBuffer *buffer;
+ @property(nonatomic) IOSurfaceRef surface;
++@property(nonatomic) NSUInteger surfacePlane;
++@property(nonatomic,copy) MTLTextureDescriptor *shareRecipe;
+ @property(nonatomic) NSUInteger offset,rowBytes;
+ @property(nonatomic,strong) id<MTLTexture> parent;
+ @property(nonatomic,strong) id<MTLHeap> parentHeap;
+@@ -1941,7 +1944,59 @@
+  if(gMemorylessSizeClasses.fetch_or(1ull<<(bucket&63))&(1ull<<(bucket&63)))return;
+  NBLOG(@"native-metal: memoryless texture fmt %llu %llux%llu (%llu bytes): backed as private, reported Memoryless (size class 2^%u)",
+   (unsigned long long)d.format,(unsigned long long)d.width,(unsigned long long)d.height,(unsigned long long)answer[0],bucket);
++}
++extern "C" uint64_t nmb_device_linear_texel_size(const NmbDevice *,uint64_t);
++static bool sharedTextureShape(MTLTextureDescriptor *d) {
++ return d && d.textureType==MTLTextureType2D && d.width && d.height &&
++        d.width<=IOSurfaceGetPropertyMaximum(kIOSurfaceWidth) && d.height<=IOSurfaceGetPropertyMaximum(kIOSurfaceHeight) &&
++        d.depth==1 && d.mipmapLevelCount==1 && d.arrayLength==1 && d.sampleCount==1 &&
++        (d.storageMode==MTLStorageModeShared || d.storageMode==MTLStorageModePrivate);
+ }
++
++__attribute__((visibility("hidden")))
++@interface NBSharedTextureHandle : MTLSharedTextureHandle
++@property(nonatomic,strong) IOSurface *surface;
++@property(nonatomic,copy) MTLTextureDescriptor *recipe;
++@property(nonatomic,copy) NSString *textureLabel;
++@property(nonatomic) uint64_t registry;
++@end
++@implementation NBSharedTextureHandle
+++ (BOOL)supportsSecureCoding {return YES;}
++- (NSString *)label {return _textureLabel;}
++- (id<MTLDevice>)device {return gDeviceObject;}
++- (instancetype)initWithCoder:(NSCoder *)coder {
++ if(!(self=[super init]))return nil;
++ _surface=[coder decodeObjectOfClass:[IOSurface class] forKey:@"surface"];
++ _textureLabel=[coder decodeObjectOfClass:[NSString class] forKey:@"label"];
++ _registry=(uint64_t)[coder decodeInt64ForKey:@"registry"];
++ IOSurfaceRef ref=(__bridge IOSurfaceRef)_surface;
++ if(!ref || IOSurfaceGetPlaneCount(ref))return nil;
++ _recipe=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:(MTLPixelFormat)[coder decodeInt64ForKey:@"format"]
++                        width:IOSurfaceGetWidth(ref) height:IOSurfaceGetHeight(ref) mipmapped:NO];
++ _recipe.resourceOptions=(MTLResourceOptions)[coder decodeInt64ForKey:@"options"];
++ _recipe.usage=(MTLTextureUsage)[coder decodeInt64ForKey:@"usage"];
++ _recipe.allowGPUOptimizedContents=[coder decodeBoolForKey:@"optimized"];
++ MTLTextureSwizzleChannels channels;
++ size_t length=0;
++ const uint8_t *bytes=[coder decodeBytesForKey:@"swizzle" returnedLength:&length];
++ if(!bytes || length!=sizeof(channels))return nil;
++ memcpy(&channels,bytes,sizeof(channels));
++ _recipe.swizzle=channels;
++ return sharedTextureShape(_recipe)?self:nil;
++}
++- (void)encodeWithCoder:(NSCoder *)coder {
++ [coder encodeObject:_surface forKey:@"surface"];
++ [coder encodeObject:_textureLabel forKey:@"label"];
++ [coder encodeInt64:(int64_t)_registry forKey:@"registry"];
++ [coder encodeInt64:(int64_t)_recipe.pixelFormat forKey:@"format"];
++ [coder encodeInt64:(int64_t)_recipe.resourceOptions forKey:@"options"];
++ [coder encodeInt64:(int64_t)_recipe.usage forKey:@"usage"];
++ [coder encodeBool:_recipe.allowGPUOptimizedContents forKey:@"optimized"];
++ MTLTextureSwizzleChannels channels=_recipe.swizzle;
++ [coder encodeBytes:(const uint8_t *)&channels length:sizeof(channels) forKey:@"swizzle"];
++}
++@end
++
+ @implementation NBTexture
+ @synthesize handle=_handle;
+ - (void)allowResidencyEviction:(NBBuffer *)buffer restore:(NBSurfaceRestore)restore {
+@@ -1995,7 +2050,15 @@
+  uint64_t answer[2]={};NmbTextureDescriptor descriptor=_descriptor;
+  return nmb_device_heap_texture_size_and_align(gDevice,&descriptor,answer)?answer[0]:0;
+ }
+-- (NSUInteger)iosurfacePlane {return 0;}
++- (NSUInteger)iosurfacePlane {return _surfacePlane;}
++- (BOOL)isShareable {return _shareRecipe!=nil;}
++- (MTLSharedTextureHandle *)newSharedTextureHandle {
++ if(!_shareRecipe || !_surface)return nil;
++ NBSharedTextureHandle *handle=[NBSharedTextureHandle new];
++ handle.surface=(__bridge IOSurface *)_surface;handle.recipe=_shareRecipe;
++ handle.textureLabel=self.label;handle.registry=gRegistryID;
++ return handle;
++}
+ - (id<MTLBuffer>)buffer {return _surface?nil:(id<MTLBuffer>)_buffer;}
+ - (NSUInteger)bufferOffset {return _offset;}
+ - (NSUInteger)bufferBytesPerRow {return _rowBytes;}
+@@ -2015,7 +2078,7 @@
+  if(!handle){NBLOG(@"native-metal: texture view refused: %@",lastError());return nil;}
+  NBTexture *view=[NBTexture new];view.handle=handle;NmbTextureDescriptor descriptor;nmb_texture_describe(handle,&descriptor);view.descriptor=descriptor;
+  view.parent=(id<MTLTexture>)self;view.buffer=_buffer;view.offset=_offset;view.rowBytes=_rowBytes;
+- if(_surface){view.surface=(IOSurfaceRef)CFRetain(_surface);[view countUse];}
++ if(_surface){view.surface=(IOSurfaceRef)CFRetain(_surface);view.surfacePlane=_surfacePlane;[view countUse];}
+  return (id<MTLTexture>)view;
+ }
+ - (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)format {
+@@ -3255,7 +3318,52 @@
+ @implementation NBEvent
+ - (void)dealloc {nmb_event_release(_handle);}
+ @end
++extern "C" bool nmb_shared_event_attach(const NmbEvent *,void *,uint64_t (*)(void *,uint64_t),void (*)(void *));
++
++struct NBSharedEventPage {uint64_t magic,value;};
++static constexpr uint64_t kSharedEventPage=0x4e414d45564e5431; // NAM event timeline, version 1
++static NBSharedEventPage *sharedEventPage(IOSurface *surface) {
++ IOSurfaceRef ref=(__bridge IOSurfaceRef)surface;
++ if(!ref || IOSurfaceGetWidth(ref) || IOSurfaceGetPlaneCount(ref) || IOSurfaceGetAllocSize(ref)<sizeof(NBSharedEventPage))return nullptr;
++ auto *page=static_cast<NBSharedEventPage *>(IOSurfaceGetBaseAddress(ref));
++ if(!page || ((uintptr_t)page%alignof(NBSharedEventPage)))return nullptr;
++ return page;
++}
++static void releaseSharedEventSurface(void *context) {CFRelease(context);}
++static uint64_t mergeSharedEventValue(void *context,uint64_t value) {
++ auto *page=static_cast<NBSharedEventPage *>(IOSurfaceGetBaseAddress((IOSurfaceRef)context));
++ uint64_t previous=__atomic_load_n(&page->value,__ATOMIC_ACQUIRE);
++ while(previous<value) {
++  if(__atomic_compare_exchange_n(&page->value,&previous,value,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))
++   return value;
++ }
++ return previous;
++}
++
++__attribute__((visibility("hidden")))
++@interface NBSharedEventHandle : MTLSharedEventHandle
++@property(nonatomic,strong) IOSurface *surface;
++@property(nonatomic,copy) NSString *eventLabel;
++@end
++@implementation NBSharedEventHandle
+++ (BOOL)supportsSecureCoding {return YES;}
++- (NSString *)label {return _eventLabel;}
++- (instancetype)initWithCoder:(NSCoder *)coder {
++ if(!(self=[super init]))return nil;
++ _surface=[coder decodeObjectOfClass:[IOSurface class] forKey:@"surface"];
++ _eventLabel=[coder decodeObjectOfClass:[NSString class] forKey:@"label"];
++ NBSharedEventPage *page=sharedEventPage(_surface);
++ return page && page->magic==kSharedEventPage?self:nil;
++}
++- (void)encodeWithCoder:(NSCoder *)coder {
++ [coder encodeObject:_surface forKey:@"surface"];
++ [coder encodeObject:_eventLabel forKey:@"label"];
++}
++@end
++
+ @interface NBSharedEvent : NBEvent
++@property(nonatomic,strong) IOSurface *timelineSurface;
++- (BOOL)attachTimeline:(IOSurface *)surface;
+ @end
+ static void notified(void *context,uint64_t value);
+ @implementation NBSharedEvent
+@@ -3267,15 +3375,32 @@
+  if(!block)return;
+  dispatch_queue_t queue=listener.dispatchQueue?:dispatch_get_global_queue(QOS_CLASS_DEFAULT,0);
+  NSArray *job=@[self,queue,[block copy]];
+- if(!nmb_shared_event_notify(self.handle,value,notified,(__bridge_retained void *)job)) {
+-  (void)(__bridge_transfer NSArray *)(__bridge void *)job;
++ void *context=(__bridge_retained void *)job;
++ if(!nmb_shared_event_notify(self.handle,value,notified,context)) {
++  (void)(__bridge_transfer id)context;
+   NBLOG(@"native-metal: notifyListener refused: %@",lastError());
+  }
+ }
+-// A handle for another process needs a kernel-backed event this bridge does not have yet: refused, never a handle that could not work.
++- (BOOL)attachTimeline:(IOSurface *)surface {
++ NBSharedEventPage *page=sharedEventPage(surface);
++ if(!page || page->magic!=kSharedEventPage)return NO;
++ void *owned=(__bridge_retained void *)surface;
++ if(!nmb_shared_event_attach(self.handle,owned,mergeSharedEventValue,releaseSharedEventSurface))return NO;
++ _timelineSurface=surface;
++ return YES;
++}
+ - (MTLSharedEventHandle *)newSharedEventHandle {
+- if(gMissing)gMissing("NBSharedEvent","newSharedEventHandle (cross-process)");
+- return nil;
++ @synchronized(self) {
++  if(!_timelineSurface) {
++   IOSurface *surface=[[IOSurface alloc] initWithProperties:@{IOSurfacePropertyKeyAllocSize:@(sizeof(NBSharedEventPage))}];
++   NBSharedEventPage *page=sharedEventPage(surface);
++   if(!page)return nil;
++   *page={kSharedEventPage,0};
++   if(![self attachTimeline:surface])return nil;
++  }
++  NBSharedEventHandle *handle=[NBSharedEventHandle new];handle.surface=_timelineSurface;handle.eventLabel=self.label;
++  return handle;
++ }
+ }
+ @end
+ static void notified(void *context,uint64_t value) {
+@@ -7052,6 +7177,14 @@
+ - (id<MTLSharedEvent>)newSharedEvent {
+  NmbEvent *handle=nmb_event_new(gDevice,true);if(!handle)return nil;
+  NBSharedEvent *event=[NBSharedEvent new];event.handle=handle;return (id<MTLSharedEvent>)event;
++}
++- (id<MTLSharedEvent>)newSharedEventWithHandle:(MTLSharedEventHandle *)source {
++ if(![source isKindOfClass:[NBSharedEventHandle class]])return nil;
++ NBSharedEventHandle *handle=(NBSharedEventHandle *)source;
++ NBSharedEvent *event=(NBSharedEvent *)[(id<MTLDevice>)self newSharedEvent];
++ if(![event attachTimeline:handle.surface])return nil;
++ event.label=handle.label;
++ return (id<MTLSharedEvent>)event;
+ }
+ // The options only choose Apple's event storage; the event is the same.
+ - (id<MTLSharedEvent>)newSharedEventWithOptions:(NSUInteger)options {(void)options;return [(id<MTLDevice>)self newSharedEvent];}
+@@ -7144,6 +7277,10 @@
+  return (id<MTLBuffer>)buffer;
+ }
+ - (id<MTLBuffer>)newBufferWithBytesNoCopy:(void *)pointer length:(NSUInteger)length options:(MTLResourceOptions)options deallocator:(void (^)(void *,NSUInteger))deallocator {
++ const size_t page=(size_t)getpagesize();
++ if(!pointer || !length || !page || (uintptr_t)pointer%page || length%page || length>UINTPTR_MAX-(uintptr_t)pointer) {
++  NBLOG(@"native-metal: no-copy buffer requires a page-aligned range");return nil;
++ }
+  NmbBuffer *handle=allocationWithReclaim("no-copy buffer",[&]{
+   void *context=deallocator?(__bridge_retained void *)[deallocator copy]:nullptr;
+   NmbBuffer *made=nmb_buffer_new_no_copy_releasing(gDevice,pointer,length,options,context?releaseBlock:nullptr,context);
+@@ -7207,6 +7344,32 @@
+ }
+ // The surface's pages are the texels: its mapping in this process is imported without a copy (pinned by the kernel, mapped into the GPU's
+ // 4 KiB context by Turnip), so every process that imports the surface renders and samples the same memory.
++- (id<MTLTexture>)newSharedTextureWithDescriptor:(MTLTextureDescriptor *)d {
++ if(!sharedTextureShape(d))return nil;
++ const size_t texel=nmb_device_linear_texel_size(gDevice,d.pixelFormat);
++ size_t row=nmb_device_linear_bytes_per_row(gDevice,d.pixelFormat,d.width);
++ if(!texel || !row)return nil;
++ row=IOSurfaceAlignProperty(kIOSurfaceBytesPerRow,row);
++ if(!row || d.height>SIZE_MAX/row)return nil;
++ IOSurface *surface=[[IOSurface alloc] initWithProperties:@{
++  IOSurfacePropertyKeyWidth:@(d.width),IOSurfacePropertyKeyHeight:@(d.height),
++  IOSurfacePropertyKeyBytesPerElement:@(texel),IOSurfacePropertyKeyBytesPerRow:@(row)}];
++ NBTexture *texture=(NBTexture *)[(id<MTLDevice>)self newTextureWithDescriptor:d iosurface:(__bridge IOSurfaceRef)surface plane:0];
++ texture.shareRecipe=d;
++ return (id<MTLTexture>)texture;
++}
++- (id<MTLTexture>)newSharedTextureWithHandle:(MTLSharedTextureHandle *)source {
++ if(![source isKindOfClass:[NBSharedTextureHandle class]])return nil;
++ NBSharedTextureHandle *handle=(NBSharedTextureHandle *)source;
++ if(handle.registry!=gRegistryID || !sharedTextureShape(handle.recipe))return nil;
++ IOSurfaceRef surface=(__bridge IOSurfaceRef)handle.surface;
++ if(!surface || IOSurfaceGetPlaneCount(surface) || IOSurfaceGetWidth(surface)!=handle.recipe.width ||
++    IOSurfaceGetHeight(surface)!=handle.recipe.height ||
++    IOSurfaceGetBytesPerElement(surface)!=nmb_device_linear_texel_size(gDevice,handle.recipe.pixelFormat))return nil;
++ NBTexture *texture=(NBTexture *)[(id<MTLDevice>)self newTextureWithDescriptor:handle.recipe iosurface:surface plane:0];
++ texture.shareRecipe=handle.recipe;texture.label=handle.label;
++ return (id<MTLTexture>)texture;
++}
+ - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d iosurface:(IOSurfaceRef)surface plane:(NSUInteger)plane {
+  // A planar surface (Apple's lossless-compressed BGRA spelling has one plane, video formats two) is imported whole; the texture starts at
+  // the plane's own address and rows. Only a plain surface has no planes, and then only plane 0 exists.
+@@ -7242,7 +7405,7 @@
+  if(made>=kLargeAllocationBytes || allocation>=kLargeAllocationBytes*4 || (ycbcrFormatName(d.pixelFormat) && (uint64_t)d.width*d.height>1024*1024))
+   noteSurfaceTexture(true,0,d,surface,plane,start-(uintptr_t)base,row,made,nil);
+  if(gLogTextures)logTexture("iosurface",d,surface,plane,base,start-(uintptr_t)base,row,texture!=nil);
+- gSurfaceTextures++;texture.surface=(IOSurfaceRef)CFRetain(surface);[texture countUse];
++ gSurfaceTextures++;texture.surface=(IOSurfaceRef)CFRetain(surface);texture.surfacePlane=plane;[texture countUse];
+  if(gSurfaceResidency && recipe.usage==MTLTextureUsageShaderRead && texture.usage==MTLTextureUsageShaderRead &&
+     !recipe.is_drawable && !recipe.framebuffer_only && !isPvrtc(d.pixelFormat)) {
+   [texture allowResidencyEviction:buffer restore:^NBSurfaceLease{

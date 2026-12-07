@@ -1,0 +1,636 @@
+diff -ruN a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+--- a/crates/metal2vulkan/src/cache/mod.rs	2026-12-04 04:13:06
++++ b/crates/metal2vulkan/src/cache/mod.rs	2026-12-04 10:32:02
+@@ -60,7 +60,7 @@
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 1926;
++pub const SEMANTICS_VERSION: u32 = 1928;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
+diff -ruN a/crates/metal2vulkan/src/lower/access/local.rs b/crates/metal2vulkan/src/lower/access/local.rs
+--- a/crates/metal2vulkan/src/lower/access/local.rs	2026-12-03 17:38:28
++++ b/crates/metal2vulkan/src/lower/access/local.rs	2026-12-04 10:29:27
+@@ -85,7 +85,7 @@
+ use crate::memory::arena::{self, Arena, ArenaDecl, ArenaMem, TgDecl, TgShape};
+ use crate::memory::contain;
+ use crate::memory::fragment;
+-use crate::memory::leaf::{self, k32, Leaf, WordOps};
++use crate::memory::leaf::{self, k32, Leaf, WordMem, WordOps};
+ use crate::memory::plan::ArenaObject;
+ use crate::memory::provenance::{map_entry_bytes, ConstForm, OffsetRange, PrivForm, Repr, Root};
+ use crate::pipeline::facts::RuntimeFact;
+@@ -399,6 +399,9 @@
+     pub ty: TypedTy,
+     pub count: u32,
+     pub init: Option<Init>,
++    /// A kernel's typed threadgroup object whose AIR global is `zeroinitializer`: the entry
++    /// zero-fills it ([`zero_initialized`], [`emit_zero_fill`]).
++    pub zero: bool,
+ }
+ 
+ /// The arenas and typed objects a function uses, fixed while selecting.
+@@ -415,6 +418,9 @@
+     pub typed: Vec<TypedObject>,
+     /// Each typed object's position in `typed`, so a use finds it in one search, not a scan.
+     pub positions: BTreeMap<Home, u32>,
++    /// The byte ranges `[start, end)` of the threadgroup arena's `zeroinitializer` globals, which a
++    /// kernel's entry zero-fills ([`emit_zero_fill`]).
++    pub tg_zero: Vec<(u64, u64)>,
+ }
+ 
+ impl LocalPlan {
+@@ -475,6 +481,26 @@
+     }
+ }
+ 
++/// Whether threadgroup global `g` must read zero before any store: its AIR initializer is
++/// `zeroinitializer`. MSL's `threadgroup T x[N] = {};` (SPIRV-Cross output, 140 of GravityMark's
++/// 210 kernels) compiles to such a global and Metal zero-fills it at each threadgroup's start; an
++/// `undef` one (a plain `threadgroup T x[N];`) holds whatever the memory held. A kernel's entry
++/// fills it with explicit stores shared out over its threads and one workgroup barrier
++/// ([`emit_zero_fill`]), before anything else runs, so no device feature is needed. Measured on
++/// Adreno 830 (Turnip, 2026-12-04): without a fill a `= {}` array read the previous dispatch's
++/// words in 59368 of 65536 reads; with the variable's null initializer
++/// (`shaderZeroInitializeWorkgroupMemory`, Turnip's `nir_zero_initialize_shared_memory`, which
++/// clears the whole shared allocation in 16-byte stores) WindowServer's and GravityMark's GPU work
++/// hung on the tablets, so that form is not used.
++pub(crate) fn zero_initialized(cx: &SelectCx<'_>, g: &crate::air::ir::Global) -> bool {
++    let _ = cx.profile;
++    g.space == AddrSpace::Threadgroup
++        && g
++            .init
++            .and_then(|c| cx.entry.module.consts().get(c))
++            .is_some_and(|c| matches!(c.value, Const::Null))
++}
++
+ /// The AIR global of typed threadgroup object `i`.
+ fn shared_global<'a>(cx: &'a SelectCx<'_>, i: u32) -> Result<&'a crate::air::ir::Global, Error> {
+     cx.memory
+@@ -535,6 +561,18 @@
+             return Err(err);
+         }
+     };
++    // A kernel's typed threadgroup object of a `zeroinitializer` global is zero-filled at entry.
++    let zero = match home {
++        Home::Shared(_) if cx.stage != Stage::Kernel || super::tile::is_tile(cx) => false,
++        Home::Shared(i) => match shared_global(cx, i) {
++            Ok(g) => zero_initialized(cx, g),
++            Err(err) => {
++                tt.release(m);
++                return Err(err);
++            }
++        },
++        _ => false,
++    };
+     let local = &mut cx.families.access.local;
+     let at = u32::try_from(local.typed.len()).map_err(|_| refuse());
+     // The object and its position are charged while the plan holds them.
+@@ -550,11 +588,13 @@
+             return Err(err);
+         }
+     };
++    let local = &mut cx.families.access.local;
+     local.typed.push(TypedObject {
+         home,
+         ty: tt,
+         count,
+         init,
++        zero,
+     });
+     local.positions.insert(home, at);
+     Ok(())
+@@ -608,6 +648,27 @@
+                 return Err(super::tile::threadgroup_variable());
+             }
+             let mut shape = TgShape::of(&cx.memory.tg_arena);
++            // A kernel's (or object or mesh function's) arena holding a `zeroinitializer` global is
++            // declared zero-filled, every static object and region with it ([`zero_initialized`]).
++            if !fragment && !super::tile::is_tile(cx) && cx.stage == Stage::Kernel {
++                let ranges: Vec<(u64, u64)> = cx
++                    .memory
++                    .tg_arena
++                    .entries
++                    .iter()
++                    .filter(|e| match e.object {
++                        ArenaObject::Global(g) => cx
++                            .entry
++                            .module
++                            .global(g)
++                            .is_some_and(|global| zero_initialized(cx, global)),
++                        _ => false,
++                    })
++                    .map(|e| (e.offset, e.offset.saturating_add(e.size)))
++                    .collect();
++                shape.zero = !ranges.is_empty();
++                cx.families.access.local.tg_zero = ranges;
++            }
+             if fragment {
+                 // Its arguments are its tile's memory in the pass's buffer, no workgroup array.
+                 if shape.regions.is_empty() {
+@@ -959,7 +1020,7 @@
+         stride: None,
+     })?;
+     let init = match &o.init {
+-        Some(i) => {
++            Some(i) => {
+             let one = alloca::declare_init(mb, &o.ty, &types, i)?;
+             let parts = vec![one; o.count as usize];
+             Some(mb.constant(Constant::Composite {
+@@ -2132,4 +2193,168 @@
+     };
+     cx.define(vid, r);
+     Ok(())
++}
++
++/// Whether a kernel zero-fills threadgroup memory at entry ([`emit_zero_fill`]): an arena range or
++/// a typed object of a `zeroinitializer` global.
++pub fn needs_zero_fill(plan: &LocalPlan) -> bool {
++    !plan.tg_zero.is_empty()
++        || plan
++            .typed
++            .iter()
++            .any(|o| o.zero && matches!(o.home, Home::Shared(_)))
++}
++
++/// Zero-fill a kernel's `zeroinitializer` threadgroup globals ([`zero_initialized`]) at entry,
++/// before anything else runs: thread `lin` of the `n` the threadgroup runs stores zero to words
++/// (or elements) `lin, lin + n, ...` of each, then one workgroup barrier. Every invocation reaches
++/// the barrier: it comes before a flat grid's or a folded variant's early return. An invocation the
++/// Vulkan workgroup runs past Metal's threads (`lin >= n`) stores the words its index names, which
++/// are zero-filled anyway. The arena's words are written through the arena's own word access, an
++/// arena range rounded out to whole words (a neighbour's bytes there are undefined before its first
++/// store, as in Metal). A typed object's array elements are filled element by element; any other
++/// typed shape is stored whole by thread 0.
++pub fn emit_zero_fill(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BResult<()> {
++    let plan = &cx.plan.families.access.local;
++    if !needs_zero_fill(plan) {
++        return Ok(());
++    }
++    let ranges = plan.tg_zero.clone();
++    let typed: Vec<usize> = plan
++        .typed
++        .iter()
++        .enumerate()
++        .filter(|(_, o)| o.zero && matches!(o.home, Home::Shared(_)))
++        .map(|(i, _)| i)
++        .collect();
++    let decl: &crate::lower::emit::Declared = cx.decl;
++    let Some(k) = decl.families.dispatch.kernel.as_ref() else {
++        return Err(cx.fail("a threadgroup zero fill outside a kernel"));
++    };
++    let lin = k.value(fb, crate::lower::dispatch::KernelBuiltin::ThreadIndexInThreadgroup, &mut |fb| {
++        cx.push_field(fb, crate::pipeline::sym::PushField::DispatchRegion)
++    })?;
++    let threads = k.running_threads(fb)?;
++    let tx = fb.composite_extract(threads, &[0])?;
++    let ty_ = fb.composite_extract(threads, &[1])?;
++    let tz = fb.composite_extract(threads, &[2])?;
++    let txy = fb.binary(BinOp::IMul, tx, ty_)?;
++    let n = fb.binary(BinOp::IMul, txy, tz)?;
++    let u32_ = fb.module().ty(SType::Int {
++        width: 32,
++        signed: false,
++    })?;
++    let zero_u32 = leaf::k32(fb, 0)?;
++    // `count` words or elements from `lin` by `n`: `each(fb, index)` stores one.
++    let strided = |fb: &mut FunctionBuilder<'_>,
++                   count: SValue,
++                   each: &dyn Fn(&mut FunctionBuilder<'_>, SValue) -> BResult<()>|
++     -> BResult<()> {
++        let var = fb.local_var(u32_, None)?;
++        let counter = fb.var_ptr(var)?;
++        fb.store(counter, lin, MemAccess::default())?;
++        let body: crate::spirv::builder::constructs::LoopFn<'_, ()> = Box::new(move |fb, _, lc| {
++            let i = fb.load(counter, MemAccess::default())?;
++            let done = fb.binary(BinOp::UGreaterThanEqual, i, count)?;
++            let exit: ArmFn<'_, ()> = Box::new(move |fb, _| {
++                lc.break_(fb)?;
++                Ok(ArmEnd::Exits)
++            });
++            fb.if_(&mut (), done, exit, None)?;
++            each(fb, i)?;
++            let next = fb.binary(BinOp::IAdd, i, n)?;
++            fb.store(counter, next, MemAccess::default())?;
++            Ok(())
++        });
++        fb.loop_(
++            &mut (),
++            crate::spirv::builder::constructs::LoopSpec::default(),
++            body,
++        )
++    };
++    if !ranges.is_empty() {
++        let Some(tg) = decl.families.access.local.tg.as_ref() else {
++            return Err(cx.fail("a threadgroup zero fill without its arena"));
++        };
++        let coherence = crate::lower::sync::memory_model::coherence(cx.plan);
++        for (start, end) in ranges {
++            let first = u32::try_from(start / 4).map_err(|_| crate::spirv::error::BuildError::IdSpaceExhausted)?;
++            let words = u32::try_from(end.div_ceil(4) - start / 4).map_err(|_| crate::spirv::error::BuildError::IdSpaceExhausted)?;
++            let first = leaf::k32(fb, first)?;
++            let words = leaf::k32(fb, words)?;
++            let arena = tg.decl;
++            let each = move |fb: &mut FunctionBuilder<'_>, i: SValue| -> BResult<()> {
++                let w = fb.binary(BinOp::IAdd, first, i)?;
++                let mut mem = ArenaMem(arena, WordOps::of(coherence));
++                mem.write(fb, w, zero_u32)
++            };
++            strided(fb, words, &each)?;
++        }
++    }
++    for i in typed {
++        let Some(&(_, g)) = decl.families.access.local.typed.get(i) else {
++            return Err(cx.fail("a zero-filled typed object out of range"));
++        };
++        let pointee = fb.module().global(g)?.pointee;
++        let (outer_len, elem) = match fb.module().types().get(pointee)? {
++            SType::Array { elem, len, .. } => (*len, *elem),
++            _ => return Err(cx.fail("a typed threadgroup object that is not an array")),
++        };
++        let count = scalar_const(fb, outer_len)?;
++        let inner = match fb.module().types().get(elem)? {
++            SType::Array { elem, len, .. } => Some((*elem, *len)),
++            _ => None,
++        };
++        let base = fb.module().global_value(g)?;
++        for c in 0..count {
++            let c = leaf::k32(fb, c)?;
++            match inner {
++                Some((leaf_ty, len)) => {
++                    let len = fb.module().const_value(len)?;
++                    let null = fb.module().constant(Constant::Null { ty: leaf_ty })?;
++                    let null = fb.module().const_value(null)?;
++                    let each = move |fb: &mut FunctionBuilder<'_>, i: SValue| -> BResult<()> {
++                        let p = fb.access_chain(base, &[c, i])?;
++                        fb.store(p, null, MemAccess::default())
++                    };
++                    strided(fb, len, &each)?;
++                }
++                None => {
++                    let null = fb.module().constant(Constant::Null { ty: elem })?;
++                    let null = fb.module().const_value(null)?;
++                    let first = fb.binary(BinOp::IEqual, lin, zero_u32)?;
++                    let store: ArmFn<'_, ()> = Box::new(move |fb, _| {
++                        let p = fb.access_chain(base, &[c])?;
++                        fb.store(p, null, MemAccess::default())?;
++                        Ok(ArmEnd::FallThrough(Vec::new()))
++                    });
++                    fb.if_(&mut (), first, store, None)?;
++                }
++            }
++        }
++    }
++    let flags = crate::air::intrinsics::MemFlags {
++        threadgroup: true,
++        ..Default::default()
++    };
++    let sem = crate::lower::sync::barrier::semantics(
++        flags,
++        crate::spirv::ir::MemoryOrder::AcquireRelease,
++        crate::lower::sync::barrier::memory_model(cx.plan),
++    );
++    fb.control_barrier(
++        crate::spirv::ir::Scope::Workgroup,
++        crate::spirv::ir::Scope::Workgroup,
++        sem,
++    )
++}
++
++/// The value of `u32` scalar constant `c`.
++fn scalar_const(fb: &mut FunctionBuilder<'_>, c: crate::spirv::ids::ConstId) -> BResult<u32> {
++    match &fb.module().consts().get(c)?.kind {
++        crate::spirv::ir::ConstKind::Plain(Constant::Scalar { bits, .. }) => {
++            u32::try_from(bits.0).map_err(|_| crate::spirv::error::BuildError::IdSpaceExhausted)
++        }
++        _ => Err(crate::spirv::error::BuildError::IdSpaceExhausted),
++    }
+ }
+diff -ruN a/crates/metal2vulkan/src/lower/dispatch.rs b/crates/metal2vulkan/src/lower/dispatch.rs
+--- a/crates/metal2vulkan/src/lower/dispatch.rs	2026-12-03 17:38:28
++++ b/crates/metal2vulkan/src/lower/dispatch.rs	2026-12-04 10:28:46
+@@ -508,6 +508,13 @@
+         builtins.insert(p.builtin);
+         params.push(p);
+     }
++    // A kernel that zero-fills `zeroinitializer` threadgroup globals at entry shares the words out
++    // by its thread index (`local::emit_zero_fill`).
++    if cx.stage == crate::pipeline::sym::Stage::Kernel
++        && crate::lower::access::local::needs_zero_fill(&cx.families.access.local)
++    {
++        builtins.insert(KernelBuiltin::ThreadIndexInThreadgroup);
++    }
+     // A `[[stage_in]]` attribute stepping by thread position reads it at entry.
+     if cx.families.stage_io.reads_grid_position {
+         builtins.insert(KernelBuiltin::ThreadPositionInGrid);
+@@ -598,6 +605,11 @@
+     let Some(plan) = cx.plan.dispatch.as_ref() else {
+         return Ok(());
+     };
++    // `zeroinitializer` threadgroup globals are zero-filled first, by every invocation, before any
++    // early return (`local::emit_zero_fill`).
++    if cx.plan.stage == crate::pipeline::sym::Stage::Kernel {
++        crate::lower::access::local::emit_zero_fill(cx, fb)?;
++    }
+     // A flat grid's invocation past the grid's last thread returns before the body.
+     if plan.flat_grid {
+         let decl: &crate::lower::emit::Declared = cx.decl;
+diff -ruN a/crates/metal2vulkan/src/memory/arena.rs b/crates/metal2vulkan/src/memory/arena.rs
+--- a/crates/metal2vulkan/src/memory/arena.rs	2026-12-03 17:38:28
++++ b/crates/metal2vulkan/src/memory/arena.rs	2026-12-04 10:27:39
+@@ -102,6 +102,10 @@
+     /// that of the pixel of the `FragCoord` input, stage-IO object `fragment` (the module docs).
+     /// `tile` holds too.
+     pub fragment: Option<usize>,
++    /// An arena global is `zeroinitializer` (`lower::access::local::zero_initialized`): the
++    /// kernel's entry zero-fills its range (`LocalPlan::tg_zero`, `local::emit_zero_fill`). Never
++    /// for a tile or fragment function's arena, which is its tile's memory.
++    pub zero: bool,
+ }
+ 
+ impl TgShape {
+@@ -113,6 +117,7 @@
+             imageblock: None,
+             tile: false,
+             fragment: None,
++            zero: false,
+         }
+     }
+ 
+@@ -611,6 +616,7 @@
+             imageblock: None,
+             tile: false,
+             fragment: None,
++            zero: false,
+         };
+         let check = |s: TgShape| s.check(workgroup_limit(Stage::Kernel, &limits));
+         assert_eq!(check(shape(32768, &[])), Ok(()));
+diff -ruN a/crates/metal2vulkan/src/spirv/interp/tests.rs b/crates/metal2vulkan/src/spirv/interp/tests.rs
+--- a/crates/metal2vulkan/src/spirv/interp/tests.rs	2026-12-03 17:38:28
++++ b/crates/metal2vulkan/src/spirv/interp/tests.rs	2026-12-04 08:50:51
+@@ -882,6 +882,7 @@
+                 imageblock: None,
+                 tile: false,
+                 fragment: None,
++                zero: false,
+             };
+             Ok(declare_threadgroup(mb, &shape)?.decl.global)
+         });
+@@ -906,6 +907,7 @@
+             imageblock: None,
+             tile: false,
+             fragment: None,
++            zero: false,
+         };
+         Ok(declare_threadgroup(mb, &shape)?.decl.global)
+     });
+diff -ruN a/crates/metal2vulkan/src/tests/engine_air_2_9.rs b/crates/metal2vulkan/src/tests/engine_air_2_9.rs
+--- a/crates/metal2vulkan/src/tests/engine_air_2_9.rs	2026-12-03 17:38:28
++++ b/crates/metal2vulkan/src/tests/engine_air_2_9.rs	2026-12-04 10:36:30
+@@ -490,6 +490,9 @@
+                 // acq_rel and seq_cst threadgroup barriers.
+                 ("OpControlBarrier", vec![2, 2, 0x8 | 0x100]),
+                 ("OpControlBarrier", vec![2, 2, 0x8 | 0x100]),
++                // The entry's zero fill of the `zeroinitializer` threadgroup `sum`
++                // (`local::emit_zero_fill`): plain stores, then one barrier.
++                ("OpControlBarrier", vec![2, 2, 0x8 | 0x100]),
+                 // `thread_scope_simdgroup` and `thread_scope_device` memory scopes.
+                 ("OpControlBarrier", vec![2, 3, 0x8 | 0x100]),
+                 ("OpControlBarrier", vec![2, 1, 0x8 | 0x40]),
+diff -ruN a/crates/metal2vulkan/src/tests/engine_threadgroup_zero_init.rs b/crates/metal2vulkan/src/tests/engine_threadgroup_zero_init.rs
+--- a/crates/metal2vulkan/src/tests/engine_threadgroup_zero_init.rs	1970-01-01 07:30:00
++++ b/crates/metal2vulkan/src/tests/engine_threadgroup_zero_init.rs	2026-12-04 10:30:42
+@@ -0,0 +1,220 @@
++//! Zero-initialized threadgroup globals (`lower::access::local::zero_initialized`).
++//!
++//! MSL's `threadgroup T x[N] = {};` (the form SPIRV-Cross emits, and GravityMark's kernels use in
++//! 140 of 210 compute functions) compiles to an `addrspace(3)` global with a `zeroinitializer`,
++//! and Metal zero-fills it at each threadgroup's start. Measured on Adreno 830 under Turnip
++//! (2026-12-04, zinit probe): without a fill, 59368 of 65536 reads of such an array returned the
++//! previous dispatch's words. So:
++//!
++//! - a kernel zero-fills a typed threadgroup object of a `zeroinitializer` global at entry with
++//!   explicit stores and one workgroup barrier, and so the threadgroup arena's range of one (an
++//!   atomic keeps the global in the arena), on every profile (no device feature is used: a
++//!   `Workgroup` null initializer, Turnip's `nir_zero_initialize_shared_memory`, hung the tablets);
++//! - no `Workgroup` variable carries an initializer;
++//! - the CPU interpreter, which poisons uninitialized `Workgroup` bytes, reads zero from every
++//!   element in both scheduling orders;
++//! - an `undef` global is not filled.
++//!
++//! `llvm-as` assembles the kernels; without it the tests skip visibly.
++
++use std::sync::atomic::{AtomicU64, Ordering};
++
++use crate::device::profile::DeviceProfile;
++use crate::device::DevicePolicy;
++use std::collections::BTreeMap;
++
++use crate::lower::select::Plan;
++use crate::pipeline::interface::PushLoc;
++use crate::pipeline::sym::{Axis, PushField, ResourceKind, ResourceSlot, SpecKey, Stage};
++use crate::pipeline::testing::{
++    compile, link_and_validate, llvm_assemble, profile, typed_module, AssembleError,
++};
++use crate::spirv::interp::{run, Buffer, Config, Order, Resources, SubgroupSize};
++use crate::spirv::ir::{StorageClass, TypedModule};
++
++const PROFILES: [&str; 3] = ["moltenvk-m3", "vk12-floor", "lavapipe"];
++
++const DATALAYOUT: &str = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32";
++
++fn p(stem: &str) -> DeviceProfile {
++    profile(stem, DevicePolicy::default()).expect("profile")
++}
++
++fn assemble(name: &str, body: &str) -> Option<Vec<u8>> {
++    static NEXT: AtomicU64 = AtomicU64::new(0);
++    let text = format!(
++        "target datalayout = \"{DATALAYOUT}\"\ntarget triple = \"air64_v28-apple-macosx26.0.0\"\n\n{body}"
++    );
++    let dir = std::env::temp_dir().join(format!(
++        "m2v-tg-zero-{}-{}-{name}",
++        std::process::id(),
++        NEXT.fetch_add(1, Ordering::Relaxed)
++    ));
++    std::fs::create_dir_all(&dir).expect("scratch");
++    let ll = dir.join("k.ll");
++    std::fs::write(&ll, &text).expect("write");
++    let r = llvm_assemble(&ll);
++    let _ = std::fs::remove_dir_all(&dir);
++    match r {
++        Ok(b) => Some(b),
++        Err(AssembleError::Missing(why)) => {
++            eprintln!("SKIPPED: {why}");
++            None
++        }
++        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected {name}: {why}\n{text}"),
++    }
++}
++
++const KERNEL_MD: &str = r#"declare void @air.wg.barrier(i32, i32)
++declare i32 @air.atomic.local.add.u.i32(ptr addrspace(3), i32, i32, i32, i1)
++
++!air.kernel = !{!0}
++!0 = !{ptr @NAME, !1, !2}
++!1 = !{}
++!2 = !{!3, !4}
++!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"out"}
++!4 = !{i32 1, !"air.thread_index_in_threadgroup", !"air.arg_type_name", !"uint", !"air.arg_name", !"t"}
++"#;
++
++/// The zinit probe's shape: `@z: [256 x i32] INIT`, written only where `out[t]` holds a value no
++/// test stores (so the compiler keeps the reads), then every thread reads `z[t]` after a barrier.
++/// `atomic` adds one through an atomic instead, which keeps the global in the arena.
++fn kernel(name: &str, init: &str, atomic: bool) -> String {
++    let write = if atomic {
++        "  %old = tail call i32 @air.atomic.local.add.u.i32(ptr addrspace(3) %p, i32 1, i32 0, i32 2, i1 true)"
++    } else {
++        "  store i32 1, ptr addrspace(3) %p, align 4"
++    };
++    format!(
++        r#"@z = internal addrspace(3) global [256 x i32] {init}, align 4
++
++define void @{name}(ptr addrspace(1) %out, i32 %t) {{
++  %o = getelementptr inbounds i32, ptr addrspace(1) %out, i32 %t
++  %g = load i32, ptr addrspace(1) %o, align 4
++  %c = icmp eq i32 %g, 305419896
++  %p = getelementptr inbounds [256 x i32], ptr addrspace(3) @z, i32 0, i32 %t
++  br i1 %c, label %w, label %j
++w:
++{write}
++  br label %j
++j:
++  tail call void @air.wg.barrier(i32 2, i32 1)
++  %x = load i32, ptr addrspace(3) %p, align 4
++  store i32 %x, ptr addrspace(1) %o, align 4
++  ret void
++}}
++
++{}"#,
++        KERNEL_MD.replace("NAME", name)
++    )
++}
++
++/// Output buffer 0 of 256 words of 0x5a5a5a5a (no thread's `out[t]` holds the guarded value), 64
++/// threads.
++fn resources(plan: &Plan) -> Resources {
++    let mut s = BTreeMap::new();
++    s.insert(SpecKey::LocalSize(Axis::X), 64);
++    s.insert(SpecKey::LocalSize(Axis::Y), 1);
++    s.insert(SpecKey::LocalSize(Axis::Z), 1);
++    s.insert(SpecKey::FlatLocalSize, 64);
++    let mut push = vec![0u8; plan.push.push_range.map_or(0, |(_, end)| end as usize)];
++    for f in &plan.push.fields {
++        match (f.field, f.loc) {
++            (PushField::SlotBindOffset(_), PushLoc::Push { offset }) => {
++                push[offset as usize..offset as usize + 4].fill(0)
++            }
++            (PushField::DispatchRegion, _) => {}
++            other => panic!("unexpected push field {other:?}"),
++        }
++    }
++    Resources {
++        buffers: vec![Buffer {
++            slot: Some(ResourceSlot {
++                stage: Stage::Kernel,
++                kind: ResourceKind::Buffer,
++                index: 0,
++            }),
++            address: None,
++            bytes: vec![0x5a; 256 * 4],
++        }],
++        push,
++        spec: s,
++    }
++}
++
++/// The first 64 output words in both scheduling orders, which must agree; `None` where the
++/// interpreter refuses the run (a read of poisoned `Workgroup` bytes).
++fn run_both(m: &TypedModule, res: &Resources) -> Option<Vec<u32>> {
++    let mut outs = Vec::new();
++    for order in [Order::Forward, Order::Reverse] {
++        let cfg = Config {
++            subgroup: SubgroupSize::W32,
++            order,
++            ..Config::default()
++        };
++        let out = run(m, &cfg, res.clone()).ok()?;
++        outs.push(
++            out.buffers[0]
++                .as_chunks::<4>()
++                .0
++                .iter()
++                .take(64)
++                .map(|c| u32::from_le_bytes(*c))
++                .collect::<Vec<u32>>(),
++        );
++    }
++    assert_eq!(outs[0], outs[1], "scheduling orders disagree");
++    outs.pop()
++}
++
++fn initialized_workgroup_variables(m: &TypedModule) -> usize {
++    m.globals()
++        .iter()
++        .filter(|g| g.class == StorageClass::Workgroup && g.init.is_some())
++        .count()
++}
++
++fn check(name: &str, init: &str, atomic: bool, zero: bool) {
++    let Some(bc) = assemble(name, &kernel(name, init, atomic)) else {
++        return;
++    };
++    for stem in PROFILES {
++        let prof = p(stem);
++        let a = compile(&bc, name, &prof).unwrap_or_else(|e| panic!("{stem}: compile: {e}"));
++        link_and_validate(&a, &prof).unwrap_or_else(|e| panic!("{stem}: L3: {e}"));
++        let (plan, m) = typed_module(&bc, name, &prof).expect("module");
++        let local = &plan.families.access.local;
++        assert_eq!(local.tg.is_some(), atomic, "{stem}: arena iff the atomic keeps it there");
++        assert_eq!(
++            crate::lower::access::local::needs_zero_fill(local),
++            zero,
++            "{stem}: zero fill planned"
++        );
++        assert_eq!(initialized_workgroup_variables(&m), 0, "{stem}: no initializer");
++        let out = run_both(&m, &resources(&plan));
++        if zero {
++            assert_eq!(out, Some(vec![0u32; 64]), "{stem}: every element reads zero");
++        } else {
++            assert_ne!(out, Some(vec![0u32; 64]), "{stem}: an undef array is not filled");
++        }
++    }
++}
++
++/// A `zeroinitializer` typed object is zero-filled at entry.
++#[test]
++fn a_zeroinitializer_typed_object_is_zero_filled() {
++    check("typed_zero", "zeroinitializer", false, true);
++}
++
++/// A `zeroinitializer` global in the arena (an atomic reaches it) has its range zero-filled.
++#[test]
++fn a_zeroinitializer_arena_global_is_zero_filled() {
++    check("arena_zero", "zeroinitializer", true, true);
++}
++
++/// An `undef` global is not filled, typed or in the arena.
++#[test]
++fn an_undef_global_is_not_filled() {
++    check("typed_undef", "undef", false, false);
++    check("arena_undef", "undef", true, false);
++}
+diff -ruN a/crates/metal2vulkan/src/tests/mod.rs b/crates/metal2vulkan/src/tests/mod.rs
+--- a/crates/metal2vulkan/src/tests/mod.rs	2026-12-03 17:38:28
++++ b/crates/metal2vulkan/src/tests/mod.rs	2026-12-04 08:54:53
+@@ -155,6 +155,7 @@
+ mod engine_tiny_products;
+ mod engine_typed_clamp;
+ mod engine_typed_threadgroup;
++mod engine_threadgroup_zero_init;
+ mod engine_uniform_varyings;
+ mod engine_unmeasured_speculation;
+ mod engine_vertex_fetch;

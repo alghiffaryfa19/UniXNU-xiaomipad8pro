@@ -1,0 +1,73 @@
+diff --git a/crates/metal2vulkan-runtime/src/counter_samples.rs b/crates/metal2vulkan-runtime/src/counter_samples.rs
+--- a/crates/metal2vulkan-runtime/src/counter_samples.rs
++++ b/crates/metal2vulkan-runtime/src/counter_samples.rs
+@@ -6,7 +6,7 @@
+ use crate::blit::{TRANSFER, bytes_in, writes};
+ use crate::device::functions::Vk;
+ use crate::encoder::{EncoderCore, RecordedSegment, check_device};
+-use crate::error::{Error, Problem, internal, invalid, vulkan};
++use crate::error::{Error, Problem, internal, nil, vulkan};
+ use crate::gpu_time::{Slot, host_nanos};
+ use crate::tracker::Barrier;
+ use crate::{Buffer, Device, ResourceOptions};
+@@ -69,7 +69,7 @@
+             ));
+         }
+         if !(1..=MAX_TIMESTAMP_SAMPLES).contains(&count) {
+-            return Err(invalid(
++            return Err(nil(
+                 "newCounterSampleBufferWithDescriptor:error:",
+                 Problem::BufferLength {
+                     length: count.saturating_mul(WORD),
+diff --git a/crates/metal2vulkan-runtime/src/binary_archive/apple.rs b/crates/metal2vulkan-runtime/src/binary_archive/apple.rs
+--- a/crates/metal2vulkan-runtime/src/binary_archive/apple.rs
++++ b/crates/metal2vulkan-runtime/src/binary_archive/apple.rs
+@@ -10,7 +10,7 @@
+ pub(crate) struct Archive {
+     pub(super) bytes: Vec<u8>,
+     pub(super) digest: Hash256,
+-    functions: Functions,
++    functions: FunctionIndex,
+ }
+ 
+ impl Archive {
+@@ -24,9 +24,9 @@
+ }
+ 
+ #[derive(Debug, Default, PartialEq, Eq)]
+-struct Functions(BTreeMap<String, BTreeSet<Hash256>>);
+-
+-impl Functions {
++struct FunctionIndex(BTreeMap<String, BTreeSet<Hash256>>);
++
++impl FunctionIndex {
+     /// A native slice can hold several consecutive metallibs, including
+     /// metadata-only libraries. Read NAME and HASH from their function tables.
+     fn index(&mut self, mut section: &[u8]) {
+@@ -100,7 +100,7 @@
+         Some([0xcb, 0xfe, 0xba, 0xbe]) => true,
+         _ => return None,
+     };
+-    let mut functions = Functions::default();
++    let mut functions = FunctionIndex::default();
+     slices(&bytes, universal, &mut functions)?.then(|| Archive {
+         digest: Sha256::digest(&bytes).into(),
+         bytes,
+@@ -108,7 +108,7 @@
+     })
+ }
+ 
+-fn slices(bytes: &[u8], universal: bool, functions: &mut Functions) -> Option<bool> {
++fn slices(bytes: &[u8], universal: bool, functions: &mut FunctionIndex) -> Option<bool> {
+     let count = be32(bytes, 4)? as usize;
+     let table_end = 8usize.checked_add(count.checked_mul(20)?)?;
+     let table = bytes.get(8..table_end)?;
+@@ -140,7 +140,7 @@
+     Some(has_native && ranges.windows(2).all(|pair| pair[0].1 <= pair[1].0))
+ }
+ 
+-fn native_slice(bytes: &[u8], functions: &mut Functions) -> Option<()> {
++fn native_slice(bytes: &[u8], functions: &mut FunctionIndex) -> Option<()> {
+     if bytes.get(..4)? != b"\xcf\xfa\xed\xfe"
+         || le32(bytes, 4)? != APPLE_GPU
+         || le32(bytes, 12)? != MH_GPU_ARCHIVE

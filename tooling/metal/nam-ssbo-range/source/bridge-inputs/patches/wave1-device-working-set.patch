@@ -1,0 +1,31 @@
+--- a/crates/metal2vulkan-runtime/src/device/mod.rs
++++ b/crates/metal2vulkan-runtime/src/device/mod.rs
+@@ -985,6 +985,28 @@
+         &self.0.properties
+     }
+ 
++    /// The capacity of the largest device-local memory heap, before any platform budget.
++    pub fn device_local_heap_size(&self) -> u64 {
++        let shared = self.shared();
++        let Some(_guard) = exit_guard::enter() else {
++            return 0;
++        };
++        // SAFETY: the device holds the instance and the physical device belongs to it.
++        let memory = unsafe {
++            shared
++                .instance
++                .raw
++                .get_physical_device_memory_properties(shared.physical)
++        };
++        memory.memory_heaps[..memory.memory_heap_count as usize]
++            .iter()
++            .filter(|heap| heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
++            .map(|heap| heap.size)
++            .max()
++            .unwrap_or(0)
++    }
++
++
+     /// A handle on the device that does not keep it.
+     pub(crate) fn downgrade(&self) -> WeakDevice {
+         WeakDevice(Arc::downgrade(&self.0))

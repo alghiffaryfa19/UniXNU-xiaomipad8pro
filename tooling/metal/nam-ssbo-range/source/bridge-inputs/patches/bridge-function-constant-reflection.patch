@@ -1,0 +1,31 @@
+diff --git a/bridge/NativeMetalObjects.rs b/bridge/NativeMetalObjects.rs
+index 8bdcd8a..34e18c9 100644
+--- a/bridge/NativeMetalObjects.rs
++++ b/bridge/NativeMetalObjects.rs
+@@ -1796,6 +1796,26 @@ pub extern "C" fn nmb_function_release(function: *mut NmbFunction) {
+     release(function)
+ }
+ 
++/// Visit the function's reflected constants. Each UTF-8 name is borrowed only for the callback.
++/// # Safety
++/// The callback must accept `context` and must not unwind across the bridge.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn nmb_function_visit_constants(
++    function: *const NmbFunction,
++    context: *mut c_void,
++    visit: unsafe extern "C" fn(*mut c_void, *const u8, usize, u32, u32, bool),
++) -> bool {
++    guard(false, || {
++        let constants = get(function)?.0.function_constants_dictionary().map_err(e("function constants"))?;
++        for (name, constant) in constants {
++            // SAFETY: the caller supplies the callback; the name lives through this call.
++            unsafe { visit(context, name.as_ptr(), name.len(), constant.data_type().as_raw(),
++                           constant.index(), constant.is_required()) };
++        }
++        Ok(true)
++    })
++}
++
+ /// `MTLFunctionDescriptor.specializedName`: the function links under `name` (null: its own name). iPadOS 27's RenderBox makes
+ /// IconRendering's `clampedPlusL_v1` as `custom_blend`, the name its fragment functions call; linked under its own name the
+ /// runtime refused the pipeline (NeedsInput LinkedFunction custom_blend) and iconservicesagent crashed in Core Image.

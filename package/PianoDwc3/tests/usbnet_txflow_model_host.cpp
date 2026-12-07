@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Offline composition of the NCM frame rings and TX gate with the real Gadget and a fake DWC3.
-// Build: c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined -I.. usbnet_txflow_model_host.cpp -o /tmp/usbnet_txflow_model_host && /tmp/usbnet_txflow_model_host
+// Build: c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined -I.. usbnet_txflow_model_host.cpp ../UsbIdentity.cpp -o /tmp/usbnet_txflow_model_host && /tmp/usbnet_txflow_model_host
 #include "Dwc3FakeHal.h"
 #include "UsbHandoff.h"
 #include "UsbSleep.h"

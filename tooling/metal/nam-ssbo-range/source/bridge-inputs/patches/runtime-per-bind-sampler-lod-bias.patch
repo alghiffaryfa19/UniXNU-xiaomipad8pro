@@ -1,0 +1,123 @@
+--- a/crates/metal2vulkan-runtime/src/sampler.rs
++++ b/crates/metal2vulkan-runtime/src/sampler.rs
+@@ -121,6 +121,7 @@
+     border_color: SamplerBorderColor,
+     normalized_coordinates: bool,
+     lod_clamps: [u32; 2],
++    lod_bias: u32,
+     lod_average: bool,
+     max_anisotropy: u32,
+     compare_function: CompareFunction,
+@@ -129,7 +130,7 @@
+ }
+ 
+ impl SamplerKey {
+-    fn of(descriptor: &SamplerDescriptor, options: SamplerStateOptions) -> SamplerKey {
++    fn of(descriptor: &SamplerDescriptor, options: SamplerStateOptions, lod_bias: f32) -> SamplerKey {
+         let d = descriptor;
+         SamplerKey {
+             filters: (d.min_filter, d.mag_filter, d.mip_filter),
+@@ -137,6 +138,7 @@
+             border_color: d.border_color,
+             normalized_coordinates: d.normalized_coordinates,
+             lod_clamps: [d.lod_min_clamp.to_bits(), d.lod_max_clamp.to_bits()],
++            lod_bias: lod_bias.to_bits(),
+             lod_average: d.lod_average,
+             max_anisotropy: d.max_anisotropy,
+             compare_function: d.compare_function,
+@@ -467,6 +469,7 @@
+     device: Device,
+     /// The descriptor the state samples with ([`taken_descriptor`]).
+     descriptor: SamplerDescriptor,
++    lod_bias: f32,
+     /// The state's `gpuResourceID`.
+     id: IdHold,
+     /// The state's element of the set-1 sampler arrays (`resource_ids.rs`).
+@@ -537,6 +540,7 @@
+             "new_sampler_state",
+             descriptor,
+             SamplerStateOptions::default(),
++            0.0,
+         )
+     }
+ 
+@@ -554,14 +558,48 @@
+         descriptor: &SamplerDescriptor,
+         options: SamplerStateOptions,
+     ) -> Result<SamplerState, Error> {
+-        self.sampler_state("new_sampler_state_with_options", descriptor, options)
++        self.sampler_state("new_sampler_state_with_options", descriptor, options, 0.0)
+     }
+ 
++    // SPDX-License-Identifier: MIT
++    // NativeMetal PR #5, expressed as the Vulkan sampler's native mip LOD bias.
++    #[doc(hidden)]
++    pub fn supports_native_sampler_lod_bias(&self) -> bool {
++        let profile = self.compile_device().profile();
++        !profile.enabled().portability_withholds(VkFeature::SamplerMipLodBias)
++            && f32::from_bits(profile.limits().max_sampler_lod_bias_bits) > 0.0
++    }
++
++    #[doc(hidden)]
++    pub fn new_sampler_state_with_lod_bias(
++        &self,
++        descriptor: &SamplerDescriptor,
++        bias: f32,
++    ) -> Result<SamplerState, Error> {
++        let call = "new_sampler_state_with_lod_bias";
++        let profile = self.compile_device().profile();
++        let limit = f32::from_bits(profile.limits().max_sampler_lod_bias_bits);
++        if !self.supports_native_sampler_lod_bias() || bias.is_nan() {
++            return Err(Error::Unsupported(
++                metal2vulkan::error::Unsupported::not_representable(
++                    metal2vulkan::error::Feature::SamplerLodBias,
++                ),
++            ));
++        }
++        self.sampler_state(
++            call,
++            descriptor,
++            SamplerStateOptions::default(),
++            bias.clamp(-limit, limit),
++        )
++    }
++
+     fn sampler_state(
+         &self,
+         call: &'static str,
+         descriptor: &SamplerDescriptor,
+         options: SamplerStateOptions,
++        lod_bias: f32,
+     ) -> Result<SamplerState, Error> {
+         let taken = taken_descriptor(descriptor);
+         // The LOD clamps are checked where they are used: a bind's clamps replace them.
+@@ -622,7 +660,7 @@
+             });
+         }
+         let shared = self.shared();
+-        let key = SamplerKey::of(descriptor, options);
++        let key = SamplerKey::of(descriptor, options, lod_bias);
+         // Under the map's lock, so equal requests on two threads get one state.
+         let mut live = lock(&shared.samplers);
+         if let Some(state) = live.get(&key).and_then(std::sync::Weak::upgrade) {
+@@ -633,6 +671,7 @@
+         let state = SamplerState(Arc::new(SamplerShared {
+             device: self.clone(),
+             descriptor: taken,
++            lod_bias,
+             id,
+             element,
+             kept: Mutex::new(KeptSamplers::new()),
+@@ -832,6 +871,12 @@
+         desc: &metal2vulkan::vk::SamplerDesc,
+     ) -> Result<Arc<OwnedSampler>, Error> {
+         let device = &self.0.device;
++        let mut effective = *desc;
++        // Metal takes pixel coordinates at level zero regardless of the bias.
++        if self.0.descriptor.normalized_coordinates && self.0.lod_bias != 0.0 {
++            effective.mip_lod_bias = self.0.lod_bias;
++        }
++        let desc = &effective;
+         let mut kept = lock(&self.0.kept);
+         if let Some(sampler) = kept.found(desc) {
+             return Ok(sampler);

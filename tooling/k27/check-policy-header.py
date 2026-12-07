@@ -7,6 +7,13 @@ import tempfile
 from pathlib import Path
 
 
+def body(data):
+    # The same text is BSD-2-Clause-Patent in the kernel tree (patches/ stays BSD) and GPL-2.0-or-later in package/
+    # (relicensed 2026-12-01), so a leading `// SPDX-License-Identifier:` line is not part of the comparison; everything
+    # after it must still match byte for byte.
+    return b'\n'.join(data.split(b'\n')[1:]) if data.startswith(b'// SPDX-License-Identifier:') else data
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('destination', help='header path in the patch')
@@ -24,7 +31,7 @@ def main():
                 raise SystemExit(f'{patch.name}: {result.stderr.strip()}')
         names = ' + '.join(p.name for p in args.patch)
         header = root / args.destination
-        if not header.is_file() or header.read_bytes() != args.header.read_bytes():
+        if not header.is_file() or body(header.read_bytes()) != body(args.header.read_bytes()):
             raise SystemExit(f'{names}: does not give {args.header.name} byte for byte')
     print(f'{names}: gives {args.header.name} byte for byte')
 

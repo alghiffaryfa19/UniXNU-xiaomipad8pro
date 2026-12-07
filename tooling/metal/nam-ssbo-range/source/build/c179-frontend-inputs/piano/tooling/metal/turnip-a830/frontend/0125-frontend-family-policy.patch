@@ -1,0 +1,98 @@
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -27,7 +27,7 @@
+ #include <pthread.h>
+ #include <functional>
+ #include <string>
+-#include "BrowserGpuImage.h"
++#include "FamilyCallerPolicy.h"
+ #include <unordered_map>
+ #include <unordered_set>
+ #include <vector>
+@@ -8831,38 +8831,44 @@
+  return [NSString stringWithUTF8String:text.c_str()];
+ }
+ static BOOL (*gFamilyAnswer)(id,SEL,NSInteger);
+-static BOOL familyForCaller(id self,SEL cmd,NSInteger family) {
+- if(gFamilyAnswer(self,cmd,family))return YES;
+- if(family==MTLGPUFamilyMac2) {
+-  Dl_info image={};
+-  return dladdr(__builtin_return_address(0),&image) && browserGpuImage(image.dli_fname);
+- }
+- if(family!=MTLGPUFamilyApple4 && family!=MTLGPUFamilyApple5)return NO;
+- // AppleMetalOpenGLRenderer selects one of its existing format tables through
+- // this private loader path. Its Apple5 rendering path is covered by the GL host checks.
+- enum class FormatCaller {Other,GLD,Metal};
++static bool familyPolicyEnabled() {
++ static const bool enabled=[] {const char *v=getenv("NAM_FAMILY_POLICY");return !v || strcmp(v,"0")!=0;}();
++ return enabled;
++}
++
++static FamilyImage callerImage(void *address) {
++ Dl_info info={};
++ if(!dladdr(address,&info) || !info.dli_fname)return FamilyImage::Other;
++ // Cache by image path. An unloaded dylib's return address can be reused by another caller.
+  static std::mutex lock;
+- static std::unordered_map<void *,FormatCaller> callers;
+- void *address=__builtin_return_address(0);
+- FormatCaller kind=FormatCaller::Other;
++ static std::unordered_map<std::string,FamilyImage> images;
+  {
+   std::lock_guard<std::mutex> hold(lock);
+-  auto found=callers.find(address);
+-  if(found!=callers.end())kind=found->second;
+-  else {
+-   Dl_info image={};
+-   if(dladdr(address,&image) && image.dli_fname) {
+-    if(strstr(image.dli_fname,"/AppleMetalOpenGLRenderer.bundle/"))kind=FormatCaller::GLD;
+-    else if(strstr(image.dli_fname,"/System/Library/Frameworks/Metal.framework/"))kind=FormatCaller::Metal;
+-   }
+-   if(callers.size()<4096)callers.emplace(address,kind);
+-  }
++  auto found=images.find(info.dli_fname);
++  if(found!=images.end())return found->second;
+  }
+- if(kind==FormatCaller::GLD && family==MTLGPUFamilyApple5) {
++ auto image=familyImage(info.dli_fname,familyPolicyEnabled());
++ std::lock_guard<std::mutex> hold(lock);
++ if(images.size()<4096)images.emplace(info.dli_fname,image);
++ return image;
++}
++
++static BOOL familyForCaller(id self,SEL cmd,NSInteger family) {
++ if(familyPolicyEnabled() && ((family>=1006 && family<2000) || family==5001 || family==5002))return NO;
++ if(gFamilyAnswer(self,cmd,family))return YES;
++ if(!familyPolicyEnabled() && family==MTLGPUFamilyMac2) {
++  Dl_info info={};
++  return dladdr(__builtin_return_address(0),&info) && browserGpuImage(info.dli_fname);
++ }
++ if(family!=MTLGPUFamilyMac2 && family!=MTLGPUFamilyApple4 && family!=MTLGPUFamilyApple5)return NO;
++ const auto image=callerImage(__builtin_return_address(0));
++ if(family==MTLGPUFamilyMac2)
++  return image==FamilyImage::Browser || image==FamilyImage::App || image==FamilyImage::WebKit;
++ if(image==FamilyImage::GLD && family==MTLGPUFamilyApple5) {
+   static std::once_flag told;
+   std::call_once(told,[](){NBLOG(@"metal: family Apple5 answered for AppleMetalOpenGLRenderer");});
+  }
+- return kind!=FormatCaller::Other;
++ return image==FamilyImage::GLD || image==FamilyImage::Metal || (image==FamilyImage::WebKit && family==MTLGPUFamilyApple4);
+ }
+ // UniXNU-piano (0017): the processes extended-range 10-bit formats are withheld from: the render server (WindowServer here,
+ // backboardd on the line this file comes from), whose framebuffer choice is the reason for withholding them, and PosterBoard as
+@@ -8908,6 +8914,16 @@
+   case NMB_ANSWER_FLAG_ARG: class_addMethod(cls,sel,(IMP)flagArgAnswer,"B24@0:8Q16");break;
+   }
+  }
++ if(familyPolicyEnabled()) {
++  for(const char *name:{"supportsArrayOfTextures","supportsWritableArrayOfTextures","supportsSIMDShufflesAndBroadcast",
++                        "supportsQuadShufflesAndBroadcast","supportsReadWriteTextureArgumentsTier2","supportsNorm16BCubicFiltering"}) {
++   SEL sel=sel_registerName(name);
++   uint64_t value=0;
++   if(!nmb_device_answer(gDevice,name,0,&value))NBLOG(@"native-metal: %s: %@",name,lastError());
++   gAnswers[sel]=value;
++   class_addMethod(cls,sel,(IMP)flagAnswer,"B16@0:8");
++  }
++ }
+  SEL familySelector=@selector(supportsFamily:);
+  Method family=class_getInstanceMethod(cls,familySelector);
+  if(family && family!=class_getInstanceMethod(class_getSuperclass(cls),familySelector)) {

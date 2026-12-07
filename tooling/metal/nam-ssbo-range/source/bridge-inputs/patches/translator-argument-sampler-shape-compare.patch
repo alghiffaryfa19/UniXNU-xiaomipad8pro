@@ -1,0 +1,160 @@
+--- a/crates/metal2vulkan/src/bind/mod.rs
++++ b/crates/metal2vulkan/src/bind/mod.rs
+@@ -276,6 +276,8 @@
+     predication_step_module, PredicationCompare, PredicationOp, PredicationStep,
+     PredicationStepForm, PredicationStepModule,
+ };
++#[cfg(nam_frontend)]
++pub use state::ARGUMENT_SAMPLER_SHAPE_COMPARE;
+ pub use state::{
+     ArgumentFunctionTable, ArgumentSampler, ArgumentSamplersShape, BindShape, BindState,
+     BoundAccelerationStructure, BoundBuffer, BoundSampler, BoundSamplerShape, BoundTexture,
+--- a/crates/metal2vulkan/src/bind/state.rs
++++ b/crates/metal2vulkan/src/bind/state.rs
+@@ -1714,6 +1714,10 @@
+     /// every member a sampled heap array holds.
+     pub shapes: std::collections::BTreeSet<SamplerShape>,
+ }
++
++/// The NAM frontend selects the argument sampler comparison once at device open.
++#[cfg(nam_frontend)]
++pub static ARGUMENT_SAMPLER_SHAPE_COMPARE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+ 
+ impl ArgumentSamplersShape {
+     /// The least entries of a class: a sampler table never holds fewer.
+@@ -1732,6 +1736,10 @@
+     /// samplers: each sampler's shape is among `shapes`, and each of `shapes` is some sampler's.
+     /// More are answered by making it.
+     fn is_of(&self, samplers: &[ArgumentSampler]) -> bool {
++        #[cfg(nam_frontend)]
++        if *ARGUMENT_SAMPLER_SHAPE_COMPARE.get_or_init(|| true) {
++            return self.matches_sampler_facts(samplers);
++        }
+         if samplers.len() > Self::SHAPES_AT_ONCE {
+             return Self::of(samplers) == *self;
+         }
+@@ -1746,6 +1754,14 @@
+                 .flatten()
+                 .all(|shape| self.shapes.contains(shape))
+             && self.shapes.iter().all(|shape| seen.contains(&Some(*shape)))
++    }
++
++    /// Compare the set of plan-affecting facts without sorting or allocating a second set.
++    #[cfg(any(nam_frontend, test))]
++    fn matches_sampler_facts(&self, samplers: &[ArgumentSampler]) -> bool {
++        self.class == capacity_class(samplers.len())
++            && sampler_shape_bits(samplers.iter().map(|sampler| sampler.desc.shape()))
++                == sampler_shape_bits(self.shapes.iter().copied())
+     }
+ 
+     /// The most samplers [`is_of`](Self::is_of) answers for without making their shape.
+@@ -1763,6 +1779,38 @@
+     }
+ }
+ 
++// Sampler comparison change licensed under MIT. See the release NOTICE for provenance.
++// Each reduction mode has its own 128 bits, one for every combination of the shape's flags.
++#[cfg(any(nam_frontend, test))]
++fn sampler_shape_bits(shapes: impl Iterator<Item = SamplerShape>) -> [u64; 6] {
++    let mut present = [0; 6];
++    for SamplerShape {
++        reduction,
++        compare,
++        anisotropic,
++        mirror_clamp_to_edge,
++        valid_lod_clamps,
++        opaque_black_border,
++        linear,
++        cubic,
++    } in shapes
++    {
++        let reduction_base = match reduction {
++            metal::SamplerReductionMode::WeightedAverage => 0,
++            metal::SamplerReductionMode::Minimum => 2,
++            metal::SamplerReductionMode::Maximum => 4,
++        };
++        let bit = usize::from(compare)
++            | (usize::from(anisotropic) << 1)
++            | (usize::from(mirror_clamp_to_edge) << 2)
++            | (usize::from(valid_lod_clamps) << 3)
++            | (usize::from(opaque_black_border) << 4)
++            | (usize::from(linear) << 5);
++        present[reduction_base + usize::from(cubic)] |= 1 << bit;
++    }
++    present
++}
++
+ /// The least capacity class (`MIN_ENTRIES << class` entries) that holds `len` listed objects
+ /// plus the null entry.
+ fn capacity_class(len: usize) -> u8 {
+@@ -2092,4 +2140,70 @@
+     /// cubic-sampler variant (`VariantKey::cubic_samplers`).
+     #[cfg_attr(feature = "serde", serde(default))]
+     pub cubic: bool,
++}
++
++#[cfg(test)]
++mod sampler_comparison_tests {
++    use super::*;
++
++    #[test]
++    fn argument_sampler_shape_bits_cover_every_fact() {
++        let shapes = metal::SamplerReductionMode::ALL.iter().flat_map(|&reduction| {
++            (0u8..128).map(move |flags| SamplerShape {
++                reduction,
++                compare: flags & 1 != 0,
++                anisotropic: flags & 2 != 0,
++                mirror_clamp_to_edge: flags & 4 != 0,
++                valid_lod_clamps: flags & 8 != 0,
++                opaque_black_border: flags & 16 != 0,
++                linear: flags & 32 != 0,
++                cubic: flags & 64 != 0,
++            })
++        });
++        let signatures: BTreeSet<_> = shapes
++            .map(|shape| sampler_shape_bits(std::iter::once(shape)))
++            .collect();
++        assert_eq!(signatures.len(), 384);
++        assert!(signatures
++            .iter()
++            .all(|bits| bits.iter().map(|word| word.count_ones()).sum::<u32>() == 1));
++    }
++
++    #[test]
++    fn argument_sampler_comparison_matches_final16_across_capacity_classes() {
++        let nearest = SamplerDescriptor::default();
++        let linear = SamplerDescriptor {
++            min_filter: metal::SamplerMinMagFilter::Linear,
++            ..nearest
++        };
++        let max = SamplerDescriptor {
++            reduction_mode: metal::SamplerReductionMode::Maximum,
++            ..nearest
++        };
++        for count in [0, 1, 2, 15, 16, 63, 64, 65, 127, 128, 256] {
++            let list: Vec<_> = (0..count)
++                .map(|i| ArgumentSampler::new(if i % 3 == 0 { linear } else { nearest }, i))
++                .collect();
++            let shape = ArgumentSamplersShape::of(&list);
++            let mut changed = list.clone();
++            changed.reverse();
++            assert!(shape.matches_sampler_facts(&changed));
++            changed.push(ArgumentSampler::new(nearest, 0));
++            assert_eq!(
++                shape.matches_sampler_facts(&changed),
++                ArgumentSamplersShape::of(&changed) == shape
++            );
++
++            let missing = vec![ArgumentSampler::new(nearest, 0); count as usize];
++            let unexpected = vec![ArgumentSampler::new(max, 0); count as usize];
++            assert_eq!(
++                shape.matches_sampler_facts(&missing),
++                ArgumentSamplersShape::of(&missing) == shape
++            );
++            assert_eq!(
++                shape.matches_sampler_facts(&unexpected),
++                ArgumentSamplersShape::of(&unexpected) == shape
++            );
++        }
++    }
+ }

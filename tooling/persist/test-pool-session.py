@@ -166,7 +166,11 @@ def make_base(tmp, *, long_layout=False):
     out.mkdir()
     line = tk.line_273(long=not long_layout)
     if long_layout:
-        line += ' data-store-concurrent=2 piano-long-boot-args=1 piano-gpu=2 audit-pad='
+        # The filler stands for the loader line's own bytes up to the 1008-byte opt-in budget. It is a piano-tu-* word:
+        # the long layout keeps that family in the loader line (its readers take the legacy prefix only) and the
+        # fastboot entry drops every piano-* word (build-k273-esp.py FASTBOOT rule), so the reset line stays under its
+        # 999-byte budget without a builder exception for the filler.
+        line += ' data-store-concurrent=2 piano-long-boot-args=1 piano-gpu=2 piano-tu-test-pad='
         kept, _ = ba.fit(line.split(), 'macos', force=True)
         line += 'a' * (ba.LONG_LINE_MAX - len(' '.join(kept).encode()))
     _, inputs, _ = tk.make_dual(out, 'esp-dual', line)
@@ -225,6 +229,10 @@ def test_long_pool(tmp):
     tmp.mkdir()
     out, _, _ = make_base(tmp, long_layout=True)
     base = json.loads((out / 'esp-k273-only.json').read_text())
+    fastboot = base['cmdlines']['fastboot']
+    check(len(fastboot.encode()) <= ba.line_max(fastboot.split()) and not any(w.startswith('piano-tu-test-pad=') for w in fastboot.split()),
+          f'the fastboot entry drops the piano-* filler and stays within its {ba.line_max(fastboot.split())}-byte budget '
+          f'({len(fastboot.encode())} B)')
     state = write_state(tmp / 'state.env')
     rc, log = builder('--base', str(out / 'esp-k273-only.json'), '--state', str(state), '--out', str(out))
     check(rc == 0, f'pool build with the 1008-byte opt-in loader line: {log.strip()[-160:]}')

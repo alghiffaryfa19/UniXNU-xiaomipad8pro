@@ -1,0 +1,808 @@
+--- a/work/adapter/NativeBridgeMetalFrontend.mm
++++ b/work/adapter/NativeBridgeMetalFrontend.mm
+@@ -1845,6 +1845,141 @@
+ // address plus the offset, any other object's gpuResourceID), written through the argument buffer's mapping at once, as Metal's encoder
+ // writes them. Nothing is made resident by it: the command encoders' useResource:usage: does that. WebKit's WebGPU builds every bind
+ // group with one; without them each of its BindGroupLayouts was invalid ("GPUDevice.createBindGroup: invalid BindGroupLayout").
++// CPU command wrappers hold the runtime command handle, which keeps its ICB alive.
++@interface NBIndirectRenderCommand : NBObject
++@property(nonatomic) NmbIndirectRenderCommand *handle;
++@end
++@interface NBIndirectComputeCommand : NBObject
++@property(nonatomic) NmbIndirectComputeCommand *handle;
++@end
++@interface NBIndirectCommandBuffer : NBObject
++@property(nonatomic) NmbIndirectCommandBuffer *handle;
++@end
++
++static void icbCheck(bool ok,const char *what) {
++ if(!ok)NBLOG(@"native-metal: %s refused: %@",what,lastError());
++}
++
++@implementation NBIndirectCommandBuffer
++- (void)dealloc {nmb_indirect_command_buffer_release(_handle);}
++- (NSUInteger)size {return nmb_indirect_command_buffer_size(_handle);}
++- (NSUInteger)allocatedSize {return nmb_indirect_command_buffer_allocated_size(_handle);}
++- (MTLResourceID)gpuResourceID {return (MTLResourceID){nmb_indirect_command_buffer_resource_id(_handle)};}
++- (MTLResourceOptions)resourceOptions {return (MTLResourceOptions)nmb_indirect_command_buffer_options(_handle);}
++- (MTLStorageMode)storageMode {return (MTLStorageMode)((self.resourceOptions&MTLResourceStorageModeMask)>>MTLResourceStorageModeShift);}
++- (MTLCPUCacheMode)cpuCacheMode {return (MTLCPUCacheMode)((self.resourceOptions&MTLResourceCPUCacheModeMask)>>MTLResourceCPUCacheModeShift);}
++- (MTLHazardTrackingMode)hazardTrackingMode {return (MTLHazardTrackingMode)((self.resourceOptions&MTLResourceHazardTrackingModeMask)>>MTLResourceHazardTrackingModeShift);}
++- (id<MTLHeap>)heap {return nil;}
++- (NSUInteger)heapOffset {return 0;}
++- (BOOL)isAliasable {return NO;}
++- (void)waitUntilComplete {waitForResource(self);}
++- (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state {
++ const uint64_t answer=nmb_indirect_command_buffer_set_purgeable(_handle,state);
++ icbCheck(answer!=0,"ICB setPurgeableState");
++ return (MTLPurgeableState)answer;
++}
++- (void)resetWithRange:(NSRange)range {
++ icbCheck(nmb_indirect_command_buffer_reset(_handle,range.location,range.length),"resetWithRange");
++}
++- (id<MTLIndirectRenderCommand>)indirectRenderCommandAtIndex:(NSUInteger)index {
++ NmbIndirectRenderCommand *handle=nmb_indirect_render_command_at(_handle,index);
++ if(!handle){icbCheck(false,"indirectRenderCommandAtIndex");return nil;}
++ NBIndirectRenderCommand *command=[NBIndirectRenderCommand new];command.handle=handle;
++ return (id<MTLIndirectRenderCommand>)command;
++}
++- (id<MTLIndirectComputeCommand>)indirectComputeCommandAtIndex:(NSUInteger)index {
++ NmbIndirectComputeCommand *handle=nmb_indirect_compute_command_at(_handle,index);
++ if(!handle){icbCheck(false,"indirectComputeCommandAtIndex");return nil;}
++ NBIndirectComputeCommand *command=[NBIndirectComputeCommand new];command.handle=handle;
++ return (id<MTLIndirectComputeCommand>)command;
++}
++@end
++
++static bool icbBuffer(id<MTLBuffer> buffer,const char *what) {
++ if(!buffer || [(id)buffer isKindOfClass:[NBBuffer class]])return true;
++ NBLOG(@"native-metal: %s refused: foreign buffer",what);
++ return false;
++}
++
++@implementation NBIndirectRenderCommand
++- (void)dealloc {nmb_indirect_render_command_release(_handle);}
++- (void)setRenderPipelineState:(id<MTLRenderPipelineState>)state {
++ if(![(id)state isKindOfClass:[NBRenderPipeline class]]){NBLOG(@"native-metal: foreign indirect render pipeline");return;}
++ icbCheck(nmb_indirect_render_set_pipeline(_handle,[(NBRenderPipeline *)state handle]),"indirect setRenderPipelineState");
++}
++- (void)buffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset stride:(NSUInteger)stride index:(NSUInteger)index stage:(uint32_t)stage {
++ if(!icbBuffer(buffer,"indirect render buffer"))return;
++ icbCheck(nmb_indirect_render_set_buffer(_handle,stage,[(NBBuffer *)buffer handle],offset,stride,(uint32_t)index),"indirect render buffer");
++}
++- (void)setVertexBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i {
++ [self buffer:b offset:o stride:NSUIntegerMax index:i stage:1];
++}
++- (void)setVertexBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o attributeStride:(NSUInteger)s atIndex:(NSUInteger)i {
++ [self buffer:b offset:o stride:s index:i stage:1];
++}
++- (void)setFragmentBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i {
++ [self buffer:b offset:o stride:NSUIntegerMax index:i stage:2];
++}
++- (void)setObjectBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i {
++ [self buffer:b offset:o stride:NSUIntegerMax index:i stage:3];
++}
++- (void)setMeshBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i {
++ [self buffer:b offset:o stride:NSUIntegerMax index:i stage:4];
++}
++- (void)drawPrimitives:(MTLPrimitiveType)p vertexStart:(NSUInteger)start vertexCount:(NSUInteger)count
++        instanceCount:(NSUInteger)instances baseInstance:(NSUInteger)baseInstance {
++ icbCheck(nmb_indirect_render_draw(_handle,p,start,count,instances,baseInstance),"indirect drawPrimitives");
++}
++- (void)drawIndexedPrimitives:(MTLPrimitiveType)p indexCount:(NSUInteger)count indexType:(MTLIndexType)type
++                  indexBuffer:(id<MTLBuffer>)indices indexBufferOffset:(NSUInteger)offset
++                instanceCount:(NSUInteger)instances baseVertex:(NSInteger)baseVertex baseInstance:(NSUInteger)baseInstance {
++ if(!icbBuffer(indices,"indirect index buffer"))return;
++ icbCheck(nmb_indirect_render_draw_indexed(_handle,p,count,type,[(NBBuffer *)indices handle],offset,instances,baseVertex,baseInstance),
++          "indirect drawIndexedPrimitives");
++}
++- (void)setBarrier {icbCheck(nmb_indirect_render_set_barrier(_handle,true),"indirect render setBarrier");}
++- (void)clearBarrier {icbCheck(nmb_indirect_render_set_barrier(_handle,false),"indirect render clearBarrier");}
++- (void)reset {icbCheck(nmb_indirect_render_reset(_handle),"indirect render reset");}
++@end
++
++@implementation NBIndirectComputeCommand
++- (void)dealloc {nmb_indirect_compute_command_release(_handle);}
++- (void)setComputePipelineState:(id<MTLComputePipelineState>)state {
++ if(![(id)state isKindOfClass:[NBComputePipeline class]]){NBLOG(@"native-metal: foreign indirect compute pipeline");return;}
++ icbCheck(nmb_indirect_compute_set_pipeline(_handle,[(NBComputePipeline *)state handle]),"indirect setComputePipelineState");
++}
++- (void)setKernelBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i {
++ [self setKernelBuffer:b offset:o attributeStride:NSUIntegerMax atIndex:i];
++}
++- (void)setKernelBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o attributeStride:(NSUInteger)s atIndex:(NSUInteger)i {
++ if(!icbBuffer(b,"indirect kernel buffer"))return;
++ icbCheck(nmb_indirect_compute_set_buffer(_handle,[(NBBuffer *)b handle],o,s,(uint32_t)i),"indirect kernel buffer");
++}
++- (void)dispatch:(MTLSize)grid group:(MTLSize)group threads:(bool)threads {
++ const uint64_t sizes[]={grid.width,grid.height,grid.depth},groups[]={group.width,group.height,group.depth};
++ icbCheck(nmb_indirect_compute_dispatch(_handle,sizes,groups,threads),"indirect dispatch");
++}
++- (void)concurrentDispatchThreadgroups:(MTLSize)grid threadsPerThreadgroup:(MTLSize)group {
++ [self dispatch:grid group:group threads:false];
++}
++- (void)concurrentDispatchThreads:(MTLSize)grid threadsPerThreadgroup:(MTLSize)group {
++ [self dispatch:grid group:group threads:true];
++}
++- (void)setThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)index {
++ icbCheck(nmb_indirect_compute_set_threadgroup_memory(_handle,(uint32_t)length,(uint32_t)index),"indirect setThreadgroupMemoryLength");
++}
++- (void)setStageInRegion:(MTLRegion)region {
++ const uint64_t words[]={region.origin.x,region.origin.y,region.origin.z,region.size.width,region.size.height,region.size.depth};
++ icbCheck(nmb_indirect_compute_set_stage_in_region(_handle,words),"indirect setStageInRegion");
++}
++- (void)setImageblockWidth:(NSUInteger)width height:(NSUInteger)height {
++ icbCheck(nmb_indirect_compute_set_imageblock(_handle,width,height),"indirect setImageblockWidth");
++}
++- (void)setBarrier {icbCheck(nmb_indirect_compute_set_barrier(_handle,true),"indirect compute setBarrier");}
++- (void)clearBarrier {icbCheck(nmb_indirect_compute_set_barrier(_handle,false),"indirect compute clearBarrier");}
++- (void)reset {icbCheck(nmb_indirect_compute_reset(_handle),"indirect compute reset");}
++@end
++
+ @interface NBArgumentEncoder : NBObject
+ @property(nonatomic) NmbArgumentEncoder *handle;
+ @property(nonatomic,strong) id<MTLBuffer> argumentBuffer;   // the buffer the encoder writes, kept while it is set
+@@ -1887,6 +2022,15 @@
+ }
+ - (void)setSamplerStates:(const id<MTLSamplerState> __unsafe_unretained [])s withRange:(NSRange)r {
+  for(NSUInteger k=0;k<r.length;k++)[self setSamplerState:s[k] atIndex:r.location+k];
++}
++- (void)setIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)icb atIndex:(NSUInteger)index {
++ if(icb && ![(id)icb isKindOfClass:[NBIndirectCommandBuffer class]]){[self foreign:"setIndirectCommandBuffer"];return;}
++ if(index>UINT32_MAX){NBLOG(@"native-metal: argument encoder ICB index out of range");return;}
++ if(!nmb_argument_encoder_set_indirect_command_buffer(_handle,[(NBIndirectCommandBuffer *)icb handle],(uint32_t)index))
++  [self refused:"setIndirectCommandBuffer"];
++}
++- (void)setIndirectCommandBuffers:(const id<MTLIndirectCommandBuffer> __unsafe_unretained [])buffers withRange:(NSRange)range {
++ for(NSUInteger i=0;i<range.length;i++)[self setIndirectCommandBuffer:buffers[i] atIndex:range.location+i];
+ }
+ - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)p atIndex:(NSUInteger)i {
+  if(p && ![(id)p isKindOfClass:[NBRenderPipeline class]]){[self foreign:"setRenderPipelineState"];return;}
+@@ -2092,6 +2236,7 @@
+ - (void)noteState:(uint32_t)kind key:(uint32_t)key object:(const void *)object value:(uint64_t)value;
+ - (void)noteDraw;
+ - (void)use:(id<MTLResource>)resource usage:(MTLResourceUsage)usage stages:(uint64_t)stages;
++- (void)useResourceObject:(id<MTLResource>)resource usage:(MTLResourceUsage)usage stages:(uint64_t)stages;
+ - (void)useHeap:(id<MTLHeap>)heap stagesRaw:(uint64_t)stages;
+ @end
+ // The runtime heap of a heap object (NBHeap is declared with the heaps, after the encoders); null for a foreign one.
+@@ -2676,6 +2821,37 @@
+  if(!gEncodeThread){[self check:nmb_encoder_set_bytes(_handle,stage,bytes,length,(uint32_t)index) what:"setBytes"];return;}
+  const std::vector<uint8_t> copy((const uint8_t *)bytes,(const uint8_t *)bytes+(bytes?length:0));   // the caller's bytes are its own again
+  ENCODE([self check:nmb_encoder_set_bytes(self->_handle,stage,copy.empty()?nullptr:copy.data(),length,(uint32_t)index) what:"setBytes"]);
++}
++- (void)setIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)icb atIndex:(NSUInteger)index {
++ if(icb && ![(id)icb isKindOfClass:[NBIndirectCommandBuffer class]]){[_commandBuffer refuse:@"foreign ICB binding"];return;}
++ if(index>UINT32_MAX){[_commandBuffer refuse:@"ICB binding index out of range"];return;}
++ if(icb)[_commandBuffer.resourceOwners addObject:icb];
++ NmbIndirectCommandBuffer *handle=[(NBIndirectCommandBuffer *)icb handle];
++ ENCODE([self check:nmb_encoder_set_indirect_command_buffer(self->_handle,handle,(uint32_t)index) what:"setIndirectCommandBuffer"]);
++}
++- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)icb withRange:(NSRange)range {
++ if(![(id)icb isKindOfClass:[NBIndirectCommandBuffer class]]){[_commandBuffer refuse:@"foreign ICB execution"];return;}
++ [_commandBuffer.resourceOwners addObject:icb];
++ NmbIndirectCommandBuffer *handle=[(NBIndirectCommandBuffer *)icb handle];
++ ENCODE([self check:nmb_encoder_execute_commands(self->_handle,handle,range.location,range.length) what:"executeCommandsInBuffer"]);
++}
++- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)icb indirectBuffer:(id<MTLBuffer>)buffer indirectBufferOffset:(NSUInteger)offset {
++ if(![(id)icb isKindOfClass:[NBIndirectCommandBuffer class]] || ![(id)buffer isKindOfClass:[NBBuffer class]]) {
++  [_commandBuffer refuse:@"foreign ICB or range buffer"];return;
++ }
++ [_commandBuffer.resourceOwners addObject:icb];[_commandBuffer.resourceOwners addObject:buffer];
++ NmbIndirectCommandBuffer *handle=[(NBIndirectCommandBuffer *)icb handle];
++ NmbBuffer *range=[(NBBuffer *)buffer handle];
++ ENCODE([self check:nmb_encoder_execute_commands_indirect(self->_handle,handle,range,offset) what:"executeCommandsInBuffer:indirectBuffer:"]);
++}
++- (void)useResourceObject:(id<MTLResource>)resource usage:(MTLResourceUsage)usage stages:(uint64_t)stages {
++ if(![(id)resource isKindOfClass:[NBIndirectCommandBuffer class]]) {
++  [self use:resource usage:usage stages:stages];
++  return;
++ }
++ [_commandBuffer.resourceOwners addObject:resource];
++ NmbIndirectCommandBuffer *handle=[(NBIndirectCommandBuffer *)resource handle];
++ ENCODE([self check:nmb_encoder_use_indirect_command_buffer(self->_handle,handle,usage,stages) what:"useResource"]);
+ }
+ - (void)fence:(id<MTLFence>)fence stages:(uint64_t)stages update:(bool)update {
+  if(![(id)fence isKindOfClass:[NBFence class]]){[_commandBuffer refuse:@"foreign fence"];return;}
+@@ -2739,9 +2915,9 @@
+  const std::array<uint64_t,3> g={group.width,group.height,group.depth};
+  ENCODE([self check:nmb_compute_dispatch_indirect(self.handle,[(NBBuffer *)buffer handle],offset,g.data()) what:"indirect dispatch"]);
+ }
+-- (void)useResource:(id<MTLResource>)r usage:(MTLResourceUsage)u {[self use:r usage:u stages:0];}
++- (void)useResource:(id<MTLResource>)r usage:(MTLResourceUsage)u {[self useResourceObject:r usage:u stages:0];}
+ - (void)useResources:(const id<MTLResource> __unsafe_unretained [])r count:(NSUInteger)n usage:(MTLResourceUsage)u {
+- for(NSUInteger k=0;k<n;k++)[self use:r[k] usage:u stages:0];
++ for(NSUInteger k=0;k<n;k++)[self useResourceObject:r[k] usage:u stages:0];
+ }
+ - (void)useHeap:(id<MTLHeap>)h {[self useHeap:h stagesRaw:0];}
+ - (void)useHeaps:(const id<MTLHeap> __unsafe_unretained [])h count:(NSUInteger)n {for(NSUInteger k=0;k<n;k++)[self useHeap:h[k] stagesRaw:0];}
+@@ -2993,14 +3169,14 @@
+  if(!ci || !ib){[self.commandBuffer refuse:@"nil control point index or indirect buffer"];return;}
+  [self patches:n start:0 count:0 patchIndex:pi offset:po points:ci offset:co instances:0 base:0 indirect:ib offset:io];
+ }
+-- (void)useResource:(id<MTLResource>)r usage:(MTLResourceUsage)u stages:(MTLRenderStages)s {[self use:r usage:u stages:(uint64_t)s];}
++- (void)useResource:(id<MTLResource>)r usage:(MTLResourceUsage)u stages:(MTLRenderStages)s {[self useResourceObject:r usage:u stages:(uint64_t)s];}
+ - (void)useResources:(const id<MTLResource> __unsafe_unretained [])r count:(NSUInteger)n usage:(MTLResourceUsage)u stages:(MTLRenderStages)s {
+- for(NSUInteger k=0;k<n;k++)[self use:r[k] usage:u stages:(uint64_t)s];
++ for(NSUInteger k=0;k<n;k++)[self useResourceObject:r[k] usage:u stages:(uint64_t)s];
+ }
+ // The forms without stages (deprecated in Metal) reach both the vertex and fragment stages.
+-- (void)useResource:(id<MTLResource>)r usage:(MTLResourceUsage)u {[self use:r usage:u stages:MTLRenderStageVertex|MTLRenderStageFragment];}
++- (void)useResource:(id<MTLResource>)r usage:(MTLResourceUsage)u {[self useResourceObject:r usage:u stages:MTLRenderStageVertex|MTLRenderStageFragment];}
+ - (void)useResources:(const id<MTLResource> __unsafe_unretained [])r count:(NSUInteger)n usage:(MTLResourceUsage)u {
+- for(NSUInteger k=0;k<n;k++)[self use:r[k] usage:u stages:MTLRenderStageVertex|MTLRenderStageFragment];
++ for(NSUInteger k=0;k<n;k++)[self useResourceObject:r[k] usage:u stages:MTLRenderStageVertex|MTLRenderStageFragment];
+ }
+ - (void)useHeap:(id<MTLHeap>)h stages:(MTLRenderStages)s {[self useHeap:h stagesRaw:(uint64_t)s];}
+ - (void)useHeaps:(const id<MTLHeap> __unsafe_unretained [])h count:(NSUInteger)n stages:(MTLRenderStages)s {
+@@ -3882,6 +4058,7 @@
+   if(error)*error=nbError(@"a Core Image kernel function is only stitched");return false;
+  }
+  p->vertex=[(NBFunction *)d.vertexFunction handle];p->fragment=d.fragmentFunction?[(NBFunction *)d.fragmentFunction handle]:nullptr;
++ p->indirect=d.supportIndirectCommandBuffers;
+  // Each stage's visible functions (MTLRenderPipelineDescriptor vertexLinkedFunctions/fragmentLinkedFunctions): RenderBox's fragment
+  // functions call custom_blend through them; without them the runtime refused the pipeline (MissingInput LinkedFunction) and the render
+  // server aborted in CA::OGL::MetalContext::create_pipeline_state.
+@@ -4501,6 +4678,36 @@
+  NmbQueue *handle=nmb_queue_new(gDevice);if(!handle)return nil;
+  NBQueue *queue=[NBQueue new];queue.handle=handle;return (id<MTLCommandQueue>)queue;
+ }
++- (id<MTLIndirectCommandBuffer>)newIndirectCommandBufferWithDescriptor:(MTLIndirectCommandBufferDescriptor *)d
++                                                      maxCommandCount:(NSUInteger)count options:(MTLResourceOptions)options {
++ if(!d)return nil;
++ NmbIndirectCommandBufferDescriptor descriptor={};
++ descriptor.command_types=d.commandTypes;
++ descriptor.max_vertex_buffers=d.maxVertexBufferBindCount;
++ descriptor.max_fragment_buffers=d.maxFragmentBufferBindCount;
++ descriptor.max_kernel_buffers=d.maxKernelBufferBindCount;
++ descriptor.max_kernel_threadgroup_memory=d.maxKernelThreadgroupMemoryBindCount;
++ descriptor.max_object_buffers=d.maxObjectBufferBindCount;
++ descriptor.max_mesh_buffers=d.maxMeshBufferBindCount;
++ descriptor.max_object_threadgroup_memory=d.maxObjectThreadgroupMemoryBindCount;
++ descriptor.inherit_buffers=d.inheritBuffers;
++ descriptor.inherit_pipeline=d.inheritPipelineState;
++ descriptor.dynamic_attribute_stride=d.supportDynamicAttributeStride;
++ // Newer descriptors expose these switches. On earlier SDK runtimes they inherit by default.
++ auto inherits=[d](SEL selector) {
++  return ![d respondsToSelector:selector] || ((BOOL (*)(id,SEL))objc_msgSend)(d,selector);
++ };
++ descriptor.inherit_depth_stencil=inherits(@selector(inheritDepthStencilState));
++ descriptor.inherit_depth_bias=inherits(@selector(inheritDepthBias));
++ descriptor.inherit_depth_clip=inherits(@selector(inheritDepthClipMode));
++ descriptor.inherit_cull=inherits(@selector(inheritCullMode));
++ descriptor.inherit_winding=inherits(@selector(inheritFrontFacingWinding));
++ descriptor.inherit_fill=inherits(@selector(inheritTriangleFillMode));
++ NmbIndirectCommandBuffer *handle=nmb_device_new_indirect_command_buffer(gDevice,&descriptor,count,options);
++ if(!handle){icbCheck(false,"newIndirectCommandBufferWithDescriptor");return nil;}
++ NBIndirectCommandBuffer *icb=[NBIndirectCommandBuffer new];icb.handle=handle;
++ return (id<MTLIndirectCommandBuffer>)icb;
++}
+ - (id<MTLHeap>)newHeapWithDescriptor:(MTLHeapDescriptor *)d {
+  if(!d)return nil;
+  NmbHeap *handle=nmb_heap_new(gDevice,d.type,d.size,(uint64_t)d.resourceOptions);
+--- a/work/adapter/bridge/NativeMetalObjects.h
++++ b/work/adapter/bridge/NativeMetalObjects.h
+@@ -27,6 +27,9 @@
+ typedef struct NmbEncoder NmbEncoder;
+ typedef struct NmbEvent NmbEvent;
+ typedef struct NmbFence NmbFence;
++typedef struct NmbIndirectCommandBuffer NmbIndirectCommandBuffer;
++typedef struct NmbIndirectRenderCommand NmbIndirectRenderCommand;
++typedef struct NmbIndirectComputeCommand NmbIndirectComputeCommand;
+ 
+ const char *nmb_last_error(void);
+ /* The bridge's embedded AIR fixtures: the runtime's own runtime_examples and kernel_function_constant_gate_fold. */
+@@ -229,6 +232,7 @@
+     /* vertexPreloadedLibraries / fragmentPreloadedLibraries: each stage's dynamic libraries, searched first, in order. */
+     NmbDynamicLibrary *const *vertex_preloaded; uint64_t vertex_preloaded_count;
+     NmbDynamicLibrary *const *fragment_preloaded; uint64_t fragment_preloaded_count;
++    uint64_t indirect; /* supportIndirectCommandBuffers */
+ };
+ NmbRenderPipeline *nmb_render_pipeline_new(NmbDevice *, const struct NmbRenderPipelineDescriptor *);
+ /* Descriptor binaryArchives and MTLPipelineOption bits. NULL options means defaults.
+@@ -317,6 +321,50 @@
+ bool nmb_encoder_use_resource(NmbEncoder *, const NmbBuffer *, const NmbTexture *, uint64_t usage, uint64_t stages);
+ bool nmb_encoder_use_heap(NmbEncoder *, const NmbHeap *, uint64_t stages);
+ bool nmb_encoder_wait_fence(NmbEncoder *, NmbFence *, uint64_t stages);
++
++struct NmbIndirectCommandBufferDescriptor {
++    uint64_t command_types;
++    uint64_t max_vertex_buffers, max_fragment_buffers, max_kernel_buffers, max_kernel_threadgroup_memory;
++    uint64_t max_object_buffers, max_mesh_buffers, max_object_threadgroup_memory;
++    bool inherit_buffers, inherit_pipeline, dynamic_attribute_stride;
++    bool inherit_depth_stencil, inherit_depth_bias, inherit_depth_clip, inherit_cull, inherit_winding, inherit_fill;
++};
++NmbIndirectCommandBuffer *nmb_device_new_indirect_command_buffer(const NmbDevice *, const struct NmbIndirectCommandBufferDescriptor *,
++                                                               uint64_t max_count, uint64_t resource_options);
++void nmb_indirect_command_buffer_release(NmbIndirectCommandBuffer *);
++uint64_t nmb_indirect_command_buffer_size(const NmbIndirectCommandBuffer *);
++uint64_t nmb_indirect_command_buffer_allocated_size(const NmbIndirectCommandBuffer *);
++uint64_t nmb_indirect_command_buffer_options(const NmbIndirectCommandBuffer *);
++uint64_t nmb_indirect_command_buffer_resource_id(const NmbIndirectCommandBuffer *);
++uint64_t nmb_indirect_command_buffer_set_purgeable(const NmbIndirectCommandBuffer *, uint64_t state);
++bool nmb_indirect_command_buffer_reset(const NmbIndirectCommandBuffer *, uint64_t location, uint64_t length);
++NmbIndirectRenderCommand *nmb_indirect_render_command_at(const NmbIndirectCommandBuffer *, uint64_t index);
++NmbIndirectComputeCommand *nmb_indirect_compute_command_at(const NmbIndirectCommandBuffer *, uint64_t index);
++void nmb_indirect_render_command_release(NmbIndirectRenderCommand *);
++void nmb_indirect_compute_command_release(NmbIndirectComputeCommand *);
++bool nmb_indirect_render_set_pipeline(const NmbIndirectRenderCommand *, const NmbRenderPipeline *);
++bool nmb_indirect_compute_set_pipeline(const NmbIndirectComputeCommand *, const NmbComputePipeline *);
++/* Render stage: 1 vertex, 2 fragment, 3 object, 4 mesh. UINT64_MAX stride uses the pipeline's stride. */
++bool nmb_indirect_render_set_buffer(const NmbIndirectRenderCommand *, uint32_t stage, const NmbBuffer *, uint64_t offset, uint64_t stride, uint32_t index);
++bool nmb_indirect_compute_set_buffer(const NmbIndirectComputeCommand *, const NmbBuffer *, uint64_t offset, uint64_t stride, uint32_t index);
++bool nmb_indirect_render_draw(const NmbIndirectRenderCommand *, uint64_t primitive, uint64_t start, uint64_t count, uint64_t instances,
++                              uint64_t base_instance);
++bool nmb_indirect_render_draw_indexed(const NmbIndirectRenderCommand *, uint64_t primitive, uint64_t count, uint64_t index_type,
++                                      const NmbBuffer *indices, uint64_t offset, uint64_t instances, int64_t base_vertex, uint64_t base_instance);
++bool nmb_indirect_compute_dispatch(const NmbIndirectComputeCommand *, const uint64_t grid[3], const uint64_t per_group[3], bool threads);
++bool nmb_indirect_compute_set_stage_in_region(const NmbIndirectComputeCommand *, const uint64_t region[6]);
++bool nmb_indirect_compute_set_imageblock(const NmbIndirectComputeCommand *, uint64_t width, uint64_t height);
++bool nmb_indirect_compute_set_threadgroup_memory(const NmbIndirectComputeCommand *, uint32_t length, uint32_t index);
++bool nmb_indirect_render_set_barrier(const NmbIndirectRenderCommand *, bool enabled);
++bool nmb_indirect_compute_set_barrier(const NmbIndirectComputeCommand *, bool enabled);
++bool nmb_indirect_render_reset(const NmbIndirectRenderCommand *);
++bool nmb_indirect_compute_reset(const NmbIndirectComputeCommand *);
++bool nmb_encoder_use_indirect_command_buffer(NmbEncoder *, const NmbIndirectCommandBuffer *, uint64_t usage, uint64_t stages);
++/* A null ICB writes a zero handle to the specified argument slot. */
++bool nmb_encoder_set_indirect_command_buffer(NmbEncoder *, const NmbIndirectCommandBuffer *, uint32_t index);
++bool nmb_argument_encoder_set_indirect_command_buffer(const NmbArgumentEncoder *, const NmbIndirectCommandBuffer *, uint32_t index);
++bool nmb_encoder_execute_commands(NmbEncoder *, const NmbIndirectCommandBuffer *, uint64_t location, uint64_t length);
++bool nmb_encoder_execute_commands_indirect(NmbEncoder *, const NmbIndirectCommandBuffer *, const NmbBuffer *, uint64_t offset);
+ 
+ NmbEncoder *nmb_compute_encoder_new(NmbCommandBuffer *);
+ NmbEncoder *nmb_blit_encoder_new(NmbCommandBuffer *);
+--- a/work/adapter/bridge/NativeMetalObjects.rs
++++ b/work/adapter/bridge/NativeMetalObjects.rs
+@@ -8,7 +8,7 @@
+ use metal2vulkan::metal::state::{DepthStencilDescriptor, StencilDescriptor};
+ use metal2vulkan::library::{FunctionConstantValue, FunctionConstantValues};
+ use metal2vulkan::metal::{
+-    BarrierScope, BindingAccess, BlendFactor, BlendOperation, ColorWriteMask, CompareFunction, CullMode, DataType, IndexType, PixelFormat, PrimitiveTopologyClass,
++    BarrierScope, BindingAccess, BlendFactor, BlendOperation, ColorWriteMask, CompareFunction, CullMode, DataType, IndexType, IndirectCommandType, PixelFormat, PrimitiveTopologyClass,
+     PrimitiveType, RenderStages, ResourceUsage, SamplerAddressMode, SamplerBorderColor, SamplerMinMagFilter, SamplerMipFilter, StencilOperation, TextureType,
+     TessellationControlPointIndexType, TessellationFactorFormat, TessellationFactorStepFunction, TessellationPartitionMode, TextureSwizzle,
+     TextureSwizzleChannels, TextureUsage,
+@@ -30,7 +30,8 @@
+ use std::ptr::NonNull;
+ use std::time::Duration;
+ use metal2vulkan_runtime::{CommandBufferError, FailureOrigin, MultisampleDepthResolveFilter, MultisampleStencilResolveFilter};
+-use metal2vulkan_runtime::{ArgumentEncoder, ResourceRef};
++use metal2vulkan_runtime::{ArgumentEncoder, IndirectCommandBuffer, IndirectCommandBufferDescriptor,
++                           IndirectComputeCommand, IndirectRenderCommand, ResourceRef};
+ 
+ thread_local! {
+     static LAST: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+@@ -1834,6 +1835,7 @@
+     pub vertex_preloaded_count: u64,
+     pub fragment_preloaded: *const *mut NmbDynamicLibrary,
+     pub fragment_preloaded_count: u64,
++    pub indirect: u64,
+ }
+ 
+ /// A post-tessellation vertex function's state; `tessellates` 0 leaves the descriptor's tessellation unset.
+@@ -1911,6 +1913,7 @@
+             .with_linked(stage_linked(d.vertex_linked, d.vertex_linked_count, d.vertex_private_linked, d.vertex_private_linked_count)?)
+             .with_libraries(preloaded_list(d.vertex_preloaded, d.vertex_preloaded_count)?);
+         let mut out = RenderPipelineDescriptor::new(StageSource::Function(vertex));
++        out.support_indirect_command_buffers = d.indirect != 0;
+         if !d.fragment.is_null() {
+             let fragment = get(d.fragment)?.0.function_descriptor().with_linked(stage_linked(
+                 d.fragment_linked, d.fragment_linked_count, d.fragment_private_linked, d.fragment_private_linked_count)?)
+@@ -2807,17 +2810,41 @@
+         } else {
+             ResourceRef::Buffer(&get(buffer)?.0)
+         };
+-        let usage = raw::<ResourceUsage>(usage, "resource usage")?;
+-        match get_mut(encoder)? {
+-            NmbEncoder::Compute(c) => c.use_resource(resource, usage),
+-            NmbEncoder::Render(r) => r.use_resource(resource, usage, raw::<RenderStages>(stages, "render stages")?),
+-            NmbEncoder::Blit(_) => return Err("useResource on a blit encoder".into()),
+-        }
+-        .map_err(e("use resource"))?;
++        encoder_use_resource(get_mut(encoder)?, resource, raw::<ResourceUsage>(usage, "resource usage")?, stages)?;
++        Ok(true)
++    })
++}
++
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_encoder_use_indirect_command_buffer(
++    encoder: *mut NmbEncoder, icb: *const NmbIndirectCommandBuffer, usage: u64, stages: u64,
++) -> bool {
++    guard(false, || {
++        let resource = ResourceRef::IndirectCommandBuffer(&get(icb)?.0);
++        encoder_use_resource(get_mut(encoder)?, resource, raw::<ResourceUsage>(usage, "resource usage")?, stages)?;
+         Ok(true)
+     })
+ }
+ 
++fn encoder_use_resource(encoder: &mut NmbEncoder, resource: ResourceRef<'_>, usage: ResourceUsage, stages: u64) -> Result<(), String> {
++    match encoder {
++        NmbEncoder::Compute(c) => c.use_resource(resource, usage),
++        NmbEncoder::Render(r) => r.use_resource(resource, usage, raw::<RenderStages>(stages, "render stages")?),
++        NmbEncoder::Blit(_) => return Err("useResource on a blit encoder".into()),
++    }.map_err(e("use resource"))
++}
++
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_argument_encoder_set_indirect_command_buffer(
++    encoder: *const NmbArgumentEncoder, icb: *const NmbIndirectCommandBuffer, index: u32,
++) -> bool {
++    guard(false, || {
++        let icb = optional(icb)?.map(|icb| &icb.0);
++        get(encoder)?.0.set_indirect_command_buffer(icb, index).map_err(e("argument encoder ICB"))?;
++        Ok(true)
++    })
++}
++
+ /// `useHeap:(stages:)`.
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nmb_encoder_use_heap(encoder: *mut NmbEncoder, heap: *const NmbHeap, stages: u64) -> bool {
+@@ -2829,10 +2856,292 @@
+             NmbEncoder::Blit(_) => return Err("useHeap on a blit encoder".into()),
+         }
+         .map_err(e("use heap"))?;
++        Ok(true)
++    })
++}
++
++// ---- indirect command buffers ----
++
++pub struct NmbIndirectCommandBuffer(IndirectCommandBuffer);
++pub struct NmbIndirectRenderCommand(IndirectRenderCommand);
++pub struct NmbIndirectComputeCommand(IndirectComputeCommand);
++
++#[repr(C)]
++pub struct NmbIndirectCommandBufferDescriptor {
++    pub command_types: u64,
++    pub max_vertex_buffers: u64,
++    pub max_fragment_buffers: u64,
++    pub max_kernel_buffers: u64,
++    pub max_kernel_threadgroup_memory: u64,
++    pub max_object_buffers: u64,
++    pub max_mesh_buffers: u64,
++    pub max_object_threadgroup_memory: u64,
++    pub inherit_buffers: bool,
++    pub inherit_pipeline: bool,
++    pub dynamic_attribute_stride: bool,
++    pub inherit_depth_stencil: bool,
++    pub inherit_depth_bias: bool,
++    pub inherit_depth_clip: bool,
++    pub inherit_cull: bool,
++    pub inherit_winding: bool,
++    pub inherit_fill: bool,
++}
++
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_device_new_indirect_command_buffer(
++    device: *const NmbDevice,
++    descriptor: *const NmbIndirectCommandBufferDescriptor,
++    max_count: u64,
++    resource_options: u64,
++) -> *mut NmbIndirectCommandBuffer {
++    guard(std::ptr::null_mut(), || {
++        let d = get(descriptor)?;
++        let mut out = IndirectCommandBufferDescriptor::new();
++        out.command_types = raw::<IndirectCommandType>(d.command_types, "indirect command types")?;
++        out.max_vertex_buffer_bind_count = u32::try_from(d.max_vertex_buffers).map_err(e("max_vertex_buffers"))?;
++        out.max_fragment_buffer_bind_count = u32::try_from(d.max_fragment_buffers).map_err(e("max_fragment_buffers"))?;
++        out.max_kernel_buffer_bind_count = u32::try_from(d.max_kernel_buffers).map_err(e("max_kernel_buffers"))?;
++        out.max_kernel_threadgroup_memory_bind_count = u32::try_from(d.max_kernel_threadgroup_memory).map_err(e("max_kernel_threadgroup_memory"))?;
++        out.max_object_buffer_bind_count = u32::try_from(d.max_object_buffers).map_err(e("max_object_buffers"))?;
++        out.max_mesh_buffer_bind_count = u32::try_from(d.max_mesh_buffers).map_err(e("max_mesh_buffers"))?;
++        out.max_object_threadgroup_memory_bind_count = u32::try_from(d.max_object_threadgroup_memory).map_err(e("max_object_threadgroup_memory"))?;
++        out.inherit_buffers = d.inherit_buffers;
++        out.inherit_pipeline_state = d.inherit_pipeline;
++        out.support_dynamic_attribute_stride = d.dynamic_attribute_stride;
++        out.inherit_depth_stencil_state = d.inherit_depth_stencil;
++        out.inherit_depth_bias = d.inherit_depth_bias;
++        out.inherit_depth_clip_mode = d.inherit_depth_clip;
++        out.inherit_cull_mode = d.inherit_cull;
++        out.inherit_front_facing_winding = d.inherit_winding;
++        out.inherit_triangle_fill_mode = d.inherit_fill;
++        let icb = get(device)?.0.new_indirect_command_buffer(&out, max_count, options(resource_options)?)
++            .map_err(e("indirect command buffer"))?;
++        Ok(boxed(NmbIndirectCommandBuffer(icb)))
++    })
++}
++
++fn command_range(location: u64, length: u64) -> Result<std::ops::Range<u64>, String> {
++    let end = location.checked_add(length).ok_or_else(|| "indirect command range overflows".to_string())?;
++    Ok(location..end)
++}
++
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_indirect_command_buffer_release(icb: *mut NmbIndirectCommandBuffer) {
++    release(icb)
++}
++
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_indirect_command_buffer_size(icb: *const NmbIndirectCommandBuffer) -> u64 {
++    guard(0, || Ok(get(icb)?.0.size()))
++}
++
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_indirect_command_buffer_allocated_size(icb: *const NmbIndirectCommandBuffer) -> u64 {
++    guard(0, || Ok(get(icb)?.0.allocated_size()))
++}
++
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_indirect_command_buffer_options(icb: *const NmbIndirectCommandBuffer) -> u64 {
++    guard(0, || Ok(get(icb)?.0.resource_options().raw()))
++}
++
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_indirect_command_buffer_resource_id(icb: *const NmbIndirectCommandBuffer) -> u64 {
++    guard(0, || Ok(get(icb)?.0.gpu_resource_id().0))
++}
++
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_indirect_command_buffer_set_purgeable(icb: *const NmbIndirectCommandBuffer, state: u64) -> u64 {
++    guard(0, || {
++        let state = PurgeableState::from_raw(state).map_err(e("purgeable state"))?;
++        Ok(get(icb)?.0.set_purgeable_state(state).map_err(e("ICB purgeable state"))?.raw())
++    })
++}
++
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_indirect_command_buffer_reset(icb: *const NmbIndirectCommandBuffer, location: u64, length: u64) -> bool {
++    guard(false, || {
++        get(icb)?.0.reset_with_range(command_range(location, length)?).map_err(e("reset ICB range"))?;
+         Ok(true)
+     })
+ }
+ 
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_indirect_render_command_at(icb: *const NmbIndirectCommandBuffer, index: u64) -> *mut NmbIndirectRenderCommand {
++    guard(std::ptr::null_mut(), || {
++        let command = get(icb)?.0.indirect_render_command_at(index).map_err(e("indirect render command"))?;
++        Ok(boxed(NmbIndirectRenderCommand(command)))
++    })
++}
++
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_indirect_compute_command_at(icb: *const NmbIndirectCommandBuffer, index: u64) -> *mut NmbIndirectComputeCommand {
++    guard(std::ptr::null_mut(), || {
++        let command = get(icb)?.0.indirect_compute_command_at(index).map_err(e("indirect compute command"))?;
++        Ok(boxed(NmbIndirectComputeCommand(command)))
++    })
++}
++
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_indirect_render_command_release(command: *mut NmbIndirectRenderCommand) {
++    release(command)
++}
++
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_indirect_compute_command_release(command: *mut NmbIndirectComputeCommand) {
++    release(command)
++}
++
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_indirect_render_set_pipeline(command: *const NmbIndirectRenderCommand, pipeline: *const NmbRenderPipeline) -> bool {
++    guard(false, || {
++        get(command)?.0.set_render_pipeline_state(&get(pipeline)?.0).map_err(e("indirect render pipeline"))?;
++        Ok(true)
++    })
++}
++
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_indirect_compute_set_pipeline(command: *const NmbIndirectComputeCommand, pipeline: *const NmbComputePipeline) -> bool {
++    guard(false, || {
++        get(command)?.0.set_compute_pipeline_state(&get(pipeline)?.0).map_err(e("indirect compute pipeline"))?;
++        Ok(true)
++    })
++}
++
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_indirect_render_set_buffer(
++    command: *const NmbIndirectRenderCommand, stage: u32, buffer: *const NmbBuffer, offset: u64, stride: u64, index: u32,
++) -> bool {
++    guard(false, || {
++        let c = &get(command)?.0;
++        let buffer = optional(buffer)?.map(|b| &b.0);
++        match stage {
++            VERTEX if stride == u64::MAX => c.set_vertex_buffer(buffer, offset, index),
++            VERTEX => c.set_vertex_buffer_with_stride(buffer, offset, stride, index),
++            FRAGMENT => c.set_fragment_buffer(buffer, offset, index),
++            3 => c.set_object_buffer(buffer, offset, index),
++            4 => c.set_mesh_buffer(buffer, offset, index),
++            _ => return Err(bad_stage(stage)),
++        }.map_err(e("indirect render buffer"))?;
++        Ok(true)
++    })
++}
++
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_indirect_compute_set_buffer(
++    command: *const NmbIndirectComputeCommand, buffer: *const NmbBuffer, offset: u64, stride: u64, index: u32,
++) -> bool {
++    guard(false, || {
++        let c = &get(command)?.0;
++        let buffer = optional(buffer)?.map(|b| &b.0);
++        if stride == u64::MAX {
++            c.set_kernel_buffer(buffer, offset, index)
++        } else {
++            c.set_kernel_buffer_with_stride(buffer, offset, stride, index)
++        }.map_err(e("indirect kernel buffer"))?;
++        Ok(true)
++    })
++}
++
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_indirect_render_draw(
++    command: *const NmbIndirectRenderCommand, primitive: u64, start: u64, count: u64, instances: u64, base_instance: u64,
++) -> bool {
++    guard(false, || {
++        get(command)?.0.draw_primitives(raw::<PrimitiveType>(primitive, "primitive")?, start, count, instances, base_instance)
++            .map_err(e("indirect draw"))?;
++        Ok(true)
++    })
++}
++
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_indirect_render_draw_indexed(
++    command: *const NmbIndirectRenderCommand, primitive: u64, count: u64, index_type: u64, indices: *const NmbBuffer,
++    offset: u64, instances: u64, base_vertex: i64, base_instance: u64,
++) -> bool {
++    guard(false, || {
++        get(command)?.0.draw_indexed_primitives(
++            raw::<PrimitiveType>(primitive, "primitive")?, count, raw::<IndexType>(index_type, "index type")?,
++            &get(indices)?.0, offset, instances, base_vertex, base_instance,
++        ).map_err(e("indirect indexed draw"))?;
++        Ok(true)
++    })
++}
++
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_indirect_compute_dispatch(
++    command: *const NmbIndirectComputeCommand, grid: *const u64, per_group: *const u64, threads: bool,
++) -> bool {
++    guard(false, || {
++        let c = &get(command)?.0;
++        let (grid, per_group) = (size(grid)?, size(per_group)?);
++        if threads {
++            c.concurrent_dispatch_threads(grid, per_group)
++        } else {
++            c.concurrent_dispatch_threadgroups(grid, per_group)
++        }.map_err(e("indirect dispatch"))?;
++        Ok(true)
++    })
++}
++
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_indirect_compute_set_stage_in_region(command: *const NmbIndirectComputeCommand, words: *const u64) -> bool {
++    guard(false, || {
++        get(command)?.0.set_stage_in_region(region(words)?).map_err(e("indirect stage-in region"))?;
++        Ok(true)
++    })
++}
++
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_indirect_compute_set_imageblock(command: *const NmbIndirectComputeCommand, width: u64, height: u64) -> bool {
++    guard(false, || {
++        get(command)?.0.set_imageblock_size(width, height).map_err(e("indirect imageblock size"))?;
++        Ok(true)
++    })
++}
++
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_indirect_compute_set_threadgroup_memory(command: *const NmbIndirectComputeCommand, length: u32, index: u32) -> bool {
++    guard(false, || {
++        get(command)?.0.set_threadgroup_memory_length(length, index).map_err(e("indirect threadgroup memory"))?;
++        Ok(true)
++    })
++}
++
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_indirect_render_set_barrier(command: *const NmbIndirectRenderCommand, enabled: bool) -> bool {
++    guard(false, || {
++        let c = &get(command)?.0;
++        if enabled { c.set_barrier() } else { c.clear_barrier() }.map_err(e("indirect render barrier"))?;
++        Ok(true)
++    })
++}
++
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_indirect_render_reset(command: *const NmbIndirectRenderCommand) -> bool {
++    guard(false, || {
++        get(command)?.0.reset().map_err(e("indirect render reset"))?;
++        Ok(true)
++    })
++}
++
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_indirect_compute_set_barrier(command: *const NmbIndirectComputeCommand, enabled: bool) -> bool {
++    guard(false, || {
++        let c = &get(command)?.0;
++        if enabled { c.set_barrier() } else { c.clear_barrier() }.map_err(e("indirect compute barrier"))?;
++        Ok(true)
++    })
++}
++
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_indirect_compute_reset(command: *const NmbIndirectComputeCommand) -> bool {
++    guard(false, || {
++        get(command)?.0.reset().map_err(e("indirect compute reset"))?;
++        Ok(true)
++    })
++}
++
+ // ---- encoders ----
+ 
+ pub enum NmbEncoder {
+@@ -3001,6 +3310,64 @@
+     if handle.is_null() { Ok(None) } else { get(handle).map(Some) }
+ }
+ 
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_encoder_execute_commands(
++    encoder: *mut NmbEncoder, icb: *const NmbIndirectCommandBuffer, location: u64, length: u64,
++) -> bool {
++    guard(false, || {
++        let icb = &get(icb)?.0;
++        let range = command_range(location, length)?;
++        match get_mut(encoder)? {
++            NmbEncoder::Compute(c) => c.execute_commands_in_buffer(icb, range),
++            NmbEncoder::Render(r) => r.execute_commands_in_buffer(icb, range),
++            NmbEncoder::Blit(_) => return Err("executeCommandsInBuffer on a blit encoder".into()),
++        }.map_err(e("execute ICB range"))?;
++        Ok(true)
++    })
++}
++
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_encoder_execute_commands_indirect(
++    encoder: *mut NmbEncoder, icb: *const NmbIndirectCommandBuffer, buffer: *const NmbBuffer, offset: u64,
++) -> bool {
++    guard(false, || {
++        let icb = &get(icb)?.0;
++        let buffer = &get(buffer)?.0;
++        match get_mut(encoder)? {
++            NmbEncoder::Compute(c) => c.execute_commands_in_buffer_indirect(icb, buffer, offset),
++            NmbEncoder::Render(r) => r.execute_commands_in_buffer_indirect(icb, buffer, offset),
++            NmbEncoder::Blit(_) => return Err("executeCommandsInBuffer on a blit encoder".into()),
++        }.map_err(e("execute ICB from range buffer"))?;
++        Ok(true)
++    })
++}
++
++/// A direct command_buffer argument is the same eight-byte resource ID cell
++/// that ArgumentEncoder writes. Register the bound ICB as writable for GPU encoding.
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_encoder_set_indirect_command_buffer(
++    encoder: *mut NmbEncoder, icb: *const NmbIndirectCommandBuffer, index: u32,
++) -> bool {
++    guard(false, || {
++        let icb = optional(icb)?.map(|icb| &icb.0);
++        let id = icb.map_or(0, |icb| icb.gpu_resource_id().0).to_le_bytes();
++        let encoder = get_mut(encoder)?;
++        let stages = RenderStages::VERTEX | RenderStages::FRAGMENT;
++        if let Some(icb) = icb {
++            encoder_use_resource(encoder, ResourceRef::IndirectCommandBuffer(icb), ResourceUsage::WRITE, stages.as_raw() as u64)?;
++        }
++        match encoder {
++            NmbEncoder::Compute(c) => c.set_bytes(&id, index),
++            NmbEncoder::Render(r) => {
++                r.set_vertex_bytes(&id, index).map_err(e("set vertex ICB"))?;
++                r.set_fragment_bytes(&id, index)
++            }
++            NmbEncoder::Blit(_) => return Err("setIndirectCommandBuffer on a blit encoder".into()),
++        }.map_err(e("set ICB"))?;
++        Ok(true)
++    })
++}
++
+ const COMPUTE: u32 = 0;
+ const VERTEX: u32 = 1;
+ const FRAGMENT: u32 = 2;
+--- a/build/c179-frontend-inputs/piano/tooling/metal/turnip-a830/plugin/NativeAdrenoMetalPlugin.mm
++++ b/build/c179-frontend-inputs/piano/tooling/metal/turnip-a830/plugin/NativeAdrenoMetalPlugin.mm
+@@ -92,6 +92,8 @@
+ {
+     static const struct { const char *frontend, *iogpu; } classes[] = {
+         {"NBBuffer", "IOGPUMetalBuffer"}, {"NBTexture", "IOGPUMetalTexture"}, {"NBHeap", "IOGPUMetalHeap"},
++        {"NBIndirectCommandBuffer", "IOGPUMetalIndirectCommandBuffer"},
++        {"NBIndirectRenderCommand", "IOGPUMetalIndirectRenderCommand"}, {"NBIndirectComputeCommand", "IOGPUMetalIndirectComputeCommand"},
+         {"NBQueue", "IOGPUMetalCommandQueue"}, {"NBCommandBuffer", "IOGPUMetalCommandBuffer"},
+         {"NBComputeEncoder", "IOGPUMetalComputeCommandEncoder"}, {"NBRenderEncoder", "IOGPUMetalRenderCommandEncoder"},
+         {"NBBlitEncoder", "IOGPUMetalBlitCommandEncoder"}, {"NBEncoder", "IOGPUMetalCommandEncoder"}, {"NBFence", "IOGPUMetalFence"},

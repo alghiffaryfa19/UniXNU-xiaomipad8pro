@@ -1,0 +1,133 @@
+--- a/crates/metal2vulkan-runtime/src/render/executions.rs
++++ b/crates/metal2vulkan-runtime/src/render/executions.rs
+@@ -336,6 +336,7 @@
+     IndexType, IndirectCommandType, PrimitiveTopologyClass, PrimitiveType, VertexStepFunction,
+ };
+ use metal2vulkan::pipeline::{CommandWrites, VertexStride};
++use metal2vulkan::vk::DriverId;
+ use std::borrow::Cow;
+ use std::collections::{BTreeMap, BTreeSet};
+ use std::ops::Range;
+@@ -1093,6 +1094,8 @@
+     /// The queue of the pass's command buffer, whose backings a memoryless texture keeps
+     /// (`attachment_stand_in::kept_backing`).
+     queue: u64,
++    /// Indexed work already recorded by the deferred pass, including earlier executions in it.
++    native_replay: Option<NativeReplayBudget>,
+ }
+ 
+ /// The backing of a pass's memoryless attachment, `own`, color `index` or (`None`) the
+@@ -1378,6 +1381,49 @@
+     /// earlier draw's stages before its fragments touched (`RenderCommandEncoder::draw_resident`).
+     /// A command's barrier begins every run that has them.
+     before: Vec<Before>,
++}
++
++/// Limit the indexed work between attachment store/load boundaries in a native A830 replay.
++/// Generated ranges can contain thousands of draws and millions of index fetches in a single
++/// render pass. Split between whole draws, using the same attachment preservation and Vulkan
++/// synchronization as an ICB command barrier.
++#[derive(Default)]
++struct NativeReplayBudget {
++    draws: u32,
++    indices: u64,
++}
++
++impl NativeReplayBudget {
++    const DRAWS: u32 = 256;
++    const INDICES: u64 = 1 << 20;
++
++    fn for_pass(device: &Device, layout: &PassLayout, host_step: bool) -> Option<Self> {
++        let gpu = &device.properties().description;
++        (host_step
++            && cfg!(target_os = "macos")
++            && gpu.driver_id == Some(DriverId::MESA_TURNIP)
++            && matches!(gpu.device_id, 0x4405_0000 | 0x4405_0001)
++            && !layout.colors.iter().flatten().any(|color| color.memoryless)
++            && !layout
++                .depth_stencil
++                .as_ref()
++                .is_some_and(|ds| super::memoryless(&ds.target)))
++        .then(Self::default)
++    }
++
++    fn starts_run(&mut self, draw: &IndexedDraw) -> bool {
++        let indices = u64::from(draw.index_count) * u64::from(draw.instance_count);
++        let total = self.indices.saturating_add(indices);
++        let split = self.draws != 0 && (self.draws == Self::DRAWS || total > Self::INDICES);
++        if split {
++            self.draws = 1;
++            self.indices = indices;
++        } else {
++            self.draws += 1;
++            self.indices = total;
++        }
++        split
++    }
+ }
+ 
+ impl Run {
+@@ -2062,6 +2108,7 @@
+         // still refuses any write through it, or a shadow that has no copy planned.
+         encoder.gathering().add(late_reads, &[]);
+         let inherited = self.icb.descriptor().inherit_buffers;
++        let mut budget = rendered.native_replay.as_mut();
+         for (record, own) in commands.into_iter().flatten() {
+             // A command's barrier: its draw records into the execution's next run, which its
+             // pass runs in a render pass instance of its own after a barrier from everything
+@@ -2078,6 +2125,9 @@
+                     continue;
+                 }
+                 encoder.run_barrier |= encoder.current.recorded || encoder.earlier.is_empty();
++                if let Some(budget) = budget.as_deref_mut().filter(|_| encoder.run_barrier) {
++                    *budget = NativeReplayBudget::default();
++                }
+             }
+             encoder.command_barrier = record.barrier;
+             let asked = Asked::of(&record.action, &self.icb);
+@@ -2164,6 +2214,9 @@
+                     encoder.draw(CALL, assembly, draw, DrawBuffers::default(), false)?
+                 }
+                 Draw::Indexed(draw, (buffer, offset)) => {
++                    if let Some(budget) = budget.as_deref_mut() {
++                        encoder.run_barrier |= budget.starts_run(&draw);
++                    }
+                     encoder.draw_indexed(CALL, draw, &buffer, offset)?;
+                 }
+                 Draw::Mesh(grid, object, mesh) => encoder.draw_mesh(CALL, grid, object, mesh)?,
+@@ -3037,6 +3090,11 @@
+             bare: self.bare.clone(),
+             backed: Vec::new(),
+             queue: command_buffer.command_queue().id(),
++            native_replay: NativeReplayBudget::for_pass(
++                command_buffer.device(),
++                &self.layout,
++                step,
++            ),
+         };
+         for (at, execution) in self.executions.iter().enumerate() {
+             let gpu = forms.get(at).and_then(Option::as_ref);
+--- a/crates/metal2vulkan-runtime/src/render/executions/gpu.rs
++++ b/crates/metal2vulkan-runtime/src/render/executions/gpu.rs
+@@ -513,6 +513,21 @@
+                 "the replay would need more than 32 MiB of scratch",
+             ));
+         }
++        let max_groups = device
++            .properties()
++            .description
++            .limits
++            .max_compute_work_group_count[0];
++        if pre.group_count[0] > max_groups
++            || pre
++                .layout
++                .merged
++                .is_some_and(|layout| layout.group_count()[0] > max_groups)
++        {
++            return Err(HostStepCause::Rule(
++                "the replay's preprocess exceeds the device's workgroup count",
++            ));
++        }
+         Ok(GpuForm {
+             decided,
+             primitive_type,

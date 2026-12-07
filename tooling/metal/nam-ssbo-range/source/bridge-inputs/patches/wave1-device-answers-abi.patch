@@ -1,0 +1,68 @@
+diff --git a/bridge/NativeMetalObjects.rs b/bridge/NativeMetalObjects.rs
+index bad9440..fb71730 100644
+--- a/bridge/NativeMetalObjects.rs
++++ b/bridge/NativeMetalObjects.rs
+@@ -617,6 +617,23 @@ pub extern "C" fn nmb_device_max_threads_per_threadgroup(device: *const NmbDevic
+ /// The device selectors `nmb_device_answer` takes beyond Apple's private counts and flags: the selector and its kind
+ /// (the header's NMB_ANSWER_* values).
+ const PUBLIC_ANSWERS: &[(&str, u32)] = &[
++    ("deviceLocalHeapSize", 0),
++    ("maxTextureDimension1D", 0),
++    ("maxTextureDimension2D", 0),
++    ("maxTextureDimension3D", 0),
++    ("maxTextureDimensionCube", 0),
++    ("maxBoundTextureLayers", 0),
++    ("maxVertexUniformBufferCount", 0),
++    ("maxFragmentUniformBufferCount", 0),
++    ("maxUniformBufferCount", 0),
++    ("maxBufferCount", 0),
++    ("maxArgumentBufferSize", 0),
++    ("maxInflightBuffers", 0),
++    ("hasUnifiedMemory", 1),
++    ("supports32BitMSAA", 1),
++    ("supportsShaderBarycentricCoordinates", 1),
++    ("areBarycentricCoordsSupported", 1),
++    ("supportsCounterSampling:", 3),
+     ("maxConstantBufferArguments", 0),
+     ("maxThreadgroupMemoryLength", 0),
+     ("argumentBuffersSupport", 0),
+@@ -758,7 +775,30 @@ fn device_answer(device: &NmbDevice, selector: &str, arg: u64) -> Result<u64, St
+     }
+     let gap = |r: Result<bool, metal2vulkan_runtime::RuntimeGap>| r.map(u64::from).map_err(|g| format!("{selector}: {g:?}"));
+     let format_supported = |f: PixelFormat| d.pixel_format_capabilities(f) != metal2vulkan_runtime::FormatCapabilities::NONE;
++    let limits = &p.description.limits;
+     Ok(match selector {
++        "deviceLocalHeapSize" => d.device_local_heap_size(),
++        "maxTextureDimension1D" => u64::from(limits.max_image_dimension_1d),
++        "maxTextureDimension2D" => u64::from(limits.max_image_dimension_2d),
++        "maxTextureDimension3D" => u64::from(limits.max_image_dimension_3d),
++        "maxTextureDimensionCube" => u64::from(limits.max_image_dimension_cube),
++        "maxBoundTextureLayers" => u64::from(limits.max_image_array_layers),
++        "maxVertexUniformBufferCount" | "maxFragmentUniformBufferCount" | "maxUniformBufferCount" |
++        "maxBufferCount" => device.private().count(PrivateCount::MaxComputeBuffers).value().ok_or_else(none)?,
++        "maxArgumentBufferSize" => p.max_buffer_length,
++        "maxInflightBuffers" => 64, // The runtime's default command queue slot count.
++        "hasUnifiedMemory" => u64::from(p.has_unified_memory),
++        "supports32BitMSAA" => [PixelFormat::R32Float, PixelFormat::RG32Float, PixelFormat::RGBA32Float]
++            .into_iter()
++            .all(|format| d.pixel_format_capabilities(format).contains(metal2vulkan_runtime::FormatCapability::Msaa)) as u64,
++        "supportsShaderBarycentricCoordinates" | "areBarycentricCoordsSupported" => {
++            d.family_rows(GpuFamily::Apple7).iter().any(|answer| {
++                answer.row == FamilyRow::Feature(FeatureRow::BarycentricCoordinates)
++                    && answer.state == RowState::Exact
++            }) as u64
++        }
++        "supportsCounterSampling:" => 0,
++
+         // Constant buffers use the same argument slots and Vulkan binding path as other buffers.
+         // The runtime caps that table at the Apple family's 31 entries.
+         "maxConstantBufferArguments" => device.private().count(PrivateCount::MaxComputeBuffers).value().ok_or_else(none)?,
+@@ -3802,7 +3842,7 @@ pub extern "C" fn nmb_render_set_store(encoder: *mut NmbEncoder, slot: u32, valu
+     guard(false, || {
+         let encoder = render(encoder)?;
+         if options {
+-            let value = StoreActionOptions::from_raw(value);
++            let value = StoreActionOptions::from_raw(value).map_err(e("store action options"))?;
+             match slot {
+                 8 => encoder.set_depth_store_action_options(value),
+                 9 => encoder.set_stencil_store_action_options(value),

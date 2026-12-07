@@ -9,6 +9,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
 import pad_gui_alive
 from pad_gui_alive import BootIdentity, GuiUnverified, verify_gui_alive, verify_panel_scanout, wake_panel
 import pad_userland

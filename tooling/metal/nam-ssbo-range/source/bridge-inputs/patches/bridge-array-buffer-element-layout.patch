@@ -1,0 +1,28 @@
+--- a/bridge/NativeMetalObjects.rs
++++ b/bridge/NativeMetalObjects.rs
+@@ -207,7 +207,7 @@
+         return guard(std::ptr::null_mut(), || Err("loader and cache are required".into()));
+     }
+     // SAFETY: the caller's contract.
+-    unsafe { nmb_device_open_with_legacy_cache(loader, cache, std::ptr::null()) }
++    unsafe { nmb_device_open_with_legacy_cache(loader, cache, std::ptr::null(), true) }
+ }
+ 
+ /// # Safety
+@@ -215,7 +215,7 @@
+ /// `legacy`, when non-null, is a C string for a read-only fallback.
+ #[unsafe(no_mangle)]
+ pub unsafe extern "C" fn nmb_device_open_with_legacy_cache(
+-    loader: *const c_char, cache: *const c_char, legacy: *const c_char,
++    loader: *const c_char, cache: *const c_char, legacy: *const c_char, array_buffer_element_layout: bool,
+ ) -> *mut NmbDevice {
+     guard(std::ptr::null_mut(), || {
+         if loader.is_null() {
+@@ -225,6 +225,7 @@
+         let path = |pointer: *const c_char| (!pointer.is_null()).then(|| {
+             PathBuf::from(unsafe { CStr::from_ptr(pointer) }.to_string_lossy().into_owned())
+         });
++        metal2vulkan::device::ARRAY_BUFFER_ELEMENT_LAYOUT.get_or_init(|| array_buffer_element_layout);
+         let mut options = DeviceOptions::default();
+         options.loader = path(loader);
+         options.shader_cache.directory = path(cache);

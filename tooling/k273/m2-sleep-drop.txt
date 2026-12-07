@@ -1,41 +1,54 @@
 # m2-sleep-drop.txt - the M2 deep-sleep profile prune (tooling/k273/m2-sleep-args.py, generated
-# from tooling/k27/args-governed-defaults.txt minus the KEEP pins; the unit test
-# tooling/k273/test-m2-sleep-args.py asserts this file matches). build-k273-esp.py consumes it as
-# --drop-args-file; every name's compiled default equals the installed line value (the governance
-# checker proves it), so the runtime is unchanged. Kept governed pins (NOT here): data-store-concurrent data-store-lba data-store-part droidvm-tz droidvm-utc native-gop-display-shot native-ufs-shared-part piano-backlight-android piano-cpufreq-fullopp piano-dpu-flip piano-gpu-acd piano-gpu-daily piano-gpu-dcvs piano-gpu-dcvs-max piano-gpu-dcvs-min piano-gpu-ddr piano-gpu-ddr-floor piano-gpu-fullopp piano-gpu-governor piano-gpu-maxlevel piano-gpu-profile piano-gpu-r3b piano-gpu-rails piano-gpu-skin-table piano-gpu-speedbin piano-keyboard-hall-active-low piano-policy-lid piano-policy-lid-arm piano-power-fv-hot piano-power-hv piano-power-hv-caps piano-power-hv-order piano-power-pdo-mca piano-power-policy piano-power-qc piano-sleep-max piano-sleep-state piano-usb-hid piano-usb-net-txflow pstore-console pstore-console-size
+# from tooling/k27/args-governed-defaults.txt minus the KEEP pins and minus every name with a
+# B/C/D/X retention row (the file's precedence: a retention row takes precedence over the
+# compiled-default rows); the unit test tooling/k273/test-m2-sleep-args.py asserts this file
+# matches). build-k273-esp.py consumes it as --drop-args-file; every name's compiled default
+# equals the installed line value (the governance checker proves it), so the runtime is
+# unchanged. Kept governed pins (NOT here): data-store-concurrent data-store-lba data-store-part droidvm-tz droidvm-utc native-gop-display-shot native-ufs-shared-part piano-backlight-android piano-cpufreq-fullopp piano-dpu-flip piano-gpu-acd piano-gpu-daily piano-gpu-dcvs piano-gpu-dcvs-max piano-gpu-dcvs-min piano-gpu-ddr piano-gpu-ddr-floor piano-gpu-fullopp piano-gpu-governor piano-gpu-maxlevel piano-gpu-profile piano-gpu-r3b piano-gpu-rails piano-gpu-skin-table piano-gpu-speedbin piano-keyboard-hall-active-low piano-llcc-island piano-policy-lid piano-policy-lid-arm piano-power-fv-hot piano-power-hv piano-power-hv-caps piano-power-hv-order piano-power-pdo-mca piano-power-policy piano-power-qc piano-sleep-max piano-sleep-state piano-usb-hid piano-usb-net-txflow pstore-console pstore-console-size
 data-store-write-back
 native-gop-display-builtin
 native-gop-display-flip-lossless
 native-gop-display-night-shift
 native-ufs-fast
+piano-audio
 piano-audio-ceiling
 piano-audio-gain
 piano-audio-idle
-piano-audio-mic-route
 piano-audio-miplay
 piano-audio-sleep
 piano-audio-spk
+piano-backlight
+piano-bt
 piano-bt-delay
 piano-bt-spmi
+piano-camera
 piano-camera-pattern
+piano-cpufreq
 piano-cpufreq-ac1
 piano-cpufreq-boosts
 piano-cpufreq-burst-ms
 piano-cpufreq-gpu-launch-cap-mhz
 piano-cpufreq-hot
 piano-cpufreq-perf
+piano-dpu
 piano-dpu-clean-skip
 piano-dpu-clean-threads
 piano-dpu-modes
+piano-gpu
 piano-gpu-boost
 piano-gpu-hang-ms
 piano-gpu-idle
 piano-gpu-mem
 piano-gpu-user-vm
 piano-gpu-wire-workers
+piano-input
+piano-ir
+piano-keyboard
 piano-keyboard-blank
 piano-keyboard-gestures
+piano-policy
 piano-policy-profile
+piano-power
 piano-power-board
 piano-power-cp
 piano-power-cp-auto
@@ -50,12 +63,17 @@ piano-power-ramp
 piano-power-rp
 piano-power-ucsi
 piano-power-write
+piano-sensors
+piano-smc
+piano-thermal
 piano-thermal-adc
 piano-thermal-adc-s
 piano-thermal-fast-ms
 piano-thermal-shutdown
+piano-touch
 piano-touch-native
 piano-touch-pinch
+piano-wifi
 piano-wifi-apple80211
 piano-wifi-apple80211-gaps
 piano-wifi-defer

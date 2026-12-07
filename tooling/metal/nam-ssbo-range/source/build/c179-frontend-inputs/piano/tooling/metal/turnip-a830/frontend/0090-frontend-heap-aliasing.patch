@@ -1,0 +1,46 @@
+Wire heap alias transitions through the runtime and expose their state.
+--- a/frontend.mm
++++ b/frontend.mm
+@@ -50,6 +50,11 @@
+ #include "bridge/NativeMetalObjects.h"
+ #include "NativeBridgeMetalFrontend.h"
+ 
++extern "C" bool nmb_buffer_make_aliasable(const NmbBuffer *);
++extern "C" bool nmb_buffer_is_aliasable(const NmbBuffer *);
++extern "C" bool nmb_texture_make_aliasable(const NmbTexture *);
++extern "C" bool nmb_texture_is_aliasable(const NmbTexture *);
++
+ extern "C" void sys_dcache_flush(void *start, size_t length);
+ 
+ static NmbDevice *gDevice;
+@@ -1348,7 +1353,6 @@
+ #define NB_RESOURCE_SPI \
+ - (uint64_t)protectionOptions {return 0;} \
+ - (id<MTLHeap>)heap {return _parentHeap;} \
+-- (BOOL)isAliasable {return NO;} \
+ - (int)setOwnerWithIdentity:(unsigned)identity {(void)identity;return 46; /* KERN_NOT_SUPPORTED */} \
+ - (void)waitUntilComplete {waitForResource(self);}
+ // What this process's Metal calls asked for and still hold, against what the runtime holds for them (nmb_memory_row): [0] textures of
+@@ -1468,6 +1472,10 @@
+ }
+ - (NSUInteger)allocatedSize {return nmb_buffer_length(_handle);}
+ - (IOSurfaceRef)iosurface {return nullptr;}   // a buffer is never the backing of a surface here (surfaces back textures)
++- (void)makeAliasable {
++ if(!nmb_buffer_make_aliasable(_handle))NBLOG(@"native-metal: buffer makeAliasable refused: %@",lastError());
++}
++- (BOOL)isAliasable {return nmb_buffer_is_aliasable(_handle);}
+ NB_RESOURCE_SPI
+ @end
+ // Reuse only an import still held by a texture/view or pending command. Weak
+@@ -1932,7 +1940,11 @@
+  const uint64_t answer=nmb_texture_set_purgeable_state(self.handle,state);
+  if(!answer)NBLOG(@"native-metal: texture setPurgeableState refused: %@",lastError());
+  return (MTLPurgeableState)answer;
++}
++- (void)makeAliasable {
++ if(!nmb_texture_make_aliasable(_handle))NBLOG(@"native-metal: texture makeAliasable refused: %@",lastError());
+ }
++- (BOOL)isAliasable {return nmb_texture_is_aliasable(_handle);}
+ NB_RESOURCE_SPI
+ - (id<MTLTexture>)view:(NmbTexture *)handle {
+  if(!handle){NBLOG(@"native-metal: texture view refused: %@",lastError());return nil;}

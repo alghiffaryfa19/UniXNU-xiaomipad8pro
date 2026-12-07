@@ -114,6 +114,8 @@ class ManifestContracts(unittest.TestCase):
                         self.assertTrue(self.public_path(name).is_file(), name)
                     for pattern in entry.get('inputs', []):
                         self.public_path(pattern)
+                        if pattern.split('/')[0] == 'out':
+                            continue  # build output (out/ir/irlib.bin, ca213925c), like the command check below
                         matches = [self.public_path(p.relative_to(ROOT).as_posix())
                                    for p in map(Path, glob.glob(str(ROOT / pattern)))]
                         self.assertTrue(any(p.is_file() for p in matches), f'no file matches {pattern}')
@@ -143,7 +145,16 @@ class ManifestContracts(unittest.TestCase):
                     self.assertNotIn(dest.casefold(), destinations)
                     destinations.add(dest.casefold())
                     self.assertEqual(entry['owner'], 'root:wheel')
-                    data_file = dest == USB_HELPER or dest.startswith('/usr/local/share/piano/wallpaper/')
+                    # Generator rule (stage.py, ca213925c "Preserve resource seals of staged userland
+                    # bundles"): launchd jobs incl. the Monitor-bundled agents are 0644 plists (launchd
+                    # refuses any other), bundle Contents data (Info.plist, PkgInfo, Resources, the
+                    # _CodeSignature seal) is 0644, and only directly-executed payloads
+                    # (/usr/local/libexec, /usr/local/bin, Contents/MacOS) are 0755.
+                    data_file = (dest == USB_HELPER or dest.startswith('/usr/local/share/piano/wallpaper/')
+                                 or dest == LIBEXEC + 'piano-spotlight-plist.pl'
+                                 or stage.BUNDLED_AGENT.fullmatch(dest)
+                                 or (dest.startswith(('/Applications/', '/Library/PreferencePanes/'))
+                                     and '/Contents/' in dest and '/Contents/MacOS/' not in dest))
                     job = entry['kind'] in ('agent', 'daemon')
                     self.assertEqual(entry['mode'], '0644' if job or data_file else '0755')
                     if job and not unit['planned']:

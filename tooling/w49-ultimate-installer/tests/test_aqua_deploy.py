@@ -5,10 +5,13 @@ from pathlib import Path
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from pad_userland import (
     BINDFS_SOURCES, AquaSession, STAGE, check_deployed_agents, checksum_text, deploy, finder_ready, keyboard_login,
@@ -620,3 +623,7 @@ echo "The domain/default pair of ($2, autoLoginUser) does not exist" >&2; exit 1
         self.install()
         self.assertIn("bootout gui/501/" + AGENT, (self.tablet / "calls").read_text())
         self.assertTrue(any(AGENT + ": PENDING gui/501 absent" in row for row in self.logs))
+
+
+if __name__ == "__main__":
+    unittest.main()

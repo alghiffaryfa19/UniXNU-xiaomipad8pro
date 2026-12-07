@@ -1,0 +1,139 @@
+diff --git a/crates/metal2vulkan-runtime/src/tracker.rs b/crates/metal2vulkan-runtime/src/tracker.rs
+--- a/crates/metal2vulkan-runtime/src/tracker.rs
++++ b/crates/metal2vulkan-runtime/src/tracker.rs
+@@ -1789,6 +1789,13 @@
+         Summary::of_fences(fences(&self.waits), fences(&self.updates))
+     }
+ 
++    /// Whether this encoder wrote the given tracked resource range.
++    pub(super) fn overlaps_write(&self, key: K, range: &UseRange) -> bool {
++        self.uses
++            .iter()
++            .any(|used| used.key == key && !used.write.is_empty() && used.range.overlaps(range))
++    }
++
+     /// The resources of the tracked uses, in order, each once per range.
+     pub(super) fn keys(&self) -> impl Iterator<Item = K> + '_ {
+         self.uses.iter().map(|used| used.key)
+diff --git a/crates/metal2vulkan-runtime/src/command_buffer/mod.rs b/crates/metal2vulkan-runtime/src/command_buffer/mod.rs
+--- a/crates/metal2vulkan-runtime/src/command_buffer/mod.rs
++++ b/crates/metal2vulkan-runtime/src/command_buffer/mod.rs
+@@ -55,7 +55,7 @@
+ /// (`tests::batches::only_drivers_measured_to_merge_their_submissions_group_their_batches`).
+ #[cfg(test)]
+ pub(crate) use group::merges_submissions;
+-pub(super) use group::{Group, GroupEnd, GROUP_BATCHES};
++pub(super) use group::{GROUP_BATCHES, Group, GroupEnd};
+ use rebound_use::{ReboundUse, Unlogged};
+ pub(super) use submit::{BatchLists, Submitting};
+ 
+@@ -70,9 +70,9 @@
+ use super::dirty_pages::DirtyCommit;
+ use super::encoder::{Recorded, Segment};
+ use super::error::{
+-    internal, invalid, vulkan, CommandBufferError, DeadlockCause, EncoderCall, Error,
+-    FailedPipeline, FailedState, MeshRecordsOverflow, PipelineCreationCause, Problem,
+-    TessellationRecordsOverflow, TimedOut,
++    CommandBufferError, DeadlockCause, EncoderCall, Error, FailedPipeline, FailedState,
++    MeshRecordsOverflow, PipelineCreationCause, Problem, TessellationRecordsOverflow, TimedOut,
++    internal, invalid, vulkan,
+ };
+ use super::event::{EventRef, EventShared, SharedEvent};
+ use super::execution::Execution;
+@@ -98,12 +98,12 @@
+ use super::spares::CommandPool;
+ use super::sparse::encoder::SparseUpdate;
+ use super::sparse::indirect;
++use super::texture::Texture;
+ use super::texture::storage_form::Riding;
+-use super::texture::Texture;
+ use super::tracker::{Footprint, Use};
+ use super::unique_identifier::ScheduledWork;
+ use super::upload::{Upload, Uploads};
+-use super::used_resources::{names_any, EncoderKind, EncoderRecord, Reached, ReadRecord};
++use super::used_resources::{EncoderKind, EncoderRecord, Reached, ReadRecord, names_any};
+ use super::values::CommandBufferStatus;
+ use super::{Buffer, CommandQueue, Device};
+ use crate::release;
+@@ -122,12 +122,12 @@
+ use metal2vulkan::error::{Feature, Unsupported};
+ use metal2vulkan::metal::DispatchType;
+ use own::{
+-    completed_wait, running, scheduled_wait, Answer, Context, Marker, Running, Step, Target,
++    Answer, Context, Marker, Running, Step, Target, completed_wait, running, scheduled_wait,
+ };
+ use std::any::Any;
+ use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+ use std::ops::Range;
+-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
++use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+ use std::time::{Duration, Instant};
+ 
+@@ -1911,6 +1911,48 @@
+         lock(&self.0.own_textures).push(texture);
+     }
+ 
++    /// Whether this command buffer can still write a texture
++    /// (`isWriteComplete`). When tracking cannot prove a use is read-only,
++    /// any retained reference to the texture storage is conservative.
++    pub fn may_write_texture(&self, texture: &Texture) -> bool {
++        use crate::tracker::{Access, UseRange};
++        self.settle_end();
++        let used = texture.bound_use(Access::NONE, Access::NONE);
++        let backing = texture.bytes_key();
++        let state = self.state();
++        if matches!(
++            state.status,
++            CommandBufferStatus::Completed | CommandBufferStatus::Error
++        ) {
++            return false;
++        }
++        let writes = |summary: &crate::tracker::Summary<crate::resource::ResourceKey>| {
++            summary.overlaps_write(used.key, &used.range)
++                || backing
++                    .is_some_and(|key| summary.overlaps_write(key, &UseRange::Bytes(0..u64::MAX)))
++        };
++        let mut unknown = !used.tracked;
++        for part in &state.recorded {
++            if writes(&part.summary) {
++                return true;
++            }
++            for segment in &part.segments {
++                if let Some(recorded) = &segment.recorded {
++                    if writes(&recorded.summary) {
++                        return true;
++                    }
++                } else {
++                    unknown = true;
++                }
++            }
++        }
++        drop(state);
++        unknown
++            && self
++                .used_resources()
++                .references_resource(texture.as_resource())
++    }
++
+     /// `commandQueue`.
+     pub fn command_queue(&self) -> &CommandQueue {
+         &self.0.queue
+@@ -2244,7 +2286,7 @@
+                     CommandBufferStatus::Completed | CommandBufferStatus::Error
+                 ) =>
+             {
+-                return Err(invalid(CALL, Problem::ScheduledSignalAfterCompletion))
++                return Err(invalid(CALL, Problem::ScheduledSignalAfterCompletion));
+             }
+             Some(Problem::AlreadyCommitted) => {}
+             Some(problem) => return Err(invalid(CALL, problem)),
+@@ -3427,7 +3469,7 @@
+             Answer::Return => {
+                 return self
+                     .trailed(None)
+-                    .map_err(|_| DeadlockCause::Exiting.into())
++                    .map_err(|_| DeadlockCause::Exiting.into());
+             }
+             Answer::Refuse(cause) => return Err(cause.into()),
+             Answer::Wait => None,

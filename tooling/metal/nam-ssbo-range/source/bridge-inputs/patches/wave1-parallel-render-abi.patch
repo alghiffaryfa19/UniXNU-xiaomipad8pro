@@ -1,0 +1,19 @@
+diff --git a/bridge/NativeMetalObjects.rs b/bridge/NativeMetalObjects.rs
+index 99941cf..e5bf893 100644
+--- a/bridge/NativeMetalObjects.rs
++++ b/bridge/NativeMetalObjects.rs
+@@ -3865,6 +3865,14 @@ pub extern "C" fn nmb_render_set_scissors(encoder: *mut NmbEncoder, values: *con
+     })
+ }
+ 
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_render_next_parallel_child(encoder: *mut NmbEncoder) -> bool {
++    guard(false, || {
++        render(encoder)?.next_parallel_child().map_err(e("parallel render child"))?;
++        Ok(true)
++    })
++}
++
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nmb_render_set_store(encoder: *mut NmbEncoder, slot: u32, value: u64, options: bool) -> bool {
+     guard(false, || {

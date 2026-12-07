@@ -1,0 +1,196 @@
+--- a/crates/metal2vulkan-runtime/src/event.rs
++++ b/crates/metal2vulkan-runtime/src/event.rs
+@@ -32,21 +32,23 @@
+ //!   exiting they answer from the value last seen ([`exit_guard`]).
+ //! - **Shared event handles** are in-process: a handle shares the event, and opening it gives a
+ //!   new `SharedEvent` of the same event. Opening it on another device is refused: Vulkan
+-//!   semaphores do not cross devices unless exported, which the runtime does not do.
++//!   semaphores do not cross devices unless exported, which the runtime does not do. The bridge
++//!   can supply a process-shared host counter: completed GPU signals publish into the counter,
++//!   and a shared worker advances the host floor and wakes pending waits after a remote signal.
+ //! - **Listeners** run notifications on a thread of their own, one after another in the order they
+ //!   came due, started as the first notification is asked for: a listener no notification is
+ //!   asked of starts no thread, as Metal's runs its blocks on a dispatch queue, whose threads
+ //!   come and go with the work. A notification for a value already reached comes due at once
+ //!   (measured on Metal).
+ 
+-use super::device::{lock, Device};
+-use super::error::{vulkan, Error, RuntimeGap};
++use super::device::{Device, lock};
++use super::error::{Error, RuntimeGap, vulkan};
+ use super::event_timeline::{EventTimeline, Signal, WaitFor};
+ use super::exit_guard::{self, Call};
+ use crate::release;
+ use ash::vk;
+ use std::collections::VecDeque;
+-use std::sync::{Arc, Condvar, Mutex};
++use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
+ use std::time::{Duration, Instant};
+ 
+ /// How long a host wait goes at most without reading the semaphore's counter.
+@@ -102,12 +104,70 @@
+ /// listener's thread with the event and the value it waited for. A panic inside it is caught.
+ pub type SharedEventNotification = Box<dyn FnOnce(&SharedEvent, u64) + Send + 'static>;
+ 
++/// An owned, process-shared counter. The callback atomically raises the counter
++/// to at least its argument with release ordering and returns its acquired value.
++pub(crate) type SharedEventCounter = Box<dyn Fn(u64) -> u64 + Send + Sync + 'static>;
++
++/// A single worker observes imported signals and wakes their local schedulers.
++struct SharedEventPoller {
++    events: Mutex<Vec<Weak<EventShared>>>,
++    ready: Condvar,
++}
++
++fn shared_event_poller() -> std::io::Result<&'static SharedEventPoller> {
++    static POLLER: SharedEventPoller = SharedEventPoller {
++        events: Mutex::new(Vec::new()),
++        ready: Condvar::new(),
++    };
++    static STARTED: Mutex<bool> = Mutex::new(false);
++    let mut started = lock(&STARTED);
++    if !*started {
++        exit_guard::spawn(
++            std::thread::Builder::new().name("metal2vulkan-shared-events".into()),
++            || POLLER.run(),
++        )?;
++        *started = true;
++    }
++    Ok(&POLLER)
++}
++
++impl SharedEventPoller {
++    fn run(&self) {
++        const SHARED_POLL: Duration = Duration::from_millis(5);
++        loop {
++            let live = {
++                let mut events = lock(&self.events);
++                loop {
++                    if exit_guard::closed() {
++                        return;
++                    }
++                    events.retain(|event| event.strong_count() != 0);
++                    if !events.is_empty() {
++                        break events.clone();
++                    }
++                    events = self
++                        .ready
++                        .wait_timeout(events, exit_guard::WAKE)
++                        .unwrap_or_else(std::sync::PoisonError::into_inner)
++                        .0;
++                }
++            };
++            for event in live.iter().filter_map(Weak::upgrade) {
++                // This publishes only a completed local signal, never a pending one.
++                event.set(0);
++            }
++            std::thread::sleep(SHARED_POLL);
++        }
++    }
++}
++
+ /// What both kinds of event share.
+ pub(super) struct EventShared {
+     device: Device,
+     /// The timeline semaphore; its counter is the signal index.
+     semaphore: vk::Semaphore,
+     state: Mutex<EventState>,
++    shared_counter: OnceLock<SharedEventCounter>,
+     /// Signaled whenever the value rises.
+     changed: Condvar,
+     label: Mutex<Option<String>>,
+@@ -173,6 +233,7 @@
+                 notifications: Vec::new(),
+                 parked: 0,
+             }),
++            shared_counter: OnceLock::new(),
+             changed: Condvar::new(),
+             label: Mutex::new(None),
+         }))
+@@ -217,12 +278,23 @@
+         lock(&self.state).timeline.keep(index, value, queue);
+     }
+ 
++    /// Publish the observed local value and incorporate remote progress, under the event lock.
++    fn exchange_shared_value(&self, state: &mut EventState, minimum: u64) -> bool {
++        let Some(counter) = self.shared_counter.get() else {
++            return false;
++        };
++        state
++            .timeline
++            .set(counter(state.timeline.value().max(minimum)))
++    }
++
+     /// The semaphore reached `index`: wake the host's waits and post the notifications that came
+     /// due.
+     pub(super) fn reached(self: &Arc<Self>, index: u64) {
+         let due = {
+             let mut state = lock(&self.state);
+-            if !state.timeline.observe(index) {
++            let rose = state.timeline.observe(index);
++            if !self.exchange_shared_value(&mut state, 0) && !rose {
+                 return;
+             }
+             self.rose(&state);
+@@ -261,12 +333,12 @@
+                 };
+                 let (rose, due) = {
+                     let mut state = lock(&self.state);
+-                    match state.timeline.observe_read(read, reaches) {
+-                        Ok(true) => {
+-                            self.rose(&state);
+-                            (true, due(&mut state))
+-                        }
+-                        Ok(false) | Err(_) => (false, Vec::new()),
++                    let rose = state.timeline.observe_read(read, reaches).unwrap_or(false);
++                    if self.exchange_shared_value(&mut state, 0) || rose {
++                        self.rose(&state);
++                        (true, due(&mut state))
++                    } else {
++                        (false, Vec::new())
+                     }
+                 };
+                 drop(busy);
+@@ -284,7 +356,12 @@
+     pub(super) fn set(self: &Arc<Self>, value: u64) {
+         let due = {
+             let mut state = lock(&self.state);
+-            if !state.timeline.set(value) {
++            let rose = if self.shared_counter.get().is_some() {
++                self.exchange_shared_value(&mut state, value)
++            } else {
++                state.timeline.set(value)
++            };
++            if !rose {
+                 return;
+             }
+             self.rose(&state);
+@@ -512,6 +589,28 @@
+         self.0.notify(listener, value, block);
+     }
+ 
++    /// Attach a process-shared timeline to this event once. The runtime retains
++    /// the counter with the event, including while command buffers reference it.
++    pub fn share_counter(
++        &self,
++        counter: Box<dyn Fn(u64) -> u64 + Send + Sync + 'static>,
++    ) -> std::io::Result<()> {
++        let poller = shared_event_poller()?;
++        {
++            let _state = lock(&self.0.state);
++            self.0.shared_counter.set(counter).map_err(|_| {
++                std::io::Error::new(
++                    std::io::ErrorKind::AlreadyExists,
++                    "shared event already exported",
++                )
++            })?;
++        }
++        self.0.set(0);
++        lock(&poller.events).push(Arc::downgrade(&self.0));
++        poller.ready.notify_one();
++        Ok(())
++    }
++
+     /// `newSharedEventHandle`: an in-process handle of this event.
+     pub fn new_shared_event_handle(&self) -> SharedEventHandle {
+         SharedEventHandle(Arc::clone(&self.0))

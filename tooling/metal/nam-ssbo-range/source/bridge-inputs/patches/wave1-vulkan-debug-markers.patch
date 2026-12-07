@@ -1,0 +1,202 @@
+--- a/crates/metal2vulkan-runtime/src/device/mod.rs
++++ b/crates/metal2vulkan-runtime/src/device/mod.rs
+@@ -645,6 +645,25 @@
+         exit_guard::called(Call::SetDebugUtilsObjectName);
+     }
+ 
++    /// Write an ordered capture marker into a command buffer that is recording.
++    pub(crate) fn insert_debug_marker(&self, command: vk::CommandBuffer, name: &std::ffi::CStr) {
++        if !self.instance.extensions.iter().any(|ext| ext.as_c_str() == ash::ext::debug_utils::NAME) {
++            return;
++        }
++        let Some(_guard) = exit_guard::enter() else { return };
++        // SAFETY: this encoder owns the command buffer. The pointer, if present, has
++        // the signature of the named Vulkan command and belongs to the live device.
++        unsafe {
++            self.loader_word.restore();
++            let Some(function) = self.instance.raw.get_device_proc_addr(
++                self.vk().handle(), c"vkCmdInsertDebugUtilsLabelEXT".as_ptr(),
++            ) else { return };
++            let insert: vk::PFN_vkCmdInsertDebugUtilsLabelEXT = std::mem::transmute(function);
++            let info = vk::DebugUtilsLabelEXT::default().label_name(name);
++            insert(command, &info);
++        }
++    }
++
+     /// How the device's buffers and images are shared among its queue families (`sharing.rs`).
+     pub(crate) fn sharing(&self) -> Sharing<'_> {
+         Sharing::new(&self.queue_families)
+--- a/crates/metal2vulkan-runtime/src/encoder.rs
++++ b/crates/metal2vulkan-runtime/src/encoder.rs
+@@ -891,6 +891,13 @@
+         Some(raw)
+     }
+ 
++    /// An ordered marker in this encoder's current recording.
++    pub(super) fn debug_marker(&mut self, name: &std::ffi::CStr) {
++        if let Some(raw) = self.recording() {
++            self.device().shared().insert_debug_marker(raw, name);
++        }
++    }
++
+     /// [`recording`](Self::recording) before the open gather runs record into it.
+     fn raw_recording(&mut self) -> Option<vk::CommandBuffer> {
+         if self.raw == vk::CommandBuffer::null() {
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -2532,6 +2532,13 @@
+ }
+ 
+ impl RenderLowering {
++    fn debug_marker(&mut self, name: &std::ffi::CStr) -> Result<(), Error> {
++        self.log(|_| RenderCall::DebugMarker(name.to_owned()));
++        self.begin_current_draws()?;
++        self.core.device().shared().insert_debug_marker(self.current.draws, name);
++        Ok(())
++    }
++
+     /// The lowering of [`RenderCommandEncoder::set_render_pipeline_state`].
+     pub(crate) fn set_render_pipeline_state(
+         &mut self,
+@@ -9860,6 +9867,15 @@
+ }
+ 
+ impl RenderCommandEncoder {
++    /// Insert an ordered debug label at the current position.
++    pub fn debug_marker(&mut self, name: &std::ffi::CStr) -> Result<(), Error> {
++        if self.lowers_at_call() {
++            self.at_call(|lowering| lowering.debug_marker(name))
++        } else {
++            self.defer(|_| RenderCall::DebugMarker(name.to_owned()))
++        }
++    }
++
+     /// `setRenderPipelineState:`. Refused (`Invalid`, measured: Metal's validation stops the
+     /// call): a color pixel format other than the pass's, as `DrawProblem::AttachmentFormat`
+     /// says (plain Metal stores each place of the state's per-sample record into the pass's
+--- a/crates/metal2vulkan-runtime/src/render/replay.rs
++++ b/crates/metal2vulkan-runtime/src/render/replay.rs
+@@ -160,6 +160,7 @@
+ /// One public call of a render encoder, its arguments owned (the method of each variant's name;
+ /// a per-stage method's with its [`Table`]).
+ pub(crate) enum RenderCall {
++    DebugMarker(std::ffi::CString),
+     PipelineState(Held),
+     Buffer(Table, Option<Held>, u64, u32),
+     Buffers(Table, Span, Span, u32),
+@@ -337,6 +338,7 @@
+             T::Tile => selectors[4],
+         };
+         match self {
++            C::DebugMarker(_) => "debugMarker",
+             C::PipelineState(_) => "setRenderPipelineState:",
+             C::Buffer(table, ..) => staged(
+                 table,
+@@ -704,6 +706,7 @@
+     use RenderCall as C;
+     use Table as T;
+     match call {
++        C::DebugMarker(name) => encoder.debug_marker(name),
+         C::PipelineState(state) => encoder.set_render_pipeline_state(log.render_state(*state)),
+         C::Buffer(table, buffer, offset, index) => {
+             let buffer = buffer.map(|held| log.buffer(held));
+--- a/crates/metal2vulkan-runtime/src/render/call_checks.rs
++++ b/crates/metal2vulkan-runtime/src/render/call_checks.rs
+@@ -158,6 +158,7 @@
+             return NOW;
+         }
+         match call {
++            C::DebugMarker(_) => Ok(Checked::Logged),
+             C::PipelineState(held) => self.pipeline_state(device, log.render_state(*held)),
+             C::Buffer(table, buffer, offset, index) => {
+                 let buffer = buffer.map(|held| log.buffer(held));
+--- a/crates/metal2vulkan-runtime/src/blit.rs
++++ b/crates/metal2vulkan-runtime/src/blit.rs
+@@ -197,6 +197,17 @@
+ }
+ 
+ impl BlitCommandEncoder {
++    /// Insert an ordered debug label at the current position.
++    pub fn debug_marker(&mut self, name: &std::ffi::CStr) -> Result<(), Error> {
++        self.logged(
++            |_| BlitCall::DebugMarker(name.to_owned()),
++            |this| {
++                this.core.debug_marker(name);
++                Ok(())
++            },
++        )
++    }
++
+     /// An encoder that encodes an ended one of `command_buffer` again (`replay.rs`): it logs
+     /// nothing.
+     pub(super) fn replaying(command_buffer: &CommandBuffer) -> Result<BlitCommandEncoder, Error> {
+--- a/crates/metal2vulkan-runtime/src/compute.rs
++++ b/crates/metal2vulkan-runtime/src/compute.rs
+@@ -287,6 +287,17 @@
+ }
+ 
+ impl ComputeCommandEncoder {
++    /// Insert an ordered debug label at the current position.
++    pub fn debug_marker(&mut self, name: &std::ffi::CStr) -> Result<(), Error> {
++        self.logged(
++            |_| ComputeCall::DebugMarker(name.to_owned()),
++            |this| {
++                this.core.debug_marker(name);
++                Ok(())
++            },
++        )
++    }
++
+     /// An encoder of `dispatch_type` that encodes an ended one of `command_buffer` again,
+     /// starting with `residency` as it started (`replay.rs`): it logs nothing.
+     pub(super) fn replaying(
+--- a/crates/metal2vulkan-runtime/src/replay.rs
++++ b/crates/metal2vulkan-runtime/src/replay.rs
+@@ -599,6 +599,7 @@
+ 
+ /// One public call of a compute encoder, its arguments owned (the method of each variant's name).
+ pub(super) enum ComputeCall {
++    DebugMarker(std::ffi::CString),
+     PipelineState(ComputePipelineState),
+     Buffer(Option<Buffer>, u64, u32),
+     Buffers(Span, Span, u32),
+@@ -645,6 +646,7 @@
+     /// The bytes it holds in boxes of its own, besides its size.
+     pub(super) fn extra(&self) -> usize {
+         match self {
++            ComputeCall::DebugMarker(name) => name.as_bytes_with_nul().len(),
+             ComputeCall::FunctionTables(tables, _) => std::mem::size_of_val(&**tables),
+             ComputeCall::Samplers(samplers, _) => std::mem::size_of_val(&**samplers),
+             ComputeCall::SamplersWithLodClamps(call) => {
+@@ -672,6 +674,7 @@
+ /// One public call of a blit encoder, its arguments owned (the method of each variant's name; a
+ /// color fill the device does not clear as the byte fill of the bytes it fills).
+ pub(super) enum BlitCall {
++    DebugMarker(std::ffi::CString),
+     CopyBufferToBuffer(Buffer, u64, Buffer, u64, u64),
+     FillBuffer(Buffer, Range<u64>, u8),
+     FillBufferPattern4(Buffer, Range<u64>, u32),
+@@ -709,6 +712,7 @@
+     /// The bytes it holds in boxes of its own, besides its size.
+     pub(super) fn extra(&self) -> usize {
+         match self {
++            BlitCall::DebugMarker(name) => name.as_bytes_with_nul().len(),
+             BlitCall::FillTexture(call, _) => std::mem::size_of_val(&**call),
+             BlitCall::FillTextureColor(call) => std::mem::size_of_val(&**call),
+             BlitCall::CopyBufferToTexture(call) => std::mem::size_of_val(&**call),
+@@ -858,6 +862,7 @@
+ ) -> Result<(), Error> {
+     use ComputeCall as C;
+     match call {
++        C::DebugMarker(name) => encoder.debug_marker(name),
+         C::PipelineState(state) => encoder.set_compute_pipeline_state(state),
+         C::Buffer(buffer, offset, index) => encoder.set_buffer(buffer.as_ref(), *offset, *index),
+         C::Buffers(buffers, offsets, first) => {
+@@ -965,6 +970,7 @@
+ ) -> Result<(), Error> {
+     use BlitCall as B;
+     match call {
++        B::DebugMarker(name) => encoder.debug_marker(name),
+         B::CopyBufferToBuffer(source, source_offset, destination, destination_offset, size) => {
+             encoder.copy_from_buffer_to_buffer(
+                 source,

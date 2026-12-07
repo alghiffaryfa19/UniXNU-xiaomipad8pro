@@ -1,0 +1,18 @@
+--- a/crates/metal2vulkan-runtime/src/event.rs
++++ b/crates/metal2vulkan-runtime/src/event.rs
+@@ -91,6 +91,15 @@
+ }
+ 
+ impl EventRef<'_> {
++    // SPDX-License-Identifier: MIT
++    // NativeMetal PR #8. Release waiters after a layered Metal frontend reports
++    // terminal command failure, using the same monotonic host timeline as a
++    // shared event signal. The frontend retains each event until completion.
++    #[doc(hidden)]
++    pub fn signal_after_command_failure(&self, value: u64) {
++        self.shared().set(value);
++    }
++
+     /// The event.
+     pub(super) fn shared(&self) -> &Arc<EventShared> {
+         match self {

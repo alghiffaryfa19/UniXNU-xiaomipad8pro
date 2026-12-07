@@ -4,6 +4,7 @@
 
 import os
 import plistlib
+import re
 import subprocess
 import unittest
 from collections import defaultdict
@@ -41,11 +42,22 @@ def checked_job(path, job):
     return program, argv
 
 
+# A /bin/sh -c command whose final action execs an absolute program (dadb234a8 normalises
+# /private/var/piano before the en0 Wi-Fi daemon); the exec target is the job's real program.
+SH_EXEC = re.compile(r'(?:^|[;&|]\s*)exec\s+(/[^\s;]+)((?:\s+[^\s;]+)*)\s*$')
+
+
 def helper(path, job):
     program, argv = checked_job(path, job)
     args = argv[1:]
     if program == '/bin/sh':
-        args = argv[3:] if argv[:3] == BTM_WRAPPER else args
+        if argv[:3] == BTM_WRAPPER:
+            args = argv[3:]
+        elif argv[:2] == ['/bin/sh', '-c'] and len(argv) == 3:
+            match = SH_EXEC.search(argv[2])
+            if not match:
+                raise ValueError(f'{path}: /bin/sh -c command must end with exec of an absolute program')
+            args = [match[1]] + match[2].split()
         if not args or not args[0].startswith('/'):
             raise ValueError(f'{path}: expected the LT-D3 wrapper or /bin/sh SCRIPT')
         program, *args = args

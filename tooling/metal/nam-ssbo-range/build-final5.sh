@@ -1,0 +1,19 @@
+#!/bin/bash
+set -euo pipefail
+
+scope=$(cd "$(dirname "$0")" && pwd)
+export PATH="$HOME/.cargo/bin:/opt/homebrew/opt/llvm/bin:$PATH"
+export LLVM_AS=/opt/homebrew/opt/llvm/bin/llvm-as CARGO_NET_OFFLINE=true CARGO_INCREMENTAL=0
+export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+export TMPDIR="$scope/temp"
+output="${1:-$scope/build/final5}"
+mkdir -p "$TMPDIR" "$output"
+archive="$output/libnative_metal_bridge.a"
+translator="$scope/source/work/translator"
+options_patch="$scope/source/bridge-inputs/patches/runtime-gl-shareable.patch"
+if /usr/bin/patch -C -f -s -F 0 -p1 -d "$translator" < "$options_patch" >/dev/null 2>&1; then
+    /usr/bin/patch -f -s -F 0 -V never -r /dev/null -p1 -d "$translator" < "$options_patch"
+fi
+python3 -B "$scope/source/tooling/metal/build-metal-bridge.py" \
+    "$scope/source/bridge-inputs/bridge-manifest.json" "$archive"
+BRIDGE="$archive" EXE="$output/NativeAdrenoMetal" bash "$scope/source/relink-plugin.sh"

@@ -182,15 +182,18 @@ class AuditTest(unittest.TestCase):
             [dict(base=0xa7000000, end=0xa7600000), dict(base=0xa7800000, end=0xa8000000)]])
         self.assertEqual(sum(b['non_runtime_slabs'] for b in buckets), 319)
         self.assertEqual([b['dt_memory_covered_slabs'] for b in buckets], [128, 186, 8])
+        # The tracked never list (S3 contract, commit a342a0723) keeps only the fixed edges outside these
+        # buckets (DXE head, hwfence edge, Piano_Log); the FD/DXE interiors became stage-3 S3 allow rows,
+        # so only the runtime slabs stay statically excluded; the rest wait for the live proofs as unknown.
         self.assertEqual([b['slab_dispositions'] for b in buckets],
-                         [{'unknown': 128}, {'excluded': 186}, {'excluded': 8}])
+                         [{'unknown': 128}, {'unknown': 184, 'excluded': 2}, {'unknown': 7, 'excluded': 1}])
         for bucket in buckets:
             checks = bucket['static_checks']
             self.assertEqual(checks['dt-reserved']['status'], 'scoped-disjoint')
             self.assertEqual(checks['dt-hole']['overlap_slabs'], 0)
             self.assertEqual(checks['smmu-reachable']['overlap_slabs'], bucket['total_slabs'])
-            self.assertEqual(checks['firmware-policy']['overlap_slabs'],
-                             0 if bucket['name'] == 'CMA' else bucket['total_slabs'])
+            # The never rows are fixed edges outside every bucket; no slab is firmware-denied here.
+            self.assertEqual(checks['firmware-policy']['overlap_slabs'], 0)
             self.assertEqual(checks['hypervisor-physical']['status'], 'unknown')
             self.assertEqual(bucket['static_proof'], 'scoped-only')
             self.assertEqual(set(bucket['hypervisor'].values()), {'unknown'})
@@ -246,7 +249,12 @@ class AuditTest(unittest.TestCase):
         cma = next(row for row in policy['allow'] if row['name'] == 'cma-block')
         self.assertEqual((int(cma['base'], 16), int(cma['size'], 16), cma['stage']),
                          (0xe3800000, 0x10000000, 2))
-        self.assertFalse(any(int(row['base'], 16) == owners.RANGES['DXE'][0] for row in policy['allow']))
+        # A run at the DXE base may only exist as an S3 stage-3 row: below the default stage cap the
+        # DXE heap stays unpublished, as when it was never-listed (commit a342a0723).
+        self.assertFalse(any(int(row['base'], 16) == owners.RANGES['DXE'][0] and row['stage'] <= 1
+                             for row in policy['allow']))
+        self.assertTrue(any(int(row['base'], 16) == owners.RANGES['DXE'][0] and row['stage'] == 3
+                            and row.get('firmware') == 'S3' for row in policy['allow']))
         source = (SCRIPT.parents[2] / owners.SOURCES['publication-contract'][0]).read_text()
         self.assertIn('#define DARWIN_EXTRA_RAM_REGION0_STAGE 1u', source)
         self.assertIn('if (Allowed->stage > Stage)', source)
@@ -313,12 +321,12 @@ class AuditTest(unittest.TestCase):
             report = owners.audit(fixture(), '', exclusions_text=exclusion(kind=kind))
             cma, dxe, fd = report['bucket_dispositions']
             self.assertEqual(cma['slab_dispositions'].get('excluded', 0), 0 if kind == 'smmu-reachable' else 1)
-            self.assertEqual(dxe['static_checks']['firmware-policy']['overlap_slabs'], 186)
-            self.assertEqual(fd['static_checks']['firmware-policy']['overlap_slabs'], 8)
+            self.assertEqual(dxe['static_checks']['firmware-policy']['overlap_slabs'], 0)
+            self.assertEqual(fd['static_checks']['firmware-policy']['overlap_slabs'], 0)
             self.assertEqual(cma['open_proofs'], list(owners.OPEN_PROOFS))
             self.assertEqual((report['gate'], report['released_mib']), ('HOLD', 0))
         report = owners.audit(fixture(), '', exclusions_text=json.dumps(dict(schema=1, exclusions=[])))
-        self.assertEqual(report['bucket_dispositions'][1]['slab_dispositions'], {'excluded': 186})
+        self.assertEqual(report['bucket_dispositions'][1]['slab_dispositions'], {'unknown': 186})
 
     def test_invalid_exclusions_rejected_without_address_space_guess(self):
         invalid = [dict(base='0xe3800000'), dict(base=True), dict(base=-1), dict(base=1.5),
@@ -410,9 +418,12 @@ class AuditTest(unittest.TestCase):
         self.assertEqual(rows[0xd6a00000]['runtime_type'], 1)
         self.assertEqual(report['summary']['FD'], {'non-runtime': 7, 'runtime': 1})
         self.assertEqual((report['gate'], report['released_mib']), ('HOLD', 0))
-        # The tracked never list still covers both areas: no slab may become anything but excluded/unknown.
-        self.assertTrue(all(r['disposition'] == 'excluded' for r in report['slabs']
+        # The tracked never list keeps the fixed edges (hwfence edge, Piano_Log); the areas are stage-3 S3
+        # allow rows: no slab may become anything but excluded (runtime) or unknown (awaiting live proofs).
+        self.assertTrue(all(r['disposition'] in ('excluded', 'unknown') for r in report['slabs']
                             if r['range'] in owners.RANGES_S4))
+        self.assertEqual(sum(r['disposition'] == 'excluded' for r in report['slabs']
+                             if r['range'] == 'DXETAIL'), 2)
         buckets = {b['name']: b for b in report['bucket_dispositions']}
         self.assertEqual(buckets['KERNEL']['non_runtime_mib'], 256)
         self.assertEqual(buckets['DXETAIL']['non_runtime_ranges'],

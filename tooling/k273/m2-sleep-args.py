@@ -51,7 +51,8 @@ KEEP (runtime pins that stay on the line):
   piano-usb-hid=1, piano-usb-net-txflow=1                      the USB gadget debug access (with piano-usb-net/-shell)
   piano-sleep-state (->3 by the stage-2 edit), piano-sleep-max  the sleep depth and the timer pin (0082's net)
   piano-policy-lid=1, piano-policy-lid-arm=1,
-  piano-keyboard-hall-active-low=1                             the lid/clamshell path pins (K12 C1)
+  piano-keyboard-hall-active-low=1,
+  piano-llcc-island=4                                          the lid/clamshell + LLCC island path pins (K12 C1)
   droidvm-utc, droidvm-tz                                      the clock floor / timezone on the line
   data-store-concurrent=2                                      the daily store mode
   native-gop-display-shot=1                                    the root-only scanout (Showcase)
@@ -160,6 +161,9 @@ KEEP = {
     # sleep / lid safety pins
     'piano-sleep-state', 'piano-sleep-max', 'piano-policy-lid', 'piano-policy-lid-arm',
     'piano-keyboard-hall-active-low',
+    'piano-llcc-island',         # the island depth 4 (the L2 sleep REA's llcc pin; the daily line keeps
+                                 # it explicit - governed A|4 but a runtime pin, pruned would read the
+                                 # compiled 4 and lose the audit's explicit pin)
     # clock / timezone, store mode, store binding, the Showcase scanout
     'droidvm-utc', 'droidvm-tz', 'data-store-concurrent', 'native-gop-display-shot',
     'native-ufs-shared-part', 'data-store-part', 'data-store-lba',
@@ -180,15 +184,33 @@ def governed_names():
     return names
 
 
+def droppable_names():
+    """Names the governed-defaults file can actually remove: a class A/E/P/V row with no B/C/D/X
+    retention row for the same token - the file's own precedence ("A retention row takes precedence
+    if the same token also has rows pinning compiled defaults"), the same rule build-k273-esp.py
+    --drop-args-file applies through prove-args-defaults.py allowed_to_drop."""
+    droppable, retained = set(), set()
+    for raw in GOVERNED.read_text().splitlines():
+        body = raw.split('#', 1)[0]
+        fields = [f.strip() for f in body.split('|')]
+        if len(fields) < 2 or not fields[0]:
+            continue
+        (retained if fields[1] in 'BCDX' else droppable).add(fields[0])
+    return droppable - retained
+
+
 def base_tokens():
     """The installed base as one merged token list (the loader line's words + the ADT tail's words)."""
     return BASE_LINE.split() + BASE_TAIL.split()
 
 
 def pruned_names():
-    """The names this profile drops: governed on the base line, minus the KEEP pins."""
+    """The names this profile drops: droppable (no retention row) on the base line, minus the KEEP pins -
+    the file's own precedence: a B/C/D/X retention row beats a compiled-default row, so --drop-args-file
+    (prove-args-defaults.py allowed_to_drop) would never remove a retained token and the prune must not
+    claim it either."""
     on_line = {name_of(x) for x in base_tokens()}
-    return sorted(governed_names() & on_line - KEEP)
+    return sorted(droppable_names() & on_line - KEEP)
 
 
 def build():
@@ -205,7 +227,11 @@ def build():
     stage2_names = [name_of(x) for x in STAGE2]
     if len(set(stage2_names)) != len(stage2_names):
         raise SystemExit('STAGE2 carries a duplicate name')
-    missing = governed_names() & set(stage2_names) - {'piano-sleep-state'}
+    # a stage-2 token only fights the prune if the governance file can actually drop it: a
+    # B/C/D/X retention row (the c17.8 section documents the stage-2 tokens that stay explicit)
+    # takes precedence and --drop-args-file never removes it; piano-sleep-state is kept here so
+    # the file's row pinning the old installed value 1 never eats the stage-2 edit to 3.
+    missing = droppable_names() & set(stage2_names) - {'piano-sleep-state'}
     if missing:
         raise SystemExit(f'a stage-2 token is itself governed (the prune would fight the edit): {sorted(missing)}')
 
@@ -253,10 +279,12 @@ def drop_file_text():
         rows.append(name)
     header = (
         "# m2-sleep-drop.txt - the M2 deep-sleep profile prune (tooling/k273/m2-sleep-args.py, generated\n"
-        "# from tooling/k27/args-governed-defaults.txt minus the KEEP pins; the unit test\n"
-        "# tooling/k273/test-m2-sleep-args.py asserts this file matches). build-k273-esp.py consumes it as\n"
-        "# --drop-args-file; every name's compiled default equals the installed line value (the governance\n"
-        "# checker proves it), so the runtime is unchanged. Kept governed pins (NOT here): "
+        "# from tooling/k27/args-governed-defaults.txt minus the KEEP pins and minus every name with a\n"
+        "# B/C/D/X retention row (the file's precedence: a retention row takes precedence over the\n"
+        "# compiled-default rows); the unit test tooling/k273/test-m2-sleep-args.py asserts this file\n"
+        "# matches). build-k273-esp.py consumes it as --drop-args-file; every name's compiled default\n"
+        "# equals the installed line value (the governance checker proves it), so the runtime is\n"
+        "# unchanged. Kept governed pins (NOT here): "
         + ' '.join(sorted(KEEP & governed_names())) + '\n')
     return header + '\n'.join(rows) + '\n'
 

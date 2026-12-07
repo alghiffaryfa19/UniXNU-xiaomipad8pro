@@ -1,0 +1,114 @@
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -9,6 +9,7 @@
+ #import <Foundation/Foundation.h>
+ #import <Metal/Metal.h>
+ #import <IOSurface/IOSurfaceRef.h>
++#include <IOKit/IOReturn.h>
+ #import <objc/runtime.h>
+ #import <objc/message.h>
+ #include <os/log.h>
+@@ -5804,9 +5805,103 @@
+                      (IMP)newIndirectCommandBuffer,"@40@0:8@16Q24Q32");
+ }
+ 
++// CGL's window record carries a SkyLight surface ID, in a different namespace from IOSurfaceID.
++// SLSGetSurfaceFrontBufferID takes the owning window ID as well as that surface ID. Consult only
++// this connection's windows, including when CGL is attaching a context that is not current.
++static IOSurfaceRef copyGLWindowSurface(uint32_t surfaceID) CF_RETURNS_RETAINED;
++static IOSurfaceRef copyGLWindowSurface(uint32_t surfaceID) {
++    static void *skyLight = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight",
++                                  RTLD_LAZY | RTLD_LOCAL);
++    if (!skyLight) return nullptr;
++    using MainConnection = uint32_t (*)();
++    using WindowList = int (*)(uint32_t, uint32_t, int, uint32_t *, int *);
++    using FrontBufferID = int (*)(uint32_t, uint32_t, IOSurfaceID *);
++    static const auto mainConnection = reinterpret_cast<MainConnection>(dlsym(skyLight, "SLSMainConnectionID"));
++    static const auto windowList = reinterpret_cast<WindowList>(dlsym(skyLight, "SLSGetWindowList"));
++    static const auto frontBufferID = reinterpret_cast<FrontBufferID>(dlsym(skyLight, "SLSGetSurfaceFrontBufferID"));
++    if (!mainConnection || !windowList || !frontBufferID) return nullptr;
++
++    const uint32_t connection = mainConnection();
++    // This RPC carries at most 1024 IDs in its reply.
++    uint32_t windows[1024];
++    int count = 0;
++    if (!connection || windowList(connection, connection, 1024, windows, &count) != 0) return nullptr;
++    for (int index = 0; index < std::min(count, 1024); ++index) {
++        IOSurfaceID bufferID = 0;
++        if (frontBufferID(windows[index], surfaceID, &bufferID) == 0 && bufferID)
++            return IOSurfaceLookup(bufferID);
++    }
++    return nullptr;
++}
++
++__attribute__((visibility("hidden")))
++@interface NBGLDrawable : NSObject
++// AppleMetalOpenGLRenderer releases each successful lookup with CFRelease.
++- (id)lookupIOSurfaceAtIndex:(NSUInteger)index NS_RETURNS_RETAINED;
++@end
++
++@implementation NBGLDrawable {
++    id _surface;
++    uint64_t _windowMode;
++}
++
++- (IOReturn)setDrawableSurface:(uint32_t)surfaceID mode:(uint64_t)mode colorDepthMode:(uint32_t)colorDepthMode
++                          face:(uint32_t)face level:(uint32_t)level volatile:(uint32_t)isVolatile
++                   fixedSource:(uint32_t)fixedSource scaleOptions:(uint32_t)scaleOptions
++                   scaledWidth:(uint32_t)scaledWidth scaledHeight:(uint32_t)scaledHeight {
++    @synchronized (self) {
++        // Mode zero explicitly supplies a local IOSurface ID for a windowless drawable.
++        // Window modes must resolve through SkyLight even if the numbers collide.
++        _surface = CFBridgingRelease(!surfaceID ? nullptr :
++            mode ? copyGLWindowSurface(surfaceID) : IOSurfaceLookup(surfaceID));
++        _windowMode = _surface ? mode : 0;
++        if (!_surface) {
++            NBLOG(@"native-metal: GL drawable surface %u (mode %#llx) could not be resolved",
++                  surfaceID, static_cast<unsigned long long>(mode));
++            return kIOReturnNotFound;
++        }
++        return kIOReturnSuccess;
++    }
++}
++
++- (id)lookupIOSurfaceAtIndex:(NSUInteger)index {
++    @synchronized (self) {
++        // GL's client types 0 and 1 share the window's single userland backing surface.
++        return index <= 1 ? _surface : nil;
++    }
++}
++
++- (uint32_t)surfaceWidth {
++    @synchronized (self) { return _surface ? (uint32_t)IOSurfaceGetWidth((__bridge IOSurfaceRef)_surface) : 0; }
++}
++- (uint32_t)surfaceHeight {
++    @synchronized (self) { return _surface ? (uint32_t)IOSurfaceGetHeight((__bridge IOSurfaceRef)_surface) : 0; }
++}
++- (uint32_t)width { return [self surfaceWidth]; }
++- (uint32_t)height { return [self surfaceHeight]; }
++- (uint64_t)windowMode {
++    @synchronized (self) { return _windowMode; }
++}
++- (IOReturn)clearDrawable {
++    @synchronized (self) {
++        _surface = nil;
++        _windowMode = 0;
++        return kIOReturnSuccess;
++    }
++}
++
++// The renderer keeps its own swap rectangle and IOSurface pacing state, and calls CGL to flush.
++- (IOReturn)setSwapRectX:(uint32_t)x y:(uint32_t)y w:(uint32_t)width h:(uint32_t)height { return kIOReturnSuccess; }
++- (IOReturn)setSwapInterval:(int32_t)interval limit:(int32_t)limit { return kIOReturnSuccess; }
++
++// No GL renderer call site on 27.3. A surface event operation needs the kernel's timeline.
++- (IOReturn)signalSharedEvent:(id)event value:(uint64_t)value operation:(uint64_t)operation { return kIOReturnUnsupported; }
++@end
++
+ @interface NBDeviceMethods : NSObject
+ @end
+ @implementation NBDeviceMethods
++- (id)newGLDrawable { return [NBGLDrawable new]; }
+ - (NSString *)name {return gName;}
+ // MPSCore reads the GPU core count of every Apple GPU family (no count: no MPS device, and its image cache is nil); the Adreno's
+ // shader processors count as eight cores, which only sizes MPS's kernel choices.

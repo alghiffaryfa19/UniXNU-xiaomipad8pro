@@ -1,0 +1,14 @@
+--- a/bridge/NativeMetalObjects.rs
++++ b/bridge/NativeMetalObjects.rs
+@@ -240,7 +240,10 @@
+         // render server showed as missing pieces of the screen while it compiled (int 590aaee2).
+         options.policy.pipeline_waits = metal2vulkan::device::PipelineWaitPolicy::Exact;
+         let disabled = |name| std::env::var_os(name).is_some_and(|value| value == "0");
+-        options.policy.shader_perf.raster_order_fetch_only = !disabled("NAM_PERF7_RASTER_ORDER_FETCH_ONLY");
++        options.policy.shader_perf.raster_order_fetch_only = {
++            unsafe extern "C" { fn namFetchOnlyEnabled() -> bool; }
++            unsafe { namFetchOnlyEnabled() }
++        };
+         options.policy.shader_perf.barrier_scope = !disabled("NAM_PERF4_WORKGROUP_BARRIERS");
+         options.policy.shader_perf.fast_divide = !disabled("NAM_PERF4_FAST_DIVIDE");
+         options.policy.shader_perf.pixel_sampler =

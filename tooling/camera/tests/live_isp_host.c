@@ -5,8 +5,19 @@
 #include <float.h>
 #include <pthread/qos.h>
 #include <stdio.h>
+#include <sys/resource.h>
 #include <time.h>
 #include "isp_polish_fixture.h"
+
+// The process's CPU time (all threads): against the wall time of a single-threaded run it tells how long the
+// thread was off-CPU, i.e. preempted.
+static uint64_t cpuNsec(void)
+{
+  struct rusage usage;
+  assert(!getrusage(RUSAGE_SELF, &usage));
+  return (uint64_t)usage.ru_utime.tv_sec * 1000000000 + usage.ru_utime.tv_usec * 1000 +
+         (uint64_t)usage.ru_stime.tv_sec * 1000000000 + usage.ru_stime.tv_usec * 1000;
+}
 
 typedef struct {
   uint32_t w, h, stride, bayer;
@@ -530,10 +541,11 @@ static void benchmark(int rear)
   PianoLiveQuad *rows = malloc(pianoLiveParallelScratchCount(f.w / 2) * sizeof(*rows));
   assert(scaled && nv12 && native && rows);
   PianoLiveColor parallelColor = f.color;
-  uint64_t raw[2][count], total[2][3][count];
+  uint64_t raw[2][count], total[2][3][count], serialWall = 0, serialCpu = 0;
   for (int i = -4; i < count; ++i) {
     for (unsigned run = 0; run < 2; ++run) {
       const unsigned parallel = run ^ (i & 1);
+      const uint64_t cpuStart = parallel ? 0 : cpuNsec();
       const uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
       if (parallel) renderParallel(&f, rear, &parallelColor, rows, f.bgra);
       else render(&f, rear);
@@ -550,20 +562,51 @@ static void benchmark(int rear)
         const uint64_t end = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         if (i >= 0) total[parallel][format + 1][i] = decoded - start + end - scaleStart;
       }
+      if (!parallel && i >= 0) {
+        serialWall += clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start;
+        serialCpu += cpuNsec() - cpuStart;
+      }
     }
   }
+  // The budget is the 30 fps the CMIO output starts (one frame every 33.3 ms). Calibrated 2026-12-07:
+  // on an idle M-series host every median here is at most ~13-19.5 ms (rear serial, the slowest) and the
+  // parallel medians are ~2-5 ms, so the budget holds with room. Wall time under load is not the ISP's
+  // cost: a thread that gets the share s of a CPU needs (its CPU time) / s of wall time. The serial runs
+  // are single-threaded, so the share of their wall time spent on-CPU is the preemption this process
+  // actually saw, not only what CI / GITHUB_ACTIONS announces: 100.0 % on-CPU idle, 85-89 % with every
+  // core busy, 43 % with two busy loops per core, 29 % with three, and 39.5 % in a whole self-test run
+  // at once (rear serial median 37.6 ms, p95 149 ms). On a quiet host every budget is one frame: min,
+  // median and p95 under 33.3 ms. On a shared host (more than 5 % of the serial wall time off-CPU, or
+  // CI / GITHUB_ACTIONS set) the median and the p95 budgets are the CPU budget over that share, so what
+  // is asserted is still the CPU cost against the budget: the median under budget / s, p95 under three
+  // times that. The share counts down to 1/5 only (then 167 ms and 500 ms): a host busier than that
+  // cannot measure. The min stays at the budget on every host: preemption does not reach each of the 101
+  // frames (the cheapest rear serial frame is 13.9 ms with two busy loops per core, 15.5 ms with three),
+  // while an off-CPU stall of the ISP itself would be in every frame.
+  const int preempted = serialWall && serialCpu * 20 < serialWall * 19;   // more than 5 % of the serial wall time off-CPU
+  const int shared = getenv("GITHUB_ACTIONS") || getenv("CI") || preempted;
+  const uint64_t budget = 1000000000 / 30;
+  uint64_t shareWall = serialWall, shareCpu = serialCpu > serialWall ? serialWall : serialCpu;   // the accounting rounds: never above 100 %
+  if (shareCpu * 5 < shareWall) shareCpu = shareWall / 5;
+  const uint64_t frame = shared ? budget * shareWall / shareCpu : budget, tail = shared ? 3 * frame : budget;
+  printf("  %s serial wall %.0f ms, on-CPU %.1f%%: %s host, median budget %.1f ms, p95 budget %.1f ms\n", rear ? "rear" : "front",
+         serialWall / 1e6, serialWall ? 100. * serialCpu / serialWall : 100., shared ? "shared" : "quiet", frame / 1e6, tail / 1e6);
   for (unsigned parallel = 0; parallel < 2; ++parallel) {
     qsort(raw[parallel], count, sizeof(uint64_t), compareTime);
     printf("  %s %s RAW10 -> native ISP median/p95 %.3f/%.3f ms (%d frames)\n",
            rear ? "rear" : "front", parallel ? "parallel" : "serial",
            raw[parallel][count / 2] / 1e6, raw[parallel][p95] / 1e6, count);
-    assert(raw[parallel][p95] < 1000000000 / 30);
+    assert(raw[parallel][0] < budget);            // min: preemption only ever adds wall time and spares the cheapest frame: the true cost
+    assert(raw[parallel][count / 2] < frame);     // median: the steady frame cost, over the share on a shared host
+    assert(raw[parallel][p95] < tail);            // one frame on a quiet host, three over the share on a shared one
     const char *outputs[] = {"native BGRA", "720p 420v", "1080p 420v"};
     for (unsigned format = 0; format < sizeof outputs / sizeof *outputs; ++format) {
       qsort(total[parallel][format], count, sizeof(uint64_t), compareTime);
       printf("    RAW10 -> %s median/p95 %.3f/%.3f ms\n", outputs[format],
              total[parallel][format][count / 2] / 1e6, total[parallel][format][p95] / 1e6);
-      assert(total[parallel][format][p95] < 1000000000 / 30);
+      assert(total[parallel][format][0] < budget);
+      assert(total[parallel][format][count / 2] < frame);
+      assert(total[parallel][format][p95] < tail);
     }
   }
   free(rows);

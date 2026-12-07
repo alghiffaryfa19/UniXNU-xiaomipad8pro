@@ -1,0 +1,370 @@
+--- a/bridge/NativeMetalObjects.rs
++++ b/bridge/NativeMetalObjects.rs
+@@ -15,7 +15,7 @@
+     TriangleFillMode, VertexFormat, VertexStepFunction, Winding,
+ };
+ use metal2vulkan::pipeline::{
+-    ColorAttachmentDescriptor, ComputePipelineDescriptor, LinkedFunction, LinkedFunctions, RenderPipelineDescriptor, StageSource,
++    ColorAttachmentDescriptor, ComputePipelineDescriptor, LinkedFunction, RenderPipelineDescriptor, StageSource,
+     TessellationDescriptor, VertexAttributeDescriptor, VertexBufferLayoutDescriptor, VertexDescriptor,
+ };
+ use metal2vulkan_runtime::{
+@@ -25,6 +25,10 @@
+     SamplerState, ScissorRect, SharedEvent, SharedEventListener, Size, StoreAction, Texture, TextureDescriptor, Viewport, VisibilityResultMode,
+ };
+ use std::cell::RefCell;
++use std::collections::BTreeMap;
++use std::sync::Arc;
++use metal2vulkan::library::DynamicLibrary as CompileDynamicLibrary;
++use metal2vulkan::pipeline::{DynamicLibraries, FunctionDescriptor};
+ use std::ffi::{c_char, c_void, CStr};
+ use std::path::PathBuf;
+ use std::ptr::NonNull;
+@@ -780,7 +784,13 @@
+         "deviceLinearReadOnlyTextureAlignmentBytes" => {
+             device.private().count(PrivateCount::DeviceLinearTextureAlignmentBytes).value().ok_or_else(none)?
+         }
+-        "areRasterOrderGroupsSupported" | "supportsRasterOrderGroups" => gap(p.are_raster_order_groups_supported())?,
++        // Ordered input attachments cover framebuffer groups on devices such as Turnip.
++        // The translator still requires interlock for groups on shader storage resources.
++        "areRasterOrderGroupsSupported" | "supportsRasterOrderGroups" => {
++            use metal2vulkan::device::VkFeature;
++            (p.are_raster_order_groups_supported().map_err(|g| format!("{selector}: {g:?}"))?
++                || p.description.has(VkFeature::RasterizationOrderColorAttachmentAccess)) as u64
++        }
+         "isDepth24Stencil8PixelFormatSupported" => gap(p.is_depth24_stencil8_pixel_format_supported())?,
+         "areProgrammableSamplePositionsSupported" => gap(p.are_programmable_sample_positions_supported())?,
+         "supports32BitFloatFiltering" => p.supports_32bit_float_filtering as u64,
+@@ -1332,7 +1342,37 @@
+ }
+ 
+ /// `setPurgeableState:` on a texture: the runtime's answer as Metal's raw state, 0 where it fails.
++/// `makeAliasable`: release this resource's automatic heap range for reuse.
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_buffer_make_aliasable(resource: *const NmbBuffer) -> bool {
++    guard(false, || {
++        get(resource)?.0.make_aliasable().map_err(e("buffer makeAliasable"))?;
++        Ok(true)
++    })
++}
++
++/// `isAliasable`: report the aliasing state of the underlying heap allocation.
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_buffer_is_aliasable(resource: *const NmbBuffer) -> bool {
++    guard(false, || Ok(get(resource)?.0.is_aliasable()))
++}
++
++/// `makeAliasable`: release this resource's automatic heap range for reuse.
+ #[unsafe(no_mangle)]
++pub extern "C" fn nmb_texture_make_aliasable(resource: *const NmbTexture) -> bool {
++    guard(false, || {
++        get(resource)?.0.make_aliasable().map_err(e("texture makeAliasable"))?;
++        Ok(true)
++    })
++}
++
++/// `isAliasable`: report the aliasing state of the underlying heap allocation.
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_texture_is_aliasable(resource: *const NmbTexture) -> bool {
++    guard(false, || Ok(get(resource)?.0.is_aliasable()))
++}
++
++#[unsafe(no_mangle)]
+ pub extern "C" fn nmb_texture_set_purgeable_state(texture: *const NmbTexture, state: u64) -> u64 {
+     guard(0, || {
+         let state = PurgeableState::from_raw(state).map_err(e("purgeable state"))?;
+@@ -1432,8 +1472,18 @@
+ 
+ // ---- libraries and functions ----
+ 
+-pub struct NmbLibrary(Library, Vec<String>);
+-pub struct NmbFunction(Function);
++// Explicit compile-time dependencies travel with the function even after the MTLLibrary is released.
++type LibraryDependencies = Arc<BTreeMap<String, CompileDynamicLibrary>>;
++pub struct NmbLibrary(Library, Vec<String>, LibraryDependencies);
++pub struct NmbFunction(Function, LibraryDependencies);
++
++impl NmbFunction {
++    fn descriptor(&self) -> FunctionDescriptor {
++        let mut descriptor = self.0.function_descriptor();
++        descriptor.libraries.loaded.clone_from(&self.1);
++        descriptor
++    }
++}
+ 
+ /// # Safety
+ /// `bytes` holds `length` bytes.
+@@ -1452,7 +1502,7 @@
+             device.new_library_with_data(crate::air_slice(bytes).ok_or("metallib without an AIR64 slice")?).map_err(e("metallib"))?
+         };
+         let names = library.function_names();
+-        Ok(boxed(NmbLibrary(library, names)))
++        Ok(boxed(NmbLibrary(library, names, Arc::default())))
+     })
+ }
+ 
+@@ -1484,7 +1534,9 @@
+         }
+         // SAFETY: the caller's contract.
+         let name = unsafe { CStr::from_ptr(name) }.to_str().map_err(e("function name"))?;
+-        Ok(boxed(NmbFunction(get(library)?.0.new_function_with_name(name).map_err(e("function"))?)))
++        let library = get(library)?;
++        let function = library.0.new_function_with_name(name).map_err(e("function"))?;
++        Ok(boxed(NmbFunction(function, library.2.clone())))
+     })
+ }
+ 
+@@ -1559,7 +1611,7 @@
+             }
+         }
+         let function = get(library)?.0.new_function_with_name_constant_values(name, &values).map_err(e("specialized function"))?;
+-        Ok(boxed(NmbFunction(function)))
++        Ok(boxed(NmbFunction(function, get(library)?.2.clone())))
+     })
+ }
+ 
+@@ -1598,8 +1650,8 @@
+         }
+         // SAFETY: the caller's contract.
+         let name = unsafe { CStr::from_ptr(name) }.to_str().map_err(e("function name"))?;
+-        let library = &get(library)?.0;
+-        let generic = library.new_function_with_name(name).map_err(e("function"))?;
++        let library = get(library)?;
++        let generic = library.0.new_function_with_name(name).map_err(e("function"))?;
+         let mut values = FunctionConstantValues::defaults();
+         for (key, constant) in generic.function_constants_dictionary().map_err(e("function constants"))? {
+             let ty = constant.data_type();
+@@ -1609,8 +1661,8 @@
+             }
+             values.by_index.insert(constant.index(), FunctionConstantValue::new(ty, vec![0; bytes]));
+         }
+-        let function = library.new_function_with_name_constant_values(name, &values).map_err(e("zero-specialized function"))?;
+-        Ok(boxed(NmbFunction(function)))
++        let function = library.0.new_function_with_name_constant_values(name, &values).map_err(e("zero-specialized function"))?;
++        Ok(boxed(NmbFunction(function, library.2.clone())))
+     })
+ }
+ 
+@@ -1672,7 +1724,13 @@
+                                                               options: *const NmbPipelineOptions) -> *mut NmbComputePipeline {
+     guard(std::ptr::null_mut(), || {
+         let resolved = unsafe { pipeline_options(options)? };
+-        let state = get(device)?.0.new_compute_pipeline_state_with_function(&get(function)?.0, &resolved);
++        let function = get(function)?;
++        let state = if function.1.is_empty() {
++            get(device)?.0.new_compute_pipeline_state_with_function(&function.0, &resolved)
++        } else {
++            let descriptor = ComputePipelineDescriptor::new(StageSource::Function(function.descriptor()));
++            get(device)?.0.new_compute_pipeline_state(&descriptor, &resolved)
++        };
+         Ok(boxed(NmbComputePipeline(state.map_err(e("compute pipeline"))?)))
+     })
+ }
+@@ -1695,7 +1753,7 @@
+ }
+ 
+ /// A Metal dynamic library (`MTLDynamicLibrary`).
+-pub struct NmbDynamicLibrary(metal2vulkan_runtime::DynamicLibrary);
++pub struct NmbDynamicLibrary(metal2vulkan_runtime::DynamicLibrary, LibraryDependencies);
+ 
+ /// `newDynamicLibraryWithURL:error:`: the dynamic library in the file `path`. iPadOS 27's Core Image keeps its kernel language's
+ /// standard library so (CoreImage.framework/CoreImage.metallib, every function exported); without it Core Image loaded none of its
+@@ -1712,7 +1770,7 @@
+         // SAFETY: the caller's contract.
+         let path = unsafe { CStr::from_ptr(path) }.to_str().map_err(e("dynamic library path"))?;
+         let library = get(device)?.0.new_dynamic_library_with_url(std::path::Path::new(path)).map_err(e("dynamic library"))?;
+-        Ok(boxed(NmbDynamicLibrary(library)))
++        Ok(boxed(NmbDynamicLibrary(library, Arc::default())))
+     })
+ }
+ 
+@@ -1720,8 +1778,9 @@
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nmb_dynamic_library_new(device: *const NmbDevice, library: *const NmbLibrary) -> *mut NmbDynamicLibrary {
+     guard(std::ptr::null_mut(), || {
+-        let library = get(device)?.0.new_dynamic_library(&get(library)?.0).map_err(e("dynamic library"))?;
+-        Ok(boxed(NmbDynamicLibrary(library)))
++        let source = get(library)?;
++        let library = get(device)?.0.new_dynamic_library(&source.0).map_err(e("dynamic library"))?;
++        Ok(boxed(NmbDynamicLibrary(library, source.2.clone())))
+     })
+ }
+ 
+@@ -1747,25 +1806,99 @@
+     release(library)
+ }
+ 
+-/// The dynamic libraries of a counted array of live handles, as a stage searches them.
+-fn preloaded_list(libraries: *const *mut NmbDynamicLibrary, count: u64) -> Result<metal2vulkan::pipeline::DynamicLibraries, String> {
+-    let mut out = metal2vulkan::pipeline::DynamicLibraries::new();
+-    if count == 0 {
+-        return Ok(out);
++/// Copy-free access to the AIR metallib for the Metal compiler service.
++///
++/// # Safety
++/// `size` is writable. The returned bytes are borrowed from the live `library` handle.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn nmb_dynamic_library_air(library: *const NmbDynamicLibrary, size: *mut usize) -> *const u8 {
++    guard(std::ptr::null(), || {
++        if size.is_null() {
++            return Err("null dynamic library size".into());
++        }
++        let library = get(library)?.0.preloaded_library();
++        let bytes = crate::air_slice(library.library().bytes()).ok_or("dynamic library without an AIR64 slice")?;
++        // SAFETY: the caller's contract. The runtime handle retains the backing library.
++        unsafe { *size = bytes.len() };
++        Ok(bytes.as_ptr())
++    })
++}
++
++/// # Safety
++/// `path` is a C string.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn nmb_dynamic_library_serialize(library: *const NmbDynamicLibrary, path: *const c_char) -> bool {
++    guard(false, || {
++        if path.is_null() {
++            return Err("null dynamic library path".into());
++        }
++        // SAFETY: the caller's contract.
++        let path = unsafe { CStr::from_ptr(path) }.to_str().map_err(e("dynamic library path"))?;
++        get(library)?.0.serialize_to_url(std::path::Path::new(path)).map_err(e("serialize dynamic library"))?;
++        Ok(true)
++    })
++}
++
++unsafe fn dynamic_handles<'a>(libraries: *const *mut NmbDynamicLibrary, count: u64) -> Result<&'a [*mut NmbDynamicLibrary], String> {
++    if count == 0 {
++        return Ok(&[]);
+     }
+     if libraries.is_null() {
+-        return Err("null preloaded libraries".into());
++        return Err("null dynamic libraries".into());
+     }
+-    // SAFETY: the caller's contract: `count` live handles.
+-    let handles = unsafe { std::slice::from_raw_parts(libraries, usize::try_from(count).map_err(e("preloaded library count"))?) };
+-    for &library in handles {
+-        out = out.with_preloaded(get(library)?.0.preloaded_library());
++    let count = usize::try_from(count).map_err(e("dynamic library count"))?;
++    // SAFETY: descriptor callers hold the counted array for the duration of the bridge call.
++    Ok(unsafe { std::slice::from_raw_parts(libraries, count) })
++}
++
++fn inherit_dependencies(target: &mut BTreeMap<String, CompileDynamicLibrary>, inherited: &LibraryDependencies) {
++    for (name, library) in inherited.iter() {
++        target.entry(name.clone()).or_insert_with(|| library.clone());
+     }
+-    Ok(out)
+ }
+ 
+-/// The linked functions of a counted array of live function handles.
+-fn linked_list(functions: *const *mut NmbFunction, count: u64) -> Result<Vec<LinkedFunction>, String> {
++/// Bind the libraries supplied to `MTLCompileOptions.libraries` to the freshly compiled MTLB.
++///
++/// # Safety
++/// `library` is an exclusively owned live handle; `libraries` holds `count` live handles.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn nmb_library_set_dependencies(library: *mut NmbLibrary, libraries: *const *mut NmbDynamicLibrary, count: u64) -> bool {
++    guard(false, || {
++        // SAFETY: the caller has exclusive ownership before publishing the library.
++        let library = get_mut(library)?;
++        let mut dependencies = BTreeMap::new();
++        let handles = unsafe { dynamic_handles(libraries, count)? };
++        for &handle in handles {
++            let dynamic = get(handle)?.0.preloaded_library();
++            dependencies.entry(dynamic.install_name().to_owned()).or_insert(dynamic);
++        }
++        for &handle in handles {
++            inherit_dependencies(&mut dependencies, &get(handle)?.1);
++        }
++        library.2 = Arc::new(dependencies);
++        Ok(true)
++    })
++}
++
++/// Search explicit stage preloads first. They also satisfy an exact dependency install name
++/// without needing the file on disk. Keep the transitive libraries supplied at source compile time.
++fn preload_libraries(out: &mut DynamicLibraries, libraries: *const *mut NmbDynamicLibrary, count: u64) -> Result<(), String> {
++    let handles = unsafe { dynamic_handles(libraries, count)? };
++    let mut supplied = BTreeMap::new();
++    for &handle in handles {
++        let library = get(handle)?.0.preloaded_library();
++        supplied.entry(library.install_name().to_owned()).or_insert_with(|| library.clone());
++        out.preloaded.push(library);
++    }
++    for &handle in handles {
++        inherit_dependencies(&mut supplied, &get(handle)?.1);
++    }
++    out.loaded.append(&mut supplied);
++    Ok(())
++}
++
++/// The linked functions of a counted array of live handles, including their source dependencies.
++fn linked_list(functions: *const *mut NmbFunction, count: u64, libraries: &mut DynamicLibraries) -> Result<Vec<LinkedFunction>, String> {
+     if count == 0 {
+         return Ok(Vec::new());
+     }
+@@ -1774,15 +1907,19 @@
+     }
+     // SAFETY: the caller's contract: `count` live handles.
+     let handles = unsafe { std::slice::from_raw_parts(functions, usize::try_from(count).map_err(e("linked function count"))?) };
+-    handles.iter().map(|&function| Ok(get(function)?.0.linked_function())).collect()
++    handles.iter().map(|&function| {
++        let function = get(function)?;
++        inherit_dependencies(&mut libraries.loaded, &function.1);
++        Ok(function.0.linked_function())
++    }).collect()
+ }
+ 
+ fn compute_descriptor(descriptor: *const NmbComputePipelineDescriptor) -> Result<ComputePipelineDescriptor, String> {
+     let d = get(descriptor)?;
+-    let mut linked = LinkedFunctions::new();
+-    linked.functions = linked_list(d.linked, d.linked_count)?;
+-    linked.private_functions = linked_list(d.private_linked, d.private_linked_count)?;
+-    let kernel = get(d.function)?.0.function_descriptor().with_linked(linked).with_libraries(preloaded_list(d.preloaded, d.preloaded_count)?);
++    let mut kernel = get(d.function)?.descriptor();
++    preload_libraries(&mut kernel.libraries, d.preloaded, d.preloaded_count)?;
++    kernel.linked.functions = linked_list(d.linked, d.linked_count, &mut kernel.libraries)?;
++    kernel.linked.private_functions = linked_list(d.private_linked, d.private_linked_count, &mut kernel.libraries)?;
+     let mut out = ComputePipelineDescriptor::new(StageSource::Function(kernel));
+     out.max_total_threads_per_threadgroup = if d.max_threads == 0 { None } else { Some(u32::try_from(d.max_threads).map_err(e("compute max threads"))?) };
+     out.threadgroup_size_is_multiple_of_execution_width = d.multiple_of_execution_width != 0;
+@@ -1944,22 +2081,17 @@
+ 
+ fn render_descriptor(descriptor: *const NmbRenderPipelineDescriptor) -> Result<RenderPipelineDescriptor, String> {
+         let d = get(descriptor)?;
+-        // Each stage's linked functions ride on its function descriptor, as the compute pipeline's do (compute_descriptor).
+-        let stage_linked = |functions, count, private, private_count| -> Result<LinkedFunctions, String> {
+-            let mut linked = LinkedFunctions::new();
+-            linked.functions = linked_list(functions, count)?;
+-            linked.private_functions = linked_list(private, private_count)?;
+-            Ok(linked)
+-        };
+-        let vertex = get(d.vertex)?.0.function_descriptor()
+-            .with_linked(stage_linked(d.vertex_linked, d.vertex_linked_count, d.vertex_private_linked, d.vertex_private_linked_count)?)
+-            .with_libraries(preloaded_list(d.vertex_preloaded, d.vertex_preloaded_count)?);
++        let mut vertex = get(d.vertex)?.descriptor();
++        preload_libraries(&mut vertex.libraries, d.vertex_preloaded, d.vertex_preloaded_count)?;
++        vertex.linked.functions = linked_list(d.vertex_linked, d.vertex_linked_count, &mut vertex.libraries)?;
++        vertex.linked.private_functions = linked_list(d.vertex_private_linked, d.vertex_private_linked_count, &mut vertex.libraries)?;
+         let mut out = RenderPipelineDescriptor::new(StageSource::Function(vertex));
+         out.support_indirect_command_buffers = d.indirect != 0;
+         if !d.fragment.is_null() {
+-            let fragment = get(d.fragment)?.0.function_descriptor().with_linked(stage_linked(
+-                d.fragment_linked, d.fragment_linked_count, d.fragment_private_linked, d.fragment_private_linked_count)?)
+-                .with_libraries(preloaded_list(d.fragment_preloaded, d.fragment_preloaded_count)?);
++            let mut fragment = get(d.fragment)?.descriptor();
++            preload_libraries(&mut fragment.libraries, d.fragment_preloaded, d.fragment_preloaded_count)?;
++            fragment.linked.functions = linked_list(d.fragment_linked, d.fragment_linked_count, &mut fragment.libraries)?;
++            fragment.linked.private_functions = linked_list(d.fragment_private_linked, d.fragment_private_linked_count, &mut fragment.libraries)?;
+             out.fragment = Some(StageSource::Function(fragment));
+         }
+         for (slot, c) in out.color_attachments.iter_mut().zip(d.colors.iter()) {
+@@ -2233,7 +2365,7 @@
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nmb_binary_archive_add_compute(archive: *mut NmbBinaryArchive, function: *mut NmbFunction) -> bool {
+     guard(false, || {
+-        let descriptor = ComputePipelineDescriptor::new(StageSource::Function(get(function)?.0.function_descriptor()));
++        let descriptor = ComputePipelineDescriptor::new(StageSource::Function(get(function)?.descriptor()));
+         get(archive)?.0.add_compute_pipeline_functions(&descriptor).map_err(e("archive compute pipeline"))?;
+         Ok(true)
+     })

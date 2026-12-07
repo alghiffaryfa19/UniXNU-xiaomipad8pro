@@ -1,0 +1,35 @@
+diff --git a/bridge/NativeMetalObjects.rs b/bridge/NativeMetalObjects.rs
+index e5bf893..1fc504a 100644
+--- a/bridge/NativeMetalObjects.rs
++++ b/bridge/NativeMetalObjects.rs
+@@ -631,6 +631,7 @@ const PUBLIC_ANSWERS: &[(&str, u32)] = &[
+     ("maxInflightBuffers", 0),
+     ("hasUnifiedMemory", 1),
+     ("supports32BitMSAA", 1),
++    ("supportsDepthBounds", 1),
+     ("supportsShaderBarycentricCoordinates", 1),
+     ("areBarycentricCoordsSupported", 1),
+     ("supportsCounterSampling:", 3),
+@@ -798,6 +799,7 @@ fn device_answer(device: &NmbDevice, selector: &str, arg: u64) -> Result<u64, St
+             }) as u64
+         }
+         "supportsCounterSampling:" => 0,
++        "supportsDepthBounds" => u64::from(p.depth_bounds),
+ 
+         // Constant buffers use the same argument slots and Vulkan binding path as other buffers.
+         // The runtime caps that table at the Apple family's 31 entries.
+@@ -3896,6 +3898,14 @@ pub extern "C" fn nmb_render_set_store(encoder: *mut NmbEncoder, slot: u32, valu
+     })
+ }
+ 
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_render_set_depth_bounds(encoder: *mut NmbEncoder, min: f32, max: f32) -> bool {
++    guard(false, || {
++        render(encoder)?.set_depth_bounds(min, max).map_err(e("depth bounds"))?;
++        Ok(true)
++    })
++}
++
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nmb_render_set_depth_clip(encoder: *mut NmbEncoder, mode: u64) -> bool {
+     guard(false, || {

@@ -1,0 +1,16 @@
+--- NativeBridgeMetalFrontend.mm
++++ NativeBridgeMetalFrontend.mm
+@@ -8527,8 +8527,11 @@
+ }
+ - (id<MTLBuffer>)newBufferWithBytesNoCopy:(void *)pointer length:(NSUInteger)length options:(MTLResourceOptions)options deallocator:(void (^)(void *,NSUInteger))deallocator {
+  const size_t page=(size_t)getpagesize();
+- if(!pointer || !length || !page || (uintptr_t)pointer%page || length%page || length>UINTPTR_MAX-(uintptr_t)pointer) {
+-  NBLOG(@"native-metal: no-copy buffer requires a page-aligned range");return nil;
++ // SPDX-License-Identifier: MIT
++ // NativeMetal PR #3. HostMemory rounds out the import to the touched pages
++ // and retains a view of the caller's exact address and length.
++ if(!pointer || !length || !page || length>UINTPTR_MAX-(uintptr_t)pointer) {
++  NBLOG(@"native-metal: no-copy buffer range refused");return nil;
+  }
+  NmbBuffer *handle=allocationWithReclaim("no-copy buffer",[&]{
+   void *context=deallocator?(__bridge_retained void *)[deallocator copy]:nullptr;

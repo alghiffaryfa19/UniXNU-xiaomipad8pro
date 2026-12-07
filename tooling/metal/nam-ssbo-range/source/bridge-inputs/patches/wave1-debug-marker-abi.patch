@@ -1,0 +1,39 @@
+diff --git a/bridge/NativeMetalObjects.rs b/bridge/NativeMetalObjects.rs
+index fb71730..99941cf 100644
+--- a/bridge/NativeMetalObjects.rs
++++ b/bridge/NativeMetalObjects.rs
+@@ -3399,6 +3399,34 @@ pub enum NmbEncoder {
+     Blit(BlitCommandEncoder),
+ }
+ 
++/// Record label events in Vulkan's execution stream. A null encoder places the
++/// marker between encoders of the supplied command buffer.
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_debug_marker(
++    encoder: *mut NmbEncoder,
++    command_buffer: *mut NmbCommandBuffer,
++    label: *const c_char,
++) -> bool {
++    guard(false, || {
++        if label.is_null() {
++            return Err("null debug label".into());
++        }
++        // SAFETY: the caller passes a live NUL-terminated UTF-8 string.
++        let label = unsafe { CStr::from_ptr(label) };
++        if encoder.is_null() {
++            let mut blit = get(command_buffer)?.0.blit_command_encoder().map_err(e("command buffer marker"))?;
++            blit.debug_marker(label).and_then(|()| blit.end_encoding()).map_err(e("debug marker"))?;
++        } else {
++            match get_mut(encoder)? {
++                NmbEncoder::Render(render) => render.debug_marker(label),
++                NmbEncoder::Compute(compute) => compute.debug_marker(label),
++                NmbEncoder::Blit(blit) => blit.debug_marker(label),
++            }.map_err(e("debug marker"))?;
++        }
++        Ok(true)
++    })
++}
++
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nmb_compute_encoder_new(command_buffer: *mut NmbCommandBuffer) -> *mut NmbEncoder {
+     guard(std::ptr::null_mut(), || {

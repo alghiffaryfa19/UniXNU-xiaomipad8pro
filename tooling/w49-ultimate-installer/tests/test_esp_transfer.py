@@ -15,6 +15,8 @@ import unittest
 from unittest.mock import patch
 from urllib.request import ProxyHandler, build_opener
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
 import pad_esp_transfer
 
 HERE = Path(__file__).resolve().parent
@@ -192,3 +194,7 @@ class ConcurrentWritersTests(unittest.TestCase):
         self.assertEqual(maint.image, original)
         self.assertEqual(maint.fetch_ports, [maint.download_port] * (2 if index else 3))
         return download_port, upload_port
+
+
+if __name__ == "__main__":
+    unittest.main()

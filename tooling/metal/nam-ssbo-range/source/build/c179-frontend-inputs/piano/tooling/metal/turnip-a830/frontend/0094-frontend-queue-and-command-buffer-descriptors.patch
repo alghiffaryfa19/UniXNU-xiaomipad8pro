@@ -1,0 +1,202 @@
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -3172,6 +3172,8 @@
+ @end
+ 
+ // ---- command buffers and encoders ----
++extern "C" NmbQueue *nmb_queue_new_with_limit(NmbDevice *,size_t);
++extern "C" NmbEncoder *nmb_compute_encoder_new_with_dispatch_type(NmbCommandBuffer *,uint64_t);
+ @interface NBQueue : NBObject
+ @property(nonatomic) NmbQueue *handle;
+ @property(atomic,strong) dispatch_queue_t completionQueue;   // SPI: where command buffers' handlers run (nil: the runtime's thread)
+@@ -3257,6 +3259,9 @@
+  std::atomic<uint64_t> surfaceTicket;   // the kernel's record of the IOSurfaces it uses (surfacesync), ended at its completion
+ }
+ @property(nonatomic) NmbCommandBuffer *handle;
++@property(nonatomic) BOOL retainedReferences;
++@property(nonatomic) MTLCommandBufferErrorOption errorOptions;
++@property(nonatomic,strong) NSMutableArray *encoderInfo;
+ @property(nonatomic,strong) NBQueue *queue;
+ @property(atomic,copy) NSString *encodeFailure;
+ @property(atomic) BOOL committed,failedLocally;
+@@ -3745,6 +3750,14 @@
+  }
+  fclose(f);
+ }
++@interface NBEncoderInfo : NSObject <MTLCommandBufferEncoderInfo>
++@property(nonatomic,copy) NSString *label;
++@property(nonatomic,copy) NSArray<NSString *> *debugSignposts;
++@property(nonatomic) MTLCommandEncoderErrorState errorState;
++@end
++@implementation NBEncoderInfo
++@end
++
+ @implementation NBEncoder {
+  std::unique_ptr<DrawStateNote> _drawNote;
+ }
+@@ -3769,6 +3782,12 @@
+  return ok;
+ }
+ - (void)endEncoding {
++ if(_commandBuffer.encoderInfo) {
++  NBEncoderInfo *info=[NBEncoderInfo new];
++  info.label=self.label?:@"";
++  info.debugSignposts=@[];
++  [_commandBuffer.encoderInfo addObject:info];
++ }
+  if(self.label.length)for(NSMutableDictionary *entry in _dumpEntries)entry[@"encoder"]=self.label;
+  if(_dumpDraws)dumpLine(_commandBuffer,[NSString stringWithFormat:@"pass %u: %u draws %@",_commandBuffer.dumpPasses,_dumpDraws,self.label?:@""]);
+  if(_dumpRuns.count>1 || _dumpDraws>6)for(NSArray *run in _dumpRuns)
+@@ -3955,9 +3974,9 @@
+ @end
+ 
+ @interface NBComputeEncoder : NBEncoder
++@property(nonatomic) MTLDispatchType dispatchType;
+ @end
+ @implementation NBComputeEncoder
+-- (MTLDispatchType)dispatchType {return MTLDispatchTypeSerial;}
+ - (void)setComputePipelineState:(id<MTLComputePipelineState>)state {
+  if(![(id)state isKindOfClass:[NBComputePipeline class]]){[self.commandBuffer refuse:@"foreign compute pipeline"];return;}
+  ENCODE([self check:nmb_compute_set_pipeline(self.handle,[(NBComputePipeline *)state handle]) what:"setComputePipelineState"]);
+@@ -4655,7 +4674,6 @@
+                     (uint32_t)texture.descriptor.height,(uint32_t)texture.rowBytes});
+ }
+ - (id<MTLCommandQueue>)commandQueue {return (id<MTLCommandQueue>)_queue;}
+-- (BOOL)retainedReferences {return YES;}
+ // Protected content is not supported (the runtime's AppleOnlyCall::SetProtectionOptions takes Metal's default only): any other option fails
+ // the command buffer.
+ - (uint64_t)protectionOptions {return 0;}
+@@ -4670,22 +4688,27 @@
+  // own `submitted` is only set after the call, so the runtime's status answers once scheduling has been delivered.
+  if(self.committed && !self.submitted && !_schedulingDelivered)return MTLCommandBufferStatusCommitted;
+  return (MTLCommandBufferStatus)nmb_command_buffer_status(_handle);
++}
++- (NSError *)commandError:(NSString *)description code:(NSInteger)code {
++ NSMutableDictionary *info=[@{NSLocalizedDescriptionKey:description?:@""} mutableCopy];
++ if(_encoderInfo) {
++  // A local refusal never submitted. Vulkan cannot attribute a device fault to an
++  // individual encoder here, so driver failures keep the encoder states unknown.
++  NSArray *records=[_encoderInfo copy];
++  if(self.failedLocally)for(NBEncoderInfo *record in records)record.errorState=MTLCommandEncoderErrorStatePending;
++  info[MTLCommandBufferEncoderInfoErrorKey]=records;
++ }
++ return [NSError errorWithDomain:MTLCommandBufferErrorDomain code:code?:MTLCommandBufferErrorInternal userInfo:info];
+ }
+ - (NSError *)error {
+- if(self.failedLocally)return nbError(self.encodeFailure);
+- if(!self.submitted)return nil;
+- if(self.status!=MTLCommandBufferStatusError)return nil;
++ if(self.failedLocally)return [self commandError:self.encodeFailure code:MTLCommandBufferErrorInternal];
++ if(!self.submitted || self.status!=MTLCommandBufferStatusError)return nil;
+  char text[512]={};nmb_command_buffer_error(_handle,text,sizeof text);
+  uint64_t code=nmb_command_buffer_metal_error_code(_handle);
+ #if TARGET_OS_IPHONE
+- // The runtime uses Metal's macOS code 11 for Vulkan DeviceLost. iOS has no
+- // removable GPU: this is revoked access after the process's context fault,
+- // represented by AccessRevoked (4), not the unavailable DeviceRemoved code.
+  if(code==11)code=MTLCommandBufferErrorAccessRevoked;
+ #endif
+- if(code)return [NSError errorWithDomain:MTLCommandBufferErrorDomain code:(NSInteger)code
+-                              userInfo:@{NSLocalizedDescriptionKey:[NSString stringWithUTF8String:text]}];
+- return nbError([NSString stringWithUTF8String:text]);
++ return [self commandError:[NSString stringWithUTF8String:text] code:(NSInteger)code];
+ }
+ // Debug groups and cache hints name work for tools and the driver's caches; they change nothing the GPU computes here.
+ - (void)pushDebugGroup:(NSString *)name {(void)name;}
+@@ -4731,14 +4754,11 @@
+  return [self encoder:[NBComputeEncoder new] make:^{return nmb_compute_encoder_new(handle);} what:@"computeCommandEncoder"];
+ }
+ - (id<MTLComputeCommandEncoder>)computeCommandEncoderWithDispatchType:(MTLDispatchType)type {
+- // UniXNU-piano: a concurrent encoder's dispatches run serially, as computeCommandEncoderWithDescriptor: already runs a concurrent
+- // pass: serial keeps every ordering a concurrent encoder promises (its memoryBarrier calls order nothing more). Refusing it failed the
+- // whole command buffer of the clients that ask for one (Core ML, MPSGraph) and gave RenderBox-style callers a nil encoder.
+- if(type!=MTLDispatchTypeSerial) {
+-  static std::atomic<bool> told{false};
+-  if(!told.exchange(true))NBLOG(@"native-metal: a concurrent compute encoder runs serially");
+- }
+- return [self computeCommandEncoder];
++ NmbCommandBuffer *handle=_handle;
++ NBComputeEncoder *encoder=[NBComputeEncoder new];
++ encoder.dispatchType=(type==MTLDispatchTypeConcurrent)?MTLDispatchTypeConcurrent:MTLDispatchTypeSerial;
++ return [self encoder:encoder make:^{return nmb_compute_encoder_new_with_dispatch_type(handle,type);}
++                 what:@"computeCommandEncoderWithDispatchType"];
+ }
+ - (id<MTLBlitCommandEncoder>)blitCommandEncoder {
+  gBlits++;encodedWork.blits++;
+@@ -4758,7 +4778,7 @@
+ }
+ - (id<MTLComputeCommandEncoder>)computeCommandEncoderWithDescriptor:(MTLComputePassDescriptor *)d {
+  noteSampleBuffers(d.sampleBufferAttachments,"compute pass");
+- return [self computeCommandEncoder];
++ return [self computeCommandEncoderWithDispatchType:d.dispatchType];
+ }
+ - (id<MTLBlitCommandEncoder>)blitCommandEncoderWithDescriptor:(MTLBlitPassDescriptor *)d {
+  noteSampleBuffers(d.sampleBufferAttachments,"blit pass");
+@@ -5081,13 +5101,25 @@
+ 
+ @implementation NBQueue
+ - (void)dealloc {nmb_queue_release(_handle);}
+-- (id<MTLCommandBuffer>)commandBuffer {
++- (id<MTLCommandBuffer>)makeCommandBufferRetaining:(BOOL)retain options:(MTLCommandBufferErrorOption)options {
+  dumpNowPoll();
+  NmbCommandBuffer *handle=nmb_command_buffer_new(_handle);
+  if(!handle){NBLOG(@"native-metal: commandBuffer refused: %@",lastError());return nil;}
+- NBCommandBuffer *commandBuffer=[NBCommandBuffer new];commandBuffer.handle=handle;commandBuffer.queue=self;return (id<MTLCommandBuffer>)commandBuffer;
++ NBCommandBuffer *commandBuffer=[NBCommandBuffer new];
++ commandBuffer.handle=handle;
++ commandBuffer.queue=self;
++ commandBuffer.retainedReferences=retain;
++ commandBuffer.errorOptions=options;
++ if(!retain)commandBuffer.resourceOwners=nil;
++ if(options&MTLCommandBufferErrorOptionEncoderExecutionStatus)commandBuffer.encoderInfo=[NSMutableArray array];
++ return (id<MTLCommandBuffer>)commandBuffer;
+ }
+-- (id<MTLCommandBuffer>)commandBufferWithUnretainedReferences {return [self commandBuffer];}
++- (id<MTLCommandBuffer>)commandBuffer {
++ return [self makeCommandBufferRetaining:YES options:MTLCommandBufferErrorOptionNone];
++}
++- (id<MTLCommandBuffer>)commandBufferWithUnretainedReferences {
++ return [self makeCommandBufferRetaining:NO options:MTLCommandBufferErrorOptionNone];
++}
+ - (void)setSubmissionQueue:(dispatch_queue_t)queue {(void)queue;}   // submission happens on the caller's thread here
+ // setCompletionQueue: is the property's setter.
+ // A process's queues share one hardware queue here, so what a queue asks for is given to the driver for the whole process (the most urgent
+@@ -5110,7 +5142,11 @@
+ // What a new Metal queue reports (MTLIOAccelCommandQueue: normal 1, background 3). RenderBox and Core Image read both before any frame.
+ - (NSUInteger)getGPUPriority {return 1;}
+ - (NSUInteger)getBackgroundGPUPriority {return 3;}
+-- (id<MTLCommandBuffer>)commandBufferWithDescriptor:(MTLCommandBufferDescriptor *)d {(void)d;return [self commandBuffer];}
++- (id<MTLCommandBuffer>)commandBufferWithDescriptor:(MTLCommandBufferDescriptor *)d {
++ if(!d)return [self commandBuffer];
++ if([d respondsToSelector:@selector(logState)] && d.logState)NBLOG(@"native-metal: command buffer shader log state is unavailable");
++ return [self makeCommandBufferRetaining:d.retainedReferences options:d.errorOptions];
++}
+ @end
+ 
+ // ---- the device ----
+@@ -6185,17 +6221,15 @@
+  if(!layout)NBLOG(@"native-metal: newTextureLayoutWithDescriptor:isHeapOrBufferBacked: has no layout for format %lu (Apple's is not known)",(unsigned long)d.pixelFormat);
+  return layout;
+ }
+-- (id<MTLCommandQueue>)newCommandQueueWithMaxCommandBufferCount:(NSUInteger)count {(void)count;return [(id<MTLDevice>)self newCommandQueue];}
+-// UniXNU-piano (0020): Apple's OpenGL-on-Metal renderer makes every context's queue through the SPI selector newCommandQueueWithDescriptor:
+-// (GLDContextRec::initWithShareGroup: a real MTLCommandQueueDescriptor, isOpenGLQueue=YES, maxCommandBufferCount=32, made on Metal's own
+-// class) and its init returns YES only when that queue comes back non-nil - the one NULL-checked allocation in the whole function - so
+-// the missing-selector forwarder's nil made gldCreateContext answer kCGLBadAlloc 10016 and every CGLCreateContext fail (the 2026-12-02
+-// REA, CGL-CREATECONTEXT-10016-REA.md). The descriptor is advisory on this device: the bridge multiplexes every command buffer onto the
+-// one Vulkan graphics queue, the same queue newCommandQueue makes and the share group already holds (its count was ignored the same way
+-// when 0003's askers came through newCommandQueueWithMaxCommandBufferCount:). Answered with that queue; a nil descriptor answers it too,
+-// and the queue is nil only where newCommandQueue's is (the bridge's queue refused, logged there).
++- (id<MTLCommandQueue>)newCommandQueueWithMaxCommandBufferCount:(NSUInteger)count {
++ NmbQueue *handle=nmb_queue_new_with_limit(gDevice,count);
++ if(!handle){NBLOG(@"native-metal: command queue refused: %@",lastError());return nil;}
++ NBQueue *queue=[NBQueue new];queue.handle=handle;return (id<MTLCommandQueue>)queue;
++}
+ - (id<MTLCommandQueue>)newCommandQueueWithDescriptor:(MTLCommandQueueDescriptor *)d {
+- (void)d;return [(id<MTLDevice>)self newCommandQueue];
++ if([d respondsToSelector:@selector(logState)] && d.logState)NBLOG(@"native-metal: command queue shader log state is unavailable");
++ if(!d.maxCommandBufferCount)return [(id<MTLDevice>)self newCommandQueue];
++ return [(id<MTLDevice>)self newCommandQueueWithMaxCommandBufferCount:d.maxCommandBufferCount];
+ }
+ - (id<MTLBuffer>)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options {
+  NmbBuffer *handle=allocationWithReclaim("buffer",[&]{return nmb_buffer_new(gDevice,length,options,nullptr);});

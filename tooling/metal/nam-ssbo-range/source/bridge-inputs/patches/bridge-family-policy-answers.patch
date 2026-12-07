@@ -1,0 +1,20 @@
+diff --git a/bridge/NativeMetalObjects.rs b/bridge/NativeMetalObjects.rs
+index 25e39c9..303bc90 100644
+--- a/bridge/NativeMetalObjects.rs
++++ b/bridge/NativeMetalObjects.rs
+@@ -818,6 +818,15 @@ fn device_answer(device: &NmbDevice, selector: &str, arg: u64) -> Result<u64, St
+             .all(|format| d.pixel_format_capabilities(format).contains(metal2vulkan_runtime::FormatCapability::Msaa)) as u64,
+         "supportsArgumentBuffersTier2" =>
+             u64::from(p.argument_buffers_support == metal2vulkan::metal::ArgumentBuffersTier::Tier2),
++        // Queried explicitly by the frontend when it installs the caller-family policy.
++        // Mac2 selects the table containing all four rows; exact() tests each device row.
++        "supportsArrayOfTextures" => u64::from(exact(GpuFamily::Mac2, FeatureRow::ArrayOfTexturesRead)),
++        "supportsWritableArrayOfTextures" => u64::from(exact(GpuFamily::Mac2, FeatureRow::ArrayOfTexturesWrite)),
++        "supportsSIMDShufflesAndBroadcast" => u64::from(exact(GpuFamily::Mac2, FeatureRow::SimdPermute)),
++        "supportsQuadShufflesAndBroadcast" => u64::from(exact(GpuFamily::Mac2, FeatureRow::QuadPermute)),
++        "supportsReadWriteTextureArgumentsTier2" =>
++            u64::from(p.read_write_texture_support == metal2vulkan::metal::ReadWriteTextureTier::Tier2),
++        "supportsNorm16BCubicFiltering" => 0, // NAM has no verified bicubic path for Norm16.
+         "supportsBlackOrWhiteSamplerBorderColors" =>
+             u64::from(exact(GpuFamily::Mac2, FeatureRow::BorderColor)),
+         "supportsMirrorClampToEdgeSamplerMode" =>

@@ -1,0 +1,21 @@
+--- a/bridge/NativeMetalObjects.rs
++++ b/bridge/NativeMetalObjects.rs
+@@ -2423,7 +2423,17 @@
+ pub extern "C" fn nmb_command_buffer_error(command_buffer: *const NmbCommandBuffer, out: *mut c_char, size: usize) -> usize {
+     guard(0, || {
+         let cb = &get(command_buffer)?.0;
+-        let description = cb.error_description().or_else(|| cb.error().map(|error| format!("{error:?}")));
++        let description = cb.error_description()
++            .or_else(|| cb.error().and_then(|error| match error {
++                CommandBufferError::Refused | CommandBufferError::CallRefused(_) => {
++                    cb.refusal().map(|reason| format!("{error:?}: {reason:?}"))
++                }
++                CommandBufferError::PipelineCreation(_) => {
++                    cb.failed_pipeline().map(|reason| format!("{error:?}: {reason:?}"))
++                }
++                _ => None,
++            }))
++            .or_else(|| cb.error().map(|error| format!("{error:?}")));
+         Ok(description.map_or(0, |text| copy_out(&text, out, size)))
+     })
+ }

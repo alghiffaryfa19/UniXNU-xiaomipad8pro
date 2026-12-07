@@ -15,7 +15,10 @@ ROOT = HERE.parents[2]
 A830 = ROOT / "package/PianoA830/adreno830"
 BUILD = HERE.parent / "build-turnip-a830.sh"
 HUNK = re.compile(r"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?: .*)?")
-PRIVATE_PATH = re.compile(r"/(?:Users|home)/[^\s/]+|\bprivate/(?!var/(?:ngpu/debug/|tmp/))")
+# Machine-specific paths are refused in the staged diffs. The platform's own locations stay: the ngpu
+# debug and tmp subdirectories, /private/var/tmp, and the bare addon root /private/var/ngpu itself
+# (frontend 0016's comment names it); any other ngpu subpath is still a private path.
+PRIVATE_PATH = re.compile(r"/(?:Users|home)/[^\s/]+|\bprivate/(?!var/(?:ngpu/debug/|tmp/|ngpu/?(?![\w-])))")
 
 # Fixed little-endian ABI v2 records. Field offsets are derived from these fixed-width types
 # using ARM64 natural alignment, then checked against the compiler's layout of the real header.
@@ -97,23 +100,38 @@ def parse_patch(path, preimage=False):
         # The single space is the required unified-diff prefix for an empty context line.
         require(line == " " or line == line.rstrip(), "trailing whitespace")
         require(not PRIVATE_PATH.search(line), "private path")
-    i = next((n for n, line in enumerate(lines) if line.startswith(("diff -ruN ", "--- "))), len(lines) - 1)
+    # GNU patch, which the builder runs, also accepts git-format diffs (diff --git with index and mode
+    # lines) and /dev/null sides; the parser reads the same set.
+    i = next((n for n, line in enumerate(lines)
+              if line.startswith(("diff -ruN ", "diff --git ", "--- "))), len(lines) - 1)
     require(i < len(lines) - 1, "missing file diff")
     while i < len(lines) - 1:
         diff = None
-        if lines[i].startswith("diff -ruN "):
+        if lines[i].startswith(("diff -ruN ", "diff --git ")):
             diff = lines[i].split()[2:]
             i += 1
+            while lines[i].startswith(("index ", "old mode ", "new mode ", "new file mode ",
+                                       "deleted file mode ", "similarity index ", "dissimilarity index ",
+                                       "rename from ", "rename to ", "copy from ", "copy to ")):
+                i += 1
         require(i + 1 < len(lines) - 1, "truncated file headers")
         old, new = lines[i:i + 2]
         require(old.startswith("--- ") and new.startswith("+++ "), "expected paired file headers")
         old = old[4:].split("\t", 1)[0].removeprefix("a/")
         new = new[4:].split("\t", 1)[0].removeprefix("b/")
-        require(old == new and re.fullmatch(r"[\w./-]+", new) and
-                all(part not in ("", ".", "..") for part in new.split("/")), "unexpected file path")
-        require(diff is None or diff == ["a/" + old, "b/" + new], "diff command disagrees with file headers")
-        require(new not in files, "duplicate file diff")
+        added, removed = old == "/dev/null", new == "/dev/null"
+        name = old if removed else new
+        require(not (added and removed) and (added or removed or old == new), "unexpected file path")
+        require(re.fullmatch(r"[\w./-]+", name) and
+                all(part not in ("", ".", "..") for part in name.split("/")), "unexpected file path")
+        require(diff is None or added or removed or
+                diff == ["a/" + old, "b/" + new], "diff command disagrees with file headers")
+        require(name not in files, "duplicate file diff")
         i += 2
+        # GNU patch ignores repeated header lines (staged trees dated against their predecessor)
+        # before the first hunk; the parser reads the pair the hunk follows.
+        while i < len(lines) - 1 and lines[i].startswith(("--- ", "+++ ")):
+            i += 1
         hunks = []
         old_end = new_end = 0
         while match := HUNK.fullmatch(lines[i]):
@@ -137,7 +155,7 @@ def parse_patch(path, preimage=False):
                 i += 1
             hunks.append("\n".join(body))
         require(hunks, "missing hunks")
-        files[new] = "\n\n".join(hunks)
+        files[name] = "\n\n".join(hunks)
         while i < len(lines) - 1 and not lines[i]:
             i += 1
     return files
@@ -200,13 +218,20 @@ class TurnipContracts(unittest.TestCase):
     def test_patch_series(self):
         provenance = read(HERE.parent / "UPSTREAM")
         names = re.findall(r"\b\d{4}-[\w-]+\.patch\b", provenance)
-        for series, first, last in (("mesa", 1, 18), ("frontend", 1, 12), ("plugin", 12, 12)):
+        # Staged series: Mesa is 0001-0019 plus 0021-0023 -- the builder keeps 0020 (the CB
+        # continuation) out of the lineage and counts 22 patches before applying. The frontend
+        # series runs 0001-0022; the plugin keeps its single qualified 0012.
+        for series, expected in (
+            ("mesa", list(range(1, 20)) + [21, 22, 23]),
+            ("frontend", list(range(1, 23))),
+            ("plugin", [12]),
+        ):
             patches = self.series[series]
             with self.subTest(series=series):
                 self.assertRegex(self.builder, rf'"\$P"/{series}/\*\.patch')
                 actual = [path.name for path in patches]
                 self.assertEqual([name for name in names if name in actual], actual)
-                self.assertEqual([int(name[:4]) for name in actual], list(range(first, last + 1)))
+                self.assertEqual([int(name[:4]) for name in actual], expected)
             for path in patches:
                 with self.subTest(patch=path.name):
                     self.assertRegex(path.name, r"^\d{4}-[a-z0-9-]+\.patch$")
@@ -452,7 +477,10 @@ int main() {{
 
     def test_default_tier_and_cpu_views(self):
         board = read(A830.parent / "board/PianoA830.cpp")
-        self.assertRegex(board, r"const unsigned mode\s*=\s*a830tier::bootArgMode\(PE_boot_args\(\)\);\s*if\s*\(!mode\)\s*return;")
+        # The board installs the published extra-RAM records before the tier gate, so the no-tier
+        # early return now releases the chosen entry on its way out.
+        self.assertRegex(board, r"const unsigned mode\s*=\s*a830tier::bootArgMode\(PE_boot_args\(\)\);"
+                         r"\s*if\s*\(!mode\)\s*\{if\(chosen\)chosen->release\(\);return;\}")
         memory = read(A830 / "NativeAdrenoMemory.cpp")
         self.assertRegex(memory, r"unsigned mode\s*=\s*0,\s*active\s*=\s*0,")
         cpu_map = self.capture(r"(IOReturn NativeAdrenoUserClient::cpuMap\([\s\S]+?^\})", self.client)

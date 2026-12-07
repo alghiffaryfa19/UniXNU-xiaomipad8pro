@@ -1,0 +1,302 @@
+--- a/crates/metal2vulkan-runtime/src/capabilities.rs
++++ b/crates/metal2vulkan-runtime/src/capabilities.rs
+@@ -116,6 +116,8 @@
+     pub read_write_texture_support: ReadWriteTextureTier,
+     /// `supports32BitFloatFiltering`: `R32_SFLOAT` supports linear filtering.
+     pub supports_32bit_float_filtering: bool,
++    /// The created Vulkan device enables the fixed-function depth bounds test.
++    pub depth_bounds: bool,
+     /// `VkPhysicalDeviceLimits::maxViewports`, a documented fact for the consumer (the viewports
+     /// a draw may select, with the description's `multiViewport`). Metal has no public property
+     /// for it.
+@@ -218,6 +220,7 @@
+             argument_buffers_support: metal.argument_buffers_tier,
+             read_write_texture_support: metal.read_write_texture_tier,
+             supports_32bit_float_filtering: metal.supports_32bit_float_filtering,
++            depth_bounds: false,
+             max_viewports: identity.max_viewports,
+             gpu_core_count: identity.gpu_core_count,
+             raster_order_groups: description.has(VkFeature::FragmentShaderPixelInterlock),
+--- a/crates/metal2vulkan-runtime/src/device/mod.rs
++++ b/crates/metal2vulkan-runtime/src/device/mod.rs
+@@ -1257,6 +1257,7 @@
+     /// The sparse members of the core features it enables, outside `enabled`'s vocabulary
+     /// (`sparse/device.rs`).
+     pub(super) sparse_features: vk::PhysicalDeviceFeatures,
++    pub(super) depth_bounds: bool,
+     /// The reads its global memory barriers name (`image_barrier::MemoryReads`): those of the
+     /// primary queue family's commands with the extensions it enables.
+     pub(super) memory_reads: MemoryReads,
+@@ -1305,6 +1306,7 @@
+             dma_buf,
+             dma_buf_images,
+             sparse_features,
++            depth_bounds,
+             memory_reads,
+             owned,
+             cache,
+@@ -1621,7 +1623,8 @@
+         // device exists, so the description's version passed the floor).
+         let (identity, max_allocation) =
+             unsafe { properties::query(&instance.raw, physical, instance.api_version) };
+-        let properties = DeviceProperties::new(identity, description, &compile);
++        let mut properties = DeviceProperties::new(identity, description, &compile);
++        properties.depth_bounds = depth_bounds;
+         // SAFETY: as above.
+         let memory_properties =
+             unsafe { instance.raw.get_physical_device_memory_properties(physical) };
+--- a/crates/metal2vulkan-runtime/src/device/adopt.rs
++++ b/crates/metal2vulkan-runtime/src/device/adopt.rs
+@@ -290,6 +290,7 @@
+             ycbcr_conversion: false,
+             ycbcr_444: false,
+             sparse_features: raw.sparse_features.features(),
++            depth_bounds: false,
+             memory_reads,
+             owned: false,
+             cache,
+--- a/crates/metal2vulkan-runtime/src/device/create.rs
++++ b/crates/metal2vulkan-runtime/src/device/create.rs
+@@ -1442,6 +1442,8 @@
+             sparse::device::wanted(&available)
+         });
+     enables.enable_sparse(&sparse_features);
++    let depth_bounds = available.depth_bounds != 0;
++    enables.enable_depth_bounds(depth_bounds);
+     // One create info per family taken, of as many queues as the plan takes of it.
+     let mut taken: Vec<(u32, usize)> = Vec::new();
+     for &(family, _) in plan.queues.iter().chain(&plan.present).chain(&plan.staging) {
+@@ -1529,6 +1531,7 @@
+         dma_buf: dma_buf.is_some(),
+         dma_buf_images: dma_buf_images.is_some(),
+         sparse_features,
++        depth_bounds,
+         memory_reads,
+         owned: true,
+         cache: cache.clone(),
+--- a/crates/metal2vulkan-runtime/src/enables.rs
++++ b/crates/metal2vulkan-runtime/src/enables.rs
+@@ -1268,6 +1268,11 @@
+         }
+     }
+ 
++    /// Enable fixed-function depth bounds where the physical device reports it.
++    pub(super) fn enable_depth_bounds(&mut self, supported: bool) {
++        self.chain.core.depth_bounds = u32::from(supported);
++    }
++
+     /// Enables `features`' sparse members (`sparse::device::wanted`), the runtime's own need
+     /// outside the vocabulary: sparse heaps and their textures.
+     pub(super) fn enable_sparse(&mut self, features: &vk::PhysicalDeviceFeatures) {
+--- a/crates/metal2vulkan-runtime/src/families/features.rs
++++ b/crates/metal2vulkan-runtime/src/families/features.rs
+@@ -1197,10 +1197,14 @@
+             // per bind, by the render and compute encoders and by indirect commands
+             // (`render/vertex_strides.rs`, `compute.rs`, `indirect_command_buffer.rs`): built.
+             F::MemoryBarriers | F::DynamicAttributeStride => RowState::Exact,
+-            // The render encoder's `textureBarrier`, a visibility result accumulated across
+-            // passes, and depth bounds: not built.
+-            F::TextureBarriers | F::VisibilityCountAccumulation | F::DepthBoundsTesting => {
+-                first([gap(G::Render)])
++            // The render encoder's `textureBarrier` and cross-pass visibility accumulation.
++            F::TextureBarriers | F::VisibilityCountAccumulation => first([gap(G::Render)]),
++            F::DepthBoundsTesting => {
++                if f.properties.depth_bounds {
++                    RowState::Exact
++                } else {
++                    first([gap(G::Render)])
++                }
+             }
+             // Patch draws: the runtime's patch draws, direct and indirect, are built
+             // (`tessellation.rs`), through the device's tessellation stages where it enables
+--- a/crates/metal2vulkan-runtime/src/pipeline/graphics.rs
++++ b/crates/metal2vulkan-runtime/src/pipeline/graphics.rs
+@@ -165,6 +165,8 @@
+     pub(crate) cull_mode: metal2vulkan::vk::CullModeFlags,
+     pub(crate) front_face: metal2vulkan::vk::FrontFace,
+     pub(crate) depth_stencil: DepthStencilState,
++    /// IEEE-754 bit pairs for the static depth bounds, or disabled.
++    pub(crate) depth_bounds: Option<[u32; 2]>,
+     /// The triangle fill mode (`setTriangleFillMode:`) and the depth clip mode
+     /// (`setDepthClipMode:`, clamping when set), never dynamic.
+     pub(crate) polygon_mode: metal2vulkan::vk::PolygonMode,
+@@ -332,6 +334,7 @@
+     depth_test: bool,
+     depth_write: bool,
+     depth_compare: vk::CompareOp,
++    depth_bounds: Option<[f32; 2]>,
+     stencil_test: bool,
+     stencil: [vk::StencilOpState; 2],
+     blends: Vec<vk::PipelineColorBlendAttachmentState>,
+@@ -610,6 +613,7 @@
+                 .digest(&content.layout)
+                 .text(&stages(true))
+                 .text(&key.fixed.depth_stencil)
++                .text(&key.fixed.depth_bounds)
+                 .text(&multisample())
+                 .finish(),
+             Part::FragmentOutput => named
+@@ -812,7 +816,11 @@
+         if !self.sample_locations.is_empty() {
+             multisample = multisample.push_next(&mut sample_locations);
+         }
++        let bounds = self.depth_bounds.unwrap_or([0.0, 1.0]);
+         let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
++            .depth_bounds_test_enable(self.depth_bounds.is_some())
++            .min_depth_bounds(bounds[0])
++            .max_depth_bounds(bounds[1])
+             .depth_test_enable(self.depth_test)
+             .depth_write_enable(self.depth_write)
+             .depth_compare_op(self.depth_compare)
+@@ -1096,6 +1104,7 @@
+             depth_test: ds.depth_test_enable,
+             depth_write: ds.depth_write_enable,
+             depth_compare: ds.depth_compare_op.into(),
++            depth_bounds: key.fixed.depth_bounds.map(|bounds| bounds.map(f32::from_bits)),
+             stencil_test: ds.stencil_test_enable,
+             stencil: [face(ds.front), face(ds.back)],
+             blends,
+@@ -1372,6 +1381,7 @@
+             cull_mode,
+             front_face,
+             depth_stencil: depth_stencil_state(&descriptor),
++            depth_bounds: None,
+             polygon_mode: metal2vulkan::vk::PolygonMode::FILL,
+             depth_clamp: false,
+             viewports: 1,
+--- a/crates/metal2vulkan-runtime/src/render_state.rs
++++ b/crates/metal2vulkan-runtime/src/render_state.rs
+@@ -195,6 +195,7 @@
+     winding: Winding,
+     /// `None` is Metal's default state, the default descriptor's.
+     depth_stencil: Option<DepthStencilState>,
++    depth_bounds: Option<[u32; 2]>,
+     /// The front and back stencil references, saturated at 255.
+     stencil_reference: [u32; 2],
+     /// What Metal's depth bias, slope scale and clamp do to a triangle's depth.
+@@ -235,6 +236,7 @@
+             cull_mode: CullMode::None,
+             winding: Winding::Clockwise,
+             depth_stencil: None,
++            depth_bounds: None,
+             stencil_reference: [0, 0],
+             depth_bias: DepthBiasEffect::Factors {
+                 constant: 0.0,
+@@ -248,6 +250,29 @@
+             provoking_last: false,
+             provoking_third: false,
+         }
++    }
++
++    /// Metal disables the depth bounds test for the full normalized depth range.
++    pub(super) fn set_depth_bounds(
++        &mut self,
++        min: f32,
++        max: f32,
++        supported: bool,
++    ) -> Result<(), Error> {
++        if !(min >= 0.0 && min <= max && max <= 1.0) {
++            return Err(invalid("set_depth_bounds", Problem::UndefinedValue {
++                ty: "depth bounds",
++                raw: (u64::from(min.to_bits()) << 32) | u64::from(max.to_bits()),
++            }));
++        }
++        if min == 0.0 && max == 1.0 {
++            self.depth_bounds = None;
++        } else if supported {
++            self.depth_bounds = Some([min.to_bits(), max.to_bits()]);
++        } else {
++            return Err(Error::NotImplemented(RuntimeGap::Render));
++        }
++        Ok(())
+     }
+ 
+     /// `setViewports:count:` (one viewport for `setViewport:`), checked as the module says: a
+@@ -1115,6 +1140,7 @@
+                 Winding::CounterClockwise => metal2vulkan::vk::FrontFace::COUNTER_CLOCKWISE,
+             },
+             depth_stencil: self.vk_depth_stencil(),
++            depth_bounds: self.depth_bounds,
+             polygon_mode: metal2vulkan::metal::state::polygon_mode(self.fill_mode, profile)
+                 .map_err(device_error)?,
+             depth_clamp: metal2vulkan::metal::state::depth_clamp_enable(self.clip_mode, profile)
+--- a/crates/metal2vulkan-runtime/src/render/draw_shape.rs
++++ b/crates/metal2vulkan-runtime/src/render/draw_shape.rs
+@@ -460,6 +460,9 @@
+         let mut fixed = self
+             .state
+             .fixed(self.state.viewport_count(selects), profile)?;
++        if !self.layout.depth_stencil.as_ref().is_some_and(|target| target.depth.is_some()) {
++            fixed.depth_bounds = None;
++        }
+         if let Some(FailingDraw::Runs(failing) | FailingDraw::Fails(failing)) = failing {
+             fixed.depth_stencil = metal2vulkan::metal::state::depth_stencil_state(failing);
+             fixed.masks_color = true;
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -2532,6 +2532,11 @@
+ }
+ 
+ impl RenderLowering {
++    fn set_depth_bounds(&mut self, min: f32, max: f32) -> Result<(), Error> {
++        self.log(|_| RenderCall::DepthBounds(min, max));
++        self.state.set_depth_bounds(min, max, self.core.device().properties().depth_bounds)
++    }
++
+     fn next_parallel_child(&mut self) -> Result<(), Error> {
+         self.log(|_| RenderCall::NextParallelChild);
+         self.set_visibility_mode(VisibilityResultMode::Disabled, 0)?;
+@@ -9890,6 +9895,15 @@
+ }
+ 
+ impl RenderCommandEncoder {
++    /// `setDepthTestMinBound:maxBound:` on a device with Vulkan depth bounds.
++    pub fn set_depth_bounds(&mut self, min: f32, max: f32) -> Result<(), Error> {
++        if self.lowers_at_call() {
++            self.at_call(|lowering| lowering.set_depth_bounds(min, max))
++        } else {
++            self.defer(|_| RenderCall::DepthBounds(min, max))
++        }
++    }
++
+     /// Start another independent child of a parallel render pass. The render
+     /// pass, its attachments, and prior writes stay live across the boundary.
+     pub fn next_parallel_child(&mut self) -> Result<(), Error> {
+--- a/crates/metal2vulkan-runtime/src/render/replay.rs
++++ b/crates/metal2vulkan-runtime/src/render/replay.rs
+@@ -194,6 +194,7 @@
+     StencilReferenceValues(u32, u32),
+     DepthBias(f32, f32, f32),
+     DepthClipMode(DepthClipMode),
++    DepthBounds(f32, f32),
+     TriangleFillMode(TriangleFillMode),
+     BlendColor([f32; 4]),
+     TessellationFactorBuffer(Option<Buffer>, u64, u64),
+@@ -475,6 +476,7 @@
+             C::StencilReferenceValues(..) => "setStencilFrontReferenceValue:backReferenceValue:",
+             C::DepthBias(..) => "setDepthBias:slopeScale:clamp:",
+             C::DepthClipMode(_) => "setDepthClipMode:",
++            C::DepthBounds(..) => "setDepthTestMinBound:maxBound:",
+             C::TriangleFillMode(_) => "setTriangleFillMode:",
+             C::BlendColor(_) => "setBlendColorRed:green:blue:alpha:",
+             C::TessellationFactorBuffer(..) => "setTessellationFactorBuffer:offset:instanceStride:",
+@@ -864,6 +866,7 @@
+         }
+         C::DepthBias(bias, slope, clamp) => encoder.set_depth_bias(*bias, *slope, *clamp),
+         C::DepthClipMode(mode) => encoder.set_depth_clip_mode(*mode),
++        C::DepthBounds(min, max) => encoder.set_depth_bounds(*min, *max),
+         C::TriangleFillMode(mode) => encoder.set_triangle_fill_mode(*mode),
+         C::BlendColor([red, green, blue, alpha]) => {
+             encoder.set_blend_color(*red, *green, *blue, *alpha);
+--- a/crates/metal2vulkan-runtime/src/render/call_checks.rs
++++ b/crates/metal2vulkan-runtime/src/render/call_checks.rs
+@@ -305,6 +305,9 @@
+             }
+             C::DepthBias(bias, slope, clamp) => {
+                 self.state.set_depth_bias(*bias, *slope, *clamp).map(logged)
++            }
++            C::DepthBounds(min, max) => {
++                self.state.set_depth_bounds(*min, *max, device.properties().depth_bounds).map(logged)
+             }
+             C::DepthClipMode(mode) => {
+                 let profile = device.compile_device().profile();

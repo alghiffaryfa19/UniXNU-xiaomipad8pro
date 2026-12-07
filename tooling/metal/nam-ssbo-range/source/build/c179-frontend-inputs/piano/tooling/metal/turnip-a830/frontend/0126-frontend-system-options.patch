@@ -1,0 +1,49 @@
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -28,6 +28,9 @@
+ #include <functional>
+ #include <string>
+ #include "FamilyCallerPolicy.h"
++#include "NAMRuntimeOptions.h"
++extern "C" __attribute__((visibility("hidden"))) bool namFetchOnlyEnabled() { return namRuntimeOptions().fetchOnly; }
++extern "C" __attribute__((visibility("hidden"))) bool namGLAirPrefixEnabled() { return namRuntimeOptions().glAirPrefix; }
+ #include <unordered_map>
+ #include <unordered_set>
+ #include <vector>
+@@ -2435,7 +2438,7 @@
+ static NSData *nbGLConvert(NSData *ir, dispatch_data_t inputs, NSData *variant, NSUInteger stage, NSData **info) {
+  Dl_info image={};
+  if(!dladdr((void *)&nbGLConvert,&image) || !image.dli_fname)return nbGLRefuse(@"cannot locate the compiler beside NAM");
+- NSString *worker=[[@(image.dli_fname) stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"nam-gl-compiler"];
++ NSString *worker=[[[@(image.dli_fname) stringByResolvingSymlinksInPath] stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"nam-gl-compiler"];
+  int fd[2];
+  if(socketpair(AF_UNIX,SOCK_STREAM,0,fd))return nbGLRefuse(@"compiler socket unavailable");
+  int one=1;timeval limit={20,0};
+@@ -8983,8 +8986,7 @@
+ }
+ static BOOL (*gFamilyAnswer)(id,SEL,NSInteger);
+ static bool familyPolicyEnabled() {
+- static const bool enabled=[] {const char *v=getenv("NAM_FAMILY_POLICY");return !v || strcmp(v,"0")!=0;}();
+- return enabled;
++ return namRuntimeOptions().familyPolicy;
+ }
+ 
+ static FamilyImage callerImage(void *address) {
+@@ -9124,14 +9126,11 @@
+  Class cls=objc_allocateClassPair(base,"NativeBridgeMetalDevice",0);if(!cls)return nil;
+  unsigned count=0;Method *methods=class_copyMethodList([NBDeviceMethods class],&count);
+  // Leave final14's normal missing-method handling in place when the A/B switch is off.
+- const char *setting=getenv("NAM_DEVICE_LIBRARY_DESCRIPTOR");
+- id preference=setting?@(setting):[[NSUserDefaults standardUserDefaults] objectForKey:@"NAM_DEVICE_LIBRARY_DESCRIPTOR"];
+- const bool libraryDescriptors=!preference || [preference boolValue];
+- const char *glSwitch=getenv("NAM_GL_COREIR");
++ const auto &options=namRuntimeOptions();
+  for(unsigned i=0;i<count;i++) {
+   SEL selector=method_getName(methods[i]);
+-  if(glSwitch && !strcmp(glSwitch,"0") && selector==sel_registerName("newFunctionWithGLCoreIR:inputsDescription:functionType:"))continue;
+-  if(!libraryDescriptors && (selector==@selector(newLibraryWithDescriptor:error:) ||
++  if(!options.glCoreIR && selector==sel_registerName("newFunctionWithGLCoreIR:inputsDescription:functionType:"))continue;
++  if(!options.libraryDescriptor && (selector==@selector(newLibraryWithDescriptor:error:) ||
+      selector==@selector(newLibraryWithDescriptor:destinationBinaryArchive:error:) ||
+      selector==@selector(newLibraryWithDescriptor:completionHandler:)))continue;
+   class_addMethod(cls,selector,method_getImplementation(methods[i]),method_getTypeEncoding(methods[i]));

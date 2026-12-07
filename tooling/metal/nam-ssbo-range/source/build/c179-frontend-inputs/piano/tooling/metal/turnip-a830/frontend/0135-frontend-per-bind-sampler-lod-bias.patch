@@ -1,0 +1,71 @@
+--- NativeBridgeMetalFrontend.mm
++++ NativeBridgeMetalFrontend.mm
+@@ -3389,6 +3389,9 @@
+ @end
+ @implementation NBMeshRenderPipeline
+ @end
++// SPDX-License-Identifier: MIT
++// NativeMetal PR #5. A binding may also replace the sampler's LOD bias.
++extern "C" NmbSampler *nmb_sampler_new_with_lod_bias(NmbDevice *,const NmbSamplerDescriptor *,float);
+ @interface NBSampler : NBObject
+ @property(nonatomic) NmbSampler *handle;
+ @property(nonatomic) NmbSamplerDescriptor descriptor;   // what made it, for a binding that replaces its LOD clamps
+@@ -3402,14 +3405,14 @@
+ - (NSUInteger)pixelFormat {return MTLPixelFormatInvalid;}   // SPI: a sampler built from a plain descriptor names no format
+ // This sampler with its LOD clamps replaced (a binding's lodMinClamp:lodMaxClamp:, which GFXBench's Car Chase uses): made once per pair
+ // and kept, at most 64 pairs (a caller that varies them every draw starts over rather than growing without bound).
+-- (NBSampler *)withLodMin:(float)lodMin max:(float)lodMax {
+- if(lodMin==_descriptor.lod_min && lodMax==_descriptor.lod_max)return self;
+- NSString *key=[NSString stringWithFormat:@"%a %a",lodMin,lodMax];
++- (NBSampler *)withLodMin:(float)lodMin max:(float)lodMax bias:(float)bias {
++ if(lodMin==_descriptor.lod_min && lodMax==_descriptor.lod_max && bias==0)return self;
++ NSString *key=[NSString stringWithFormat:@"%a %a %a",lodMin,lodMax,bias];
+  @synchronized(self) {
+   if(!_clamped || _clamped.count>=64)_clamped=[NSMutableDictionary dictionary];
+   if(NBSampler *found=_clamped[key])return found;
+   NmbSamplerDescriptor d=_descriptor;d.lod_min=lodMin;d.lod_max=lodMax;
+-  NmbSampler *handle=nmb_sampler_new(gDevice,&d);
++  NmbSampler *handle=bias==0?nmb_sampler_new(gDevice,&d):nmb_sampler_new_with_lod_bias(gDevice,&d,bias);
+   if(!handle){NBLOG(@"native-metal: sampler with LOD clamps refused: %@",lastError());return nil;}
+   NBSampler *sampler=[NBSampler new];sampler.handle=handle;sampler.descriptor=d;_clamped[key]=sampler;
+   return sampler;
+@@ -4778,8 +4781,11 @@
+  ENCODE([self check:nmb_encoder_set_sampler(self->_handle,stage,sampler?[(NBSampler *)sampler handle]:nullptr,(uint32_t)index) what:"setSamplerState"]);
+ }
+ - (void)sampler:(id<MTLSamplerState>)sampler lodMin:(float)lodMin max:(float)lodMax index:(NSUInteger)index stage:(uint32_t)stage {
++ [self sampler:sampler lodMin:lodMin max:lodMax bias:0 index:index stage:stage];
++}
++- (void)sampler:(id<MTLSamplerState>)sampler lodMin:(float)lodMin max:(float)lodMax bias:(float)bias index:(NSUInteger)index stage:(uint32_t)stage {
+  if(sampler && ![(id)sampler isKindOfClass:[NBSampler class]]){[_commandBuffer refuse:@"foreign sampler"];return;}
+- NBSampler *clamped=sampler?[(NBSampler *)sampler withLodMin:lodMin max:lodMax]:nil;
++ NBSampler *clamped=sampler?[(NBSampler *)sampler withLodMin:lodMin max:lodMax bias:bias]:nil;
+  if(sampler && !clamped){[_commandBuffer refuse:@"sampler with LOD clamps refused"];return;}
+  [self sampler:(id<MTLSamplerState>)clamped index:index stage:stage];
+ }
+@@ -9403,7 +9409,26 @@
+  if(const char *e=getenv("NMB_CLIENT_XR10"))return atoi(e)==0;
+  return access("/private/var/ngpu/debug/no-client-xr10",F_OK)==0;
+ }
++static void vertexSamplerBias(NBRenderEncoder *encoder,SEL,id<MTLSamplerState> sampler,
++                              float lodMin,float lodMax,float bias,NSUInteger index) {
++ [encoder sampler:sampler lodMin:lodMin max:lodMax bias:bias index:index stage:1];
++}
++static void fragmentSamplerBias(NBRenderEncoder *encoder,SEL,id<MTLSamplerState> sampler,
++                                float lodMin,float lodMax,float bias,NSUInteger index) {
++ [encoder sampler:sampler lodMin:lodMin max:lodMax bias:bias index:index stage:2];
++}
++static void installSamplerBias() {
++ uint64_t supported=0;
++ if(!nmb_device_answer(gDevice,"namSamplerLodBias",0,&supported) || !supported)return;
++ Class cls=[NBRenderEncoder class];
++ class_addMethod(cls,sel_registerName("setVertexSamplerState:lodMinClamp:lodMaxClamp:lodBias:atIndex:"),
++                 (IMP)vertexSamplerBias,"v44@0:8@16f24f28f32Q36");
++ class_addMethod(cls,sel_registerName("setFragmentSamplerState:lodMinClamp:lodMaxClamp:lodBias:atIndex:"),
++                 (IMP)fragmentSamplerBias,"v44@0:8@16f24f28f32Q36");
++}
++
+ static void installAnswers(Class cls) {
++ installSamplerBias();
+  class_addMethod(cls,sel_registerName("droidvmFamilyBlockers:"),(IMP)familyBlockers,"@24@0:8q16");
+  uint32_t kind=0;
+  for(size_t i=0;const char *name=nmb_device_answer_selector(i,&kind);i++) {

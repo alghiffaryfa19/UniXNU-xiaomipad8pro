@@ -1,0 +1,969 @@
+diff --git a/crates/metal2vulkan-runtime/src/lib.rs b/crates/metal2vulkan-runtime/src/lib.rs
+--- a/crates/metal2vulkan-runtime/src/lib.rs
++++ b/crates/metal2vulkan-runtime/src/lib.rs
+@@ -114,6 +114,7 @@
+ mod gpu_execute;
+ mod gpu_pools;
+ mod gpu_time;
++mod counter_samples;
+ mod heap;
+ mod heap_sets;
+ mod host_aliases;
+@@ -291,6 +292,7 @@
+     FunctionHandle, FunctionTableProblem, VisibleFunctionTable, VisibleFunctionTableDescriptor,
+ };
+ pub use gpu_time::host_time;
++pub use counter_samples::{CounterSampleBuffer, MAX_TIMESTAMP_SAMPLES};
+ pub use heap::{Heap, HeapDescriptor, HeapProblem, HeapType, SizeAndAlign};
+ pub use host_bytes::HostBytes;
+ pub use host_memory::{Deallocator, HostMemory, ImportGate, ImportRequest, KeepAlive};
+diff --git a/crates/metal2vulkan-runtime/src/gpu_time.rs b/crates/metal2vulkan-runtime/src/gpu_time.rs
+--- a/crates/metal2vulkan-runtime/src/gpu_time.rs
++++ b/crates/metal2vulkan-runtime/src/gpu_time.rs
+@@ -146,10 +146,8 @@
+ //!      two command buffers of a queue overlap: one after another, as Metal's serial queue can
+ //!      run them. An encoder-less command buffer, which writes no timestamps on any device, is
+ //!      placed so too (a zero duration at its queue's latest end or its kernel end).
+-//!   4. **No counter samples.** The runtime samples no counters (`MTLCounterSampleBuffer`, the
+-//!      encoders' `sampleCountersInBuffer`, `MTLDevice::sampleTimestamps`:
+-//!      `RuntimeGap::CounterSampleBuffers`), so no sample can fall outside its command buffer's
+-//!      window or disagree with the host's clock.
++//!   4. Explicit counter samples use separate timestamp slots (`counter_samples.rs`). The
++//!      device can correlate that clock with the host through `sample_timestamps`.
+ //!
+ //!   How far they sit from Metal's: the start can be early by the time from the end of the
+ //!   submission to the GPU's start of the work, or late by the time the runtime took to see the
+@@ -532,6 +530,7 @@
+     /// docs).
+     host_reset: bool,
+     pools: Mutex<Pools>,
++    counter_pools: [Mutex<Pools>; 2],
+ }
+ 
+ /// A device's timestamp pools, made as its command buffers in flight need them, and the most it
+@@ -545,6 +544,7 @@
+     most: Option<usize>,
+     /// The queries of each slot: [`PREFIXED`] or [`PLAIN`].
+     per_slot: u32,
++    per_pool: u32,
+ }
+ 
+ impl Pools {
+@@ -555,7 +555,12 @@
+             at: 0,
+             most,
+             per_slot,
+-        }
++            per_pool: SLOTS,
++        }
++    }
++
++    fn counters(per_slot: u32) -> Pools {
++        Pools { per_pool: 256 / per_slot, ..Pools::new(None, per_slot) }
+     }
+ 
+     /// A free slot of a pool made, the one that gave the last slot asked first, else of a pool
+@@ -574,18 +579,18 @@
+         if self.most.is_some_and(|most| count >= most) {
+             return None;
+         }
+-        let Some(queries) = make(self.per_slot * SLOTS) else {
++        let Some(queries) = make(self.per_slot * self.per_pool) else {
+             self.most = Some(count);
+             return None;
+         };
+-        self.made.push(Pool::new(queries, SLOTS, self.per_slot));
++        self.made.push(Pool::new(queries, self.per_pool, self.per_slot));
+         self.at = count;
+         self.made.last()?.take()
+     }
+ 
+     /// The slots of the pools made.
+     pub(crate) fn slots(&self) -> usize {
+-        self.made.len() * SLOTS as usize
++        self.made.len() * self.per_pool as usize
+     }
+ 
+     /// The pools made.
+@@ -652,6 +657,10 @@
+     /// The timestamp pool it is of.
+     pub(crate) fn queries(&self) -> vk::QueryPool {
+         self.queries
++    }
++
++    pub(crate) fn width(&self) -> u32 {
++        self.per_slot
+     }
+ 
+     /// Its first query, the start a command buffer of barriers writes; the end is the next.
+@@ -702,6 +711,7 @@
+             latest: Mutex::new(None),
+             prefixed: prefixed && !scarce_pools,
+             host_reset,
++            counter_pools: [Mutex::new(Pools::counters(1)), Mutex::new(Pools::counters(32))],
+             pools: Mutex::new(match (scarce_pools, prefixed) {
+                 (true, _) => Pools::new(Some(1), PLAIN),
+                 (false, true) => Pools::new(None, PREFIXED),
+@@ -750,6 +760,23 @@
+         Some(slot)
+     }
+ 
++    /// A counter sample's lease, reset in its owning command buffer. Multiview
++    /// writes consecutive indices for the views of a subpass.
++    pub(crate) fn counter_slot(
++        &self,
++        device: &crate::device::functions::Vk,
++        multiview: bool,
++    ) -> Option<Slot> {
++        self.clock.as_ref()?;
++        lock(&self.counter_pools[usize::from(multiview)]).take(|count| {
++            let info = vk::QueryPoolCreateInfo::default()
++                .query_type(vk::QueryType::TIMESTAMP)
++                .query_count(count);
++            // SAFETY: the runtime device is live and the query count is nonzero.
++            unsafe { device.create_query_pool(&info, None) }.ok()
++        })
++    }
++
+     /// The slots of the timestamp pools the device made.
+     pub(crate) fn slots(&self) -> usize {
+         lock(&self.pools).slots()
+@@ -761,9 +788,11 @@
+     ///
+     /// `device` is the live device of this timing, and none of its command buffers is pending.
+     pub(crate) unsafe fn release(&self, device: &ash::Device) {
+-        for queries in lock(&self.pools).queries() {
+-            // SAFETY: the caller's.
+-            unsafe { release::object(device, queries) };
++        for pools in std::iter::once(&self.pools).chain(&self.counter_pools) {
++            for queries in lock(pools).queries() {
++                // SAFETY: the caller's.
++                unsafe { release::object(device, queries) };
++            }
+         }
+     }
+ 
+@@ -781,6 +810,16 @@
+     /// Why the device answers GPU times from the host; `None` where it does not.
+     pub(crate) fn host_clock_reason(&self) -> Option<FromHost> {
+         self.from_host
++    }
++
++    /// A fresh pair requested explicitly by a client.
++    pub(crate) fn sample_now(&self, counts: &Counters) -> Option<Reading> {
++        let clock = self.clock.as_ref()?;
++        clock.calibration?;
++        exit_guard::called(Call::GetCalibratedTimestamps);
++        let (reading, readings) = clock.pair()?;
++        counts.calibrated(readings, reading.deviation);
++        Some(reading)
+     }
+ 
+     /// The device's latest calibration reading, its pair and stated deviation, taken now when
+diff --git a/crates/metal2vulkan-runtime/src/counter_samples.rs b/crates/metal2vulkan-runtime/src/counter_samples.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/counter_samples.rs
+@@ -0,0 +1,333 @@
++//! The timestamp counter set. Each write leases its own query until GPU
++//! completion. The GPU publishes results into ordinary tracked buffer storage,
++//! so later resolves, queue synchronization, and repeated writes use Metal's
++//! normal resource ordering.
++
++use crate::blit::{TRANSFER, bytes_in, writes};
++use crate::device::functions::Vk;
++use crate::encoder::{EncoderCore, RecordedSegment, check_device};
++use crate::error::{Error, Problem, internal, invalid, vulkan};
++use crate::gpu_time::{Slot, host_nanos};
++use crate::tracker::Barrier;
++use crate::{Buffer, Device, ResourceOptions};
++use ash::vk;
++use std::ops::Range;
++
++/// Maximum sample count of one `MTLCounterSampleBuffer`.
++pub const MAX_TIMESTAMP_SAMPLES: u64 = 4096;
++const WORD: u64 = 8;
++const SAMPLE: &str = "sampleCountersInBuffer:atSampleIndex:withBarrier:";
++
++/// An `MTLCounterSampleBuffer` for the common timestamp counter set. Raw
++/// timestamp ticks share the clock returned by `Device::sample_timestamps`.
++#[derive(Clone)]
++pub struct CounterSampleBuffer(Buffer);
++
++impl Device {
++    /// `queryTimestampFrequency`, in GPU ticks per second, or zero when
++    /// the runtime's Vulkan queue cannot record timestamps.
++    pub fn timestamp_frequency(&self) -> u64 {
++        self.shared()
++            .timing
++            .clock()
++            .map_or(0, |clock| (1_000_000_000.0 / clock.period).round() as u64)
++    }
++
++    /// `sampleTimestamps:gpuTimestamp:`. Returns host uptime in nanoseconds
++    /// and a GPU timestamp in ticks. Without calibrated timestamps, bracket a
++    /// submitted timestamp with host clock readings.
++    pub fn sample_timestamps(&self) -> Result<(u64, u64), Error> {
++        let shared = self.shared();
++        if let Some(reading) = shared.timing.sample_now(&shared.counts) {
++            return Ok((reading.pair.host, reading.pair.ticks));
++        }
++        let samples = self.new_timestamp_samples(1)?;
++        let commands = self.new_command_queue()?.command_buffer()?;
++        let mut blit = commands.blit_command_encoder()?;
++        blit.sample_timestamp(&samples, 0, true)?;
++        blit.end_encoding()?;
++        let start = host_nanos();
++        commands.commit()?;
++        commands.wait_until_completed()?;
++        let end = host_nanos();
++        let mut ticks = 0;
++        // SAFETY: the command buffer has completed, and no other encoder uses
++        // this private-to-the-call sample buffer.
++        unsafe { samples.copy_to(0, std::slice::from_mut(&mut ticks))? };
++        if ticks == u64::MAX {
++            return Err(internal("the timestamp query produced no result"));
++        }
++        Ok((start + (end - start) / 2, ticks))
++    }
++
++    /// `newCounterSampleBufferWithDescriptor:error:` for timestamp samples.
++    /// Unwritten samples resolve to `MTLCounterErrorValue`.
++    pub fn new_timestamp_samples(&self, count: u64) -> Result<CounterSampleBuffer, Error> {
++        if self.timestamp_frequency() == 0 {
++            return Err(Error::NotImplemented(
++                crate::RuntimeGap::CounterSampleBuffers,
++            ));
++        }
++        if !(1..=MAX_TIMESTAMP_SAMPLES).contains(&count) {
++            return Err(invalid(
++                "newCounterSampleBufferWithDescriptor:error:",
++                Problem::BufferLength {
++                    length: count.saturating_mul(WORD),
++                },
++            ));
++        }
++        let buffer = self.own_buffer(count * WORD, ResourceOptions::shared())?;
++        let contents = buffer
++            .contents()
++            .ok_or_else(|| internal("counter buffer is not mapped"))?;
++        // SAFETY: only this thread owns the new mapped buffer.
++        unsafe {
++            contents
++                .as_ptr()
++                .write_bytes(0xff, buffer.length() as usize)
++        };
++        buffer.did_modify_range(0..buffer.length())?;
++        Ok(CounterSampleBuffer(buffer))
++    }
++}
++
++impl CounterSampleBuffer {
++    /// `resolveCounterRange:`. The caller must synchronize GPU writes and
++    /// ensure the requested source range will stay idle through this copy.
++    ///
++    /// # Safety
++    /// The caller must uphold that synchronization and supply an independent
++    /// destination slice.
++    pub unsafe fn copy_to(&self, start: u64, out: &mut [u64]) -> Result<(), Error> {
++        let range = self.bytes(start, out.len() as u64)?;
++        let contents = self
++            .0
++            .contents()
++            .ok_or_else(|| internal("counter buffer is not mapped"))?;
++        // SAFETY: validated range, and the caller guarantees synchronization
++        // and no overlap.
++        unsafe {
++            std::ptr::copy_nonoverlapping(
++                contents.as_ptr().add(range.start as usize),
++                out.as_mut_ptr().cast(),
++                std::mem::size_of_val(out),
++            );
++        }
++        Ok(())
++    }
++
++    /// `invalidateCounterRange:` for a timestamp heap. Its invalidated entries resolve to zero.
++    ///
++    /// # Safety
++    /// The caller must ensure no GPU or CPU operation accesses the range while it is cleared.
++    pub unsafe fn invalidate(&self, start: u64, count: u64) -> Result<(), Error> {
++        let range = self.bytes(start, count)?;
++        let contents = self
++            .0
++            .contents()
++            .ok_or_else(|| internal("counter buffer is not mapped"))?;
++        // SAFETY: checked range, with exclusive access guaranteed by the caller.
++        unsafe {
++            contents
++                .as_ptr()
++                .add(range.start as usize)
++                .write_bytes(0, (range.end - range.start) as usize);
++        }
++        self.0.did_modify_range(range)
++    }
++
++    pub(super) fn backing(&self) -> &Buffer {
++        &self.0
++    }
++
++    pub(super) fn bytes(&self, start: u64, count: u64) -> Result<Range<u64>, Error> {
++        bytes_in(
++            "resolveCounterRange:",
++            start.saturating_mul(WORD),
++            count.saturating_mul(WORD),
++            self.0.length(),
++        )
++    }
++
++    pub(super) fn check(&self, device: &Device, index: u64) -> Result<Range<u64>, Error> {
++        check_device(device, SAMPLE, self.0.device())?;
++        bytes_in(SAMPLE, index.saturating_mul(WORD), WORD, self.0.length())
++    }
++
++    pub(super) fn sample(
++        &self,
++        core: &EncoderCore,
++        index: u64,
++        multiview: bool,
++    ) -> Result<Sample, Error> {
++        let bytes = self.check(core.device(), index)?;
++        let shared = core.device().shared();
++        let slot = shared
++            .timing
++            .counter_slot(shared.vk(), multiview)
++            .ok_or_else(|| internal("the device could not allocate a timestamp query"))?;
++        Ok(Sample {
++            slot,
++            buffer: self.0.clone(),
++            bytes,
++        })
++    }
++
++    pub(super) fn record(
++        &self,
++        core: &mut EncoderCore,
++        index: u64,
++        barrier: bool,
++    ) -> Result<(), Error> {
++        let sample = self.sample(core, index, false)?;
++        sample.reset(core);
++        let write = sample.write_command(barrier);
++        core.command(vk::PipelineStageFlags2::NONE, &[], |raw, command| {
++            // SAFETY: the encoder owns the recording and the sample retains the query.
++            unsafe { write.record(raw, command) };
++        });
++        if needs_host_readback(core.device()) {
++            return publish(core, vec![sample]);
++        }
++        sample.copy(core);
++        Ok(())
++    }
++}
++
++/// The runtime's MoltenVK lane can report a timestamp correctly on the host
++/// while its in-stream query copy reads zero. Query results on that driver are
++/// therefore collected after the batch and recorded as a transfer update.
++fn needs_host_readback(device: &Device) -> bool {
++    device
++        .properties()
++        .description
++        .driver_facts()
++        .contains(&metal2vulkan::device::DriverFact::TimestampPoolsAreCounterSampleBuffers)
++}
++
++pub(super) fn publish(core: &mut EncoderCore, samples: Vec<Sample>) -> Result<(), Error> {
++    if !samples.is_empty() && needs_host_readback(core.device()) {
++        return core.defer(crate::deferred::Deferred::Timestamp(std::sync::Arc::new(
++            samples,
++        )));
++    }
++    for sample in samples {
++        sample.copy(core);
++    }
++    Ok(())
++}
++
++pub(super) fn read_back(
++    commands: &crate::CommandBuffer,
++    samples: &[Sample],
++) -> Result<RecordedSegment, Error> {
++    let mut core = EncoderCore::segment(commands, true)?;
++    for sample in samples {
++        let (buffer, offset) = sample.buffer.at(sample.bytes.start);
++        let mut value = [0u64];
++        let device = commands.device().shared().vk();
++        // SAFETY: this host step follows completion of the timestamp's batch.
++        // The retained lease keeps its query allocated until this step is done.
++        let result = unsafe {
++            device.get_query_pool_results(
++                sample.slot.queries(),
++                sample.slot.first(),
++                &mut value,
++                vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
++            )
++        };
++        crate::exit_guard::called(crate::exit_guard::Call::GetQueryPoolResults);
++        result.map_err(vulkan)?;
++        let value = value[0].to_le_bytes();
++        core.command(
++            TRANSFER,
++            &[writes(&sample.buffer, sample.bytes.clone())],
++            |raw, command| {
++                // SAFETY: the buffer is retained, the range is checked and aligned,
++                // and this is a transfer update in the segment's primary recording.
++                unsafe { raw.cmd_update_buffer(command, buffer, offset, &value) }
++            },
++        );
++        core.retain(sample.buffer.clone());
++    }
++    core.end_segment()
++}
++
++/// A write and its eventual copy. A render encoder resets the query before
++/// the pass and publishes the result after the pass ends.
++pub(super) struct Sample {
++    slot: Slot,
++    buffer: Buffer,
++    bytes: Range<u64>,
++}
++
++impl Sample {
++    pub(super) fn reset(&self, core: &mut EncoderCore) {
++        core.command(vk::PipelineStageFlags2::NONE, &[], |raw, command| {
++            // SAFETY: this records outside a render pass and the slot is
++            // exclusively held until the GPU is finished.
++            unsafe {
++                raw.cmd_reset_query_pool(
++                    command,
++                    self.slot.queries(),
++                    self.slot.first(),
++                    self.slot.width(),
++                );
++            }
++        });
++    }
++
++    pub(super) fn write_command(&self, barrier: bool) -> Write {
++        let stage = if barrier {
++            vk::PipelineStageFlags::BOTTOM_OF_PIPE
++        } else {
++            vk::PipelineStageFlags::TOP_OF_PIPE
++        };
++        Write {
++            pool: self.slot.queries(),
++            index: self.slot.first(),
++            stage,
++        }
++    }
++
++    pub(super) fn copy(self, core: &mut EncoderCore) {
++        let (buffer, offset) = self.buffer.at(self.bytes.start);
++        core.barrier(Barrier::everything());
++        core.command(
++            TRANSFER,
++            &[writes(&self.buffer, self.bytes.clone())],
++            |raw, command| {
++                // SAFETY: this records outside a render pass and the query and
++                // its aligned destination are both held until completion.
++                unsafe {
++                    raw.cmd_copy_query_pool_results(
++                        command,
++                        self.slot.queries(),
++                        self.slot.first(),
++                        1,
++                        buffer,
++                        offset,
++                        WORD,
++                        vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
++                    );
++                }
++            },
++        );
++        core.retain(self);
++    }
++}
++
++pub(super) struct Write {
++    pool: vk::QueryPool,
++    index: u32,
++    stage: vk::PipelineStageFlags,
++}
++
++impl Write {
++    /// The caller holds the query lease through completion and ordered its reset
++    /// outside any render pass.
++    pub(super) unsafe fn record(&self, raw: &Vk, command: vk::CommandBuffer) {
++        // SAFETY: the recording and the query lease are the caller's.
++        unsafe { raw.cmd_write_timestamp(command, self.stage, self.pool, self.index) };
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/deferred.rs b/crates/metal2vulkan-runtime/src/deferred.rs
+--- a/crates/metal2vulkan-runtime/src/deferred.rs
++++ b/crates/metal2vulkan-runtime/src/deferred.rs
+@@ -4,11 +4,12 @@
+ //! the device announces for the step. The command buffer handles every kind alike
+ //! (`command_buffer`).
+ 
++use super::Device;
++use super::command_buffer::CommandBuffer;
+ use super::command_buffer::rerun::LoopCheck;
+-use super::command_buffer::CommandBuffer;
+ use super::device::lock;
+ use super::encoder::RecordedSegment;
+-use super::error::{internal, Error};
++use super::error::{Error, internal};
+ use super::gpu_execute::{self, Rerecord};
+ use super::indirect_dispatch::ArgumentDispatch;
+ use super::indirect_execute::{self, Execute, Settled, Unforeseen};
+@@ -19,7 +20,6 @@
+ use super::shadow::GatedCopyIn;
+ use super::sparse::emulated::Scrub;
+ use super::tracker::Summary;
+-use super::Device;
+ use crate::pipeline::budget::Urgency;
+ use std::any::Any;
+ use std::sync::Arc;
+@@ -43,6 +43,8 @@
+     RenderPass(Arc<DeferredPass>),
+     /// A compute encoder's dispatch whose pipelines were being made (`pending_dispatch.rs`).
+     Pending(Arc<PendingDispatch>),
++    /// Resolve finished Vulkan timestamp queries on the host.
++    Timestamp(Arc<Vec<crate::counter_samples::Sample>>),
+     /// The check after a predicated loop's laying, which runs it again while the loop would run
+     /// on (`command_buffer/rerun.rs`): it records nothing, and its batch waits for it.
+     Loop(Arc<LoopCheck>),
+@@ -108,6 +110,7 @@
+             (Deferred::RenderPass(a), Deferred::RenderPass(b)) => Arc::ptr_eq(a, b),
+             (Deferred::Pending(a), Deferred::Pending(b)) => Arc::ptr_eq(a, b),
+             (Deferred::Loop(a), Deferred::Loop(b)) => Arc::ptr_eq(a, b),
++            (Deferred::Timestamp(a), Deferred::Timestamp(b)) => Arc::ptr_eq(a, b),
+             _ => false,
+         }
+     }
+@@ -125,7 +128,10 @@
+             | Deferred::Dispatch(_)
+             | Deferred::SparseScrub(_)
+             | Deferred::Loop(_) => true,
+-            Deferred::RenderPass(_) | Deferred::Pending(_) | Deferred::GatedCopyIn(_) => false,
++            Deferred::RenderPass(_)
++            | Deferred::Pending(_)
++            | Deferred::GatedCopyIn(_)
++            | Deferred::Timestamp(_) => false,
+         }
+     }
+ 
+@@ -142,7 +148,7 @@
+             Deferred::Execute(execute) => {
+                 execute.icb.gpu_written() || execute.indirect() || execute.predicated()
+             }
+-            Deferred::Dispatch(_) | Deferred::Loop(_) => true,
++            Deferred::Dispatch(_) | Deferred::Loop(_) | Deferred::Timestamp(_) => true,
+             Deferred::SparseScrub(_) | Deferred::GatedCopyIn(_) | Deferred::Pending(_) => false,
+             Deferred::RenderPass(pass) => pass.gpu_written(),
+         }
+@@ -228,13 +234,15 @@
+             Deferred::Dispatch(_) => Err(internal(
+                 "an indirect dispatch recorded before the work it waits for completed",
+             )),
+-            Deferred::SparseScrub(_) | Deferred::GatedCopyIn(_) => Ok(Prepared {
+-                recorded: None,
+-                for_good: false,
+-                inputs: StepInputs::None,
+-                retained: None,
+-                pipelines: false,
+-            }),
++            Deferred::SparseScrub(_) | Deferred::GatedCopyIn(_) | Deferred::Timestamp(_) => {
++                Ok(Prepared {
++                    recorded: None,
++                    for_good: false,
++                    inputs: StepInputs::None,
++                    retained: None,
++                    pipelines: false,
++                })
++            }
+             // Recorded now for good where every execution whose records the GPU may write runs
+             // on the GPU alone (`render/executions/gpu.rs`). Otherwise its step's draws compile
+             // what `commit` cannot foresee alone: it settles their variants and pipelines now
+@@ -344,6 +352,7 @@
+             Deferred::Dispatch(_)
+             | Deferred::SparseScrub(_)
+             | Deferred::GatedCopyIn(_)
++            | Deferred::Timestamp(_)
+             | Deferred::Pending(_)
+             | Deferred::Loop(_) => Ok(None),
+         }
+@@ -393,6 +402,9 @@
+             Deferred::RenderPass(pass) => pass.record(command_buffer, true),
+             Deferred::Pending(dispatch) => dispatch.record(command_buffer),
+             Deferred::Loop(check) => check.step(command_buffer),
++            Deferred::Timestamp(samples) => {
++                crate::counter_samples::read_back(command_buffer, samples)
++            }
+         }
+     }
+ 
+@@ -408,6 +420,7 @@
+             Deferred::Dispatch(_)
+             | Deferred::SparseScrub(_)
+             | Deferred::GatedCopyIn(_)
++            | Deferred::Timestamp(_)
+             | Deferred::Pending(_)
+             | Deferred::Loop(_) => false,
+         }
+@@ -424,6 +437,7 @@
+             Deferred::Dispatch(_)
+             | Deferred::SparseScrub(_)
+             | Deferred::GatedCopyIn(_)
++            | Deferred::Timestamp(_)
+             | Deferred::Pending(_)
+             | Deferred::Loop(_) => false,
+         }
+@@ -438,6 +452,7 @@
+             | Deferred::Dispatch(_)
+             | Deferred::SparseScrub(_)
+             | Deferred::GatedCopyIn(_)
++            | Deferred::Timestamp(_)
+             | Deferred::RenderPass(_)
+             | Deferred::Pending(_) => false,
+         }
+@@ -452,6 +467,7 @@
+             | Deferred::Dispatch(_)
+             | Deferred::SparseScrub(_)
+             | Deferred::GatedCopyIn(_)
++            | Deferred::Timestamp(_)
+             | Deferred::Loop(_) => false,
+         }
+     }
+@@ -474,6 +490,7 @@
+             | Deferred::Dispatch(_)
+             | Deferred::SparseScrub(_)
+             | Deferred::GatedCopyIn(_)
++            | Deferred::Timestamp(_)
+             | Deferred::Loop(_) => false,
+         }
+     }
+@@ -491,6 +508,7 @@
+             | Deferred::Dispatch(_)
+             | Deferred::SparseScrub(_)
+             | Deferred::GatedCopyIn(_)
++            | Deferred::Timestamp(_)
+             | Deferred::Loop(_) => false,
+         }
+     }
+@@ -508,6 +526,7 @@
+             | Deferred::Dispatch(_)
+             | Deferred::SparseScrub(_)
+             | Deferred::GatedCopyIn(_)
++            | Deferred::Timestamp(_)
+             | Deferred::Loop(_) => None,
+         }
+     }
+@@ -521,6 +540,7 @@
+             | Deferred::Dispatch(_)
+             | Deferred::SparseScrub(_)
+             | Deferred::GatedCopyIn(_)
++            | Deferred::Timestamp(_)
+             | Deferred::Loop(_) => {}
+         }
+     }
+@@ -535,6 +555,7 @@
+             | Deferred::Dispatch(_)
+             | Deferred::SparseScrub(_)
+             | Deferred::GatedCopyIn(_)
++            | Deferred::Timestamp(_)
+             | Deferred::Loop(_) => {}
+         }
+     }
+@@ -546,6 +567,7 @@
+             Deferred::Dispatch(dispatch) => dispatch.degrade(device),
+             Deferred::SparseScrub(_)
+             | Deferred::GatedCopyIn(_)
++            | Deferred::Timestamp(_)
+             | Deferred::Pending(_)
+             | Deferred::Loop(_) => {}
+             Deferred::RenderPass(pass) => pass.degrade(device),
+diff --git a/crates/metal2vulkan-runtime/src/encoder.rs b/crates/metal2vulkan-runtime/src/encoder.rs
+--- a/crates/metal2vulkan-runtime/src/encoder.rs
++++ b/crates/metal2vulkan-runtime/src/encoder.rs
+@@ -272,6 +272,7 @@
+     gathers: GatherRuns,
+     /// What the encoder's commands use; `end` hands it to the command buffer.
+     retained: Retained,
++    timestamps: Vec<crate::counter_samples::Sample>,
+     /// What its dispatches and draws executed; `end` hands it to the command buffer.
+     executions: Vec<Execution>,
+     /// Where the shadowed textures the encoder used stand.
+@@ -478,6 +479,7 @@
+             left_out: 0,
+             uses: EncoderUses::new(ordered),
+             retained: Retained::default(),
++            timestamps: Vec::new(),
+             executions: Vec::new(),
+             shadows: ShadowSync::carrying(carry),
+             keys: BTreeSet::new(),
+@@ -561,6 +563,7 @@
+             left_out: 0,
+             uses: EncoderUses::new(ordered),
+             retained: Retained::default(),
++            timestamps: Vec::new(),
+             executions: Vec::new(),
+             shadows: ShadowSync::default(),
+             keys: BTreeSet::new(),
+@@ -662,6 +665,15 @@
+     /// Refuse an object of `device` in Metal's `call` unless `device` is the encoder's.
+     pub(super) fn check_device(&self, call: &'static str, device: &Device) -> Result<(), Error> {
+         check_device(self.device(), call, device)
++    }
++
++    pub(super) fn keep_timestamp(&mut self, sample: crate::counter_samples::Sample) {
++        self.timestamps.push(sample);
++    }
++
++    pub(super) fn copy_timestamps(&mut self) -> Result<(), Error> {
++        let samples = std::mem::take(&mut self.timestamps);
++        crate::counter_samples::publish(self, samples)
+     }
+ 
+     /// Hold `object` until the command buffer completes: the encoder's commands use it.
+diff --git a/crates/metal2vulkan-runtime/src/compute.rs b/crates/metal2vulkan-runtime/src/compute.rs
+--- a/crates/metal2vulkan-runtime/src/compute.rs
++++ b/crates/metal2vulkan-runtime/src/compute.rs
+@@ -287,6 +287,19 @@
+ }
+ 
+ impl ComputeCommandEncoder {
++    /// `sampleCountersInBuffer:atSampleIndex:withBarrier:` for timestamp samples.
++    pub fn sample_timestamp(
++        &mut self,
++        buffer: &crate::CounterSampleBuffer,
++        index: u64,
++        barrier: bool,
++    ) -> Result<(), Error> {
++        self.logged(
++            |_| ComputeCall::Timestamp(buffer.clone(), index, barrier),
++            |this| buffer.record(&mut this.core, index, barrier),
++        )
++    }
++
+     /// Insert an ordered debug label at the current position.
+     pub fn debug_marker(&mut self, name: &std::ffi::CStr) -> Result<(), Error> {
+         self.logged(
+diff --git a/crates/metal2vulkan-runtime/src/blit.rs b/crates/metal2vulkan-runtime/src/blit.rs
+--- a/crates/metal2vulkan-runtime/src/blit.rs
++++ b/crates/metal2vulkan-runtime/src/blit.rs
+@@ -197,6 +197,34 @@
+ }
+ 
+ impl BlitCommandEncoder {
++    /// `sampleCountersInBuffer:atSampleIndex:withBarrier:` for timestamp samples.
++    pub fn sample_timestamp(
++        &mut self,
++        buffer: &crate::CounterSampleBuffer,
++        index: u64,
++        barrier: bool,
++    ) -> Result<(), Error> {
++        self.logged(
++            |_| BlitCall::Timestamp(buffer.clone(), index, barrier),
++            |this| buffer.record(&mut this.core, index, barrier),
++        )
++    }
++
++    /// `resolveCounters:inRange:destinationBuffer:destinationOffset:` for timestamps.
++    pub fn resolve_timestamps(
++        &mut self,
++        buffer: &crate::CounterSampleBuffer,
++        offset: u64,
++        count: u64,
++        destination: &Buffer,
++        destination_offset: u64,
++    ) -> Result<(), Error> {
++        let range = buffer.bytes(offset, count)?;
++        self.copy_from_buffer_to_buffer(
++            buffer.backing(), range.start, destination, destination_offset, range.end - range.start,
++        )
++    }
++
+     /// Insert an ordered debug label at the current position.
+     pub fn debug_marker(&mut self, name: &std::ffi::CStr) -> Result<(), Error> {
+         self.logged(
+diff --git a/crates/metal2vulkan-runtime/src/replay.rs b/crates/metal2vulkan-runtime/src/replay.rs
+--- a/crates/metal2vulkan-runtime/src/replay.rs
++++ b/crates/metal2vulkan-runtime/src/replay.rs
+@@ -599,6 +599,7 @@
+ 
+ /// One public call of a compute encoder, its arguments owned (the method of each variant's name).
+ pub(super) enum ComputeCall {
++    Timestamp(crate::CounterSampleBuffer, u64, bool),
+     DebugMarker(std::ffi::CString),
+     PipelineState(ComputePipelineState),
+     Buffer(Option<Buffer>, u64, u32),
+@@ -674,6 +675,7 @@
+ /// One public call of a blit encoder, its arguments owned (the method of each variant's name; a
+ /// color fill the device does not clear as the byte fill of the bytes it fills).
+ pub(super) enum BlitCall {
++    Timestamp(crate::CounterSampleBuffer, u64, bool),
+     DebugMarker(std::ffi::CString),
+     CopyBufferToBuffer(Buffer, u64, Buffer, u64, u64),
+     FillBuffer(Buffer, Range<u64>, u8),
+@@ -862,6 +864,7 @@
+ ) -> Result<(), Error> {
+     use ComputeCall as C;
+     match call {
++        C::Timestamp(buffer, index, barrier) => encoder.sample_timestamp(buffer, *index, *barrier),
+         C::DebugMarker(name) => encoder.debug_marker(name),
+         C::PipelineState(state) => encoder.set_compute_pipeline_state(state),
+         C::Buffer(buffer, offset, index) => encoder.set_buffer(buffer.as_ref(), *offset, *index),
+@@ -970,6 +973,7 @@
+ ) -> Result<(), Error> {
+     use BlitCall as B;
+     match call {
++        B::Timestamp(buffer, index, barrier) => encoder.sample_timestamp(buffer, *index, *barrier),
+         B::DebugMarker(name) => encoder.debug_marker(name),
+         B::CopyBufferToBuffer(source, source_offset, destination, destination_offset, size) => {
+             encoder.copy_from_buffer_to_buffer(
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -2557,6 +2557,40 @@
+         Ok(())
+     }
+ 
++    fn timestamp(
++        &mut self,
++        buffer: &crate::CounterSampleBuffer,
++        index: u64,
++        barrier: bool,
++    ) -> Result<(), Error> {
++        self.log(|_| RenderCall::Timestamp(buffer.clone(), index, barrier));
++        if self.dispatched {
++            self.instance_after_dispatch()?;
++        }
++        let sample = buffer.sample(&self.core, index, self.current.shape.view_mask != 0)?;
++        if matches!(self.inline, inline_first::Inline::Open { .. }) {
++            self.inline = inline_first::Inline::Never;
++        }
++        self.begin_current_draws()?;
++        sample.reset(&mut self.core);
++        let write = sample.write_command(barrier);
++        if let Some(kept) = &mut self.current.kept {
++            kept.timestamp(write);
++        } else {
++            let draws = if self.current.inline {
++                self.core.held_pass().expect("open inline pass")
++            } else {
++                self.current.draws
++            };
++            // SAFETY: this encoder owns the recording and the copy below keeps the query live.
++            unsafe { write.record(self.core.device().shared().vk(), draws) };
++        }
++        self.current.recorded = true;
++        self.current.rerecord = None;
++        self.core.keep_timestamp(sample);
++        Ok(())
++    }
++
+     fn debug_marker(&mut self, name: &std::ffi::CStr) -> Result<(), Error> {
+         self.log(|_| RenderCall::DebugMarker(name.to_owned()));
+         if matches!(self.inline, inline_first::Inline::Open { .. }) {
+@@ -5505,6 +5539,7 @@
+         if let Some(results) = results {
+             results.record(&mut core);
+         }
++        core.copy_timestamps()?;
+         // Metal drops the pass's stores into a sparse texture's unmapped tiles: each sparse
+         // texture it wrote is scrubbed after it (`sparse/emulated.rs`).
+         let written = layout
+@@ -9904,6 +9939,21 @@
+         }
+     }
+ 
++
++    /// `sampleCountersInBuffer:atSampleIndex:withBarrier:` for timestamp samples.
++    pub fn sample_timestamp(
++        &mut self,
++        buffer: &crate::CounterSampleBuffer,
++        index: u64,
++        barrier: bool,
++    ) -> Result<(), Error> {
++        if self.lowers_at_call() {
++            self.at_call(|lowering| lowering.timestamp(buffer, index, barrier))
++        } else {
++            self.defer(|_| RenderCall::Timestamp(buffer.clone(), index, barrier))
++        }
++    }
++
+     /// Start another independent child of a parallel render pass. The render
+     /// pass, its attachments, and prior writes stay live across the boundary.
+     pub fn next_parallel_child(&mut self) -> Result<(), Error> {
+diff --git a/crates/metal2vulkan-runtime/src/render/replay.rs b/crates/metal2vulkan-runtime/src/render/replay.rs
+--- a/crates/metal2vulkan-runtime/src/render/replay.rs
++++ b/crates/metal2vulkan-runtime/src/render/replay.rs
+@@ -160,6 +160,7 @@
+ /// One public call of a render encoder, its arguments owned (the method of each variant's name;
+ /// a per-stage method's with its [`Table`]).
+ pub(crate) enum RenderCall {
++    Timestamp(crate::CounterSampleBuffer, u64, bool),
+     DebugMarker(std::ffi::CString),
+     NextParallelChild,
+     PipelineState(Held),
+@@ -340,6 +341,7 @@
+             T::Tile => selectors[4],
+         };
+         match self {
++            C::Timestamp(..) => "sampleCountersInBuffer:atSampleIndex:withBarrier:",
+             C::DebugMarker(_) => "debugMarker",
+             C::NextParallelChild => "nextParallelChild",
+             C::PipelineState(_) => "setRenderPipelineState:",
+@@ -710,6 +712,7 @@
+     use RenderCall as C;
+     use Table as T;
+     match call {
++        C::Timestamp(buffer, index, barrier) => encoder.timestamp(buffer, *index, *barrier),
+         C::DebugMarker(name) => encoder.debug_marker(name),
+         C::NextParallelChild => encoder.next_parallel_child(),
+         C::PipelineState(state) => encoder.set_render_pipeline_state(log.render_state(*state)),
+diff --git a/crates/metal2vulkan-runtime/src/render/call_checks.rs b/crates/metal2vulkan-runtime/src/render/call_checks.rs
+--- a/crates/metal2vulkan-runtime/src/render/call_checks.rs
++++ b/crates/metal2vulkan-runtime/src/render/call_checks.rs
+@@ -158,6 +158,10 @@
+             return NOW;
+         }
+         match call {
++            C::Timestamp(buffer, index, _) => {
++                buffer.check(device, *index)?;
++                Ok(Checked::Logged)
++            }
+             C::DebugMarker(_) => Ok(Checked::Logged),
+             C::NextParallelChild => {
+                 for table in &mut self.tables {
+diff --git a/crates/metal2vulkan-runtime/src/render/inline_splits.rs b/crates/metal2vulkan-runtime/src/render/inline_splits.rs
+--- a/crates/metal2vulkan-runtime/src/render/inline_splits.rs
++++ b/crates/metal2vulkan-runtime/src/render/inline_splits.rs
+@@ -156,6 +156,7 @@
+ 
+ /// One of [`Kept`]'s commands.
+ enum KeptCommand {
++    Timestamp(crate::counter_samples::Write),
+     /// The next of its draws.
+     Draw,
+     /// A memory barrier between its draws over the render targets, of the view mask
+@@ -173,6 +174,10 @@
+ }
+ 
+ impl Kept {
++    pub(super) fn timestamp(&mut self, write: crate::counter_samples::Write) {
++        self.room.commands.push(KeptCommand::Timestamp(write));
++    }
++
+     /// Keep a draw's `recording`, of its made `pipeline`: over the room an earlier instance's
+     /// recording left where there is one.
+     pub(super) fn draw(&mut self, recording: &Recording, pipeline: vk::Pipeline) {
+@@ -582,6 +587,7 @@
+         let mut draws = kept.room.recordings[..kept.draws].iter();
+         for command in &kept.room.commands {
+             match command {
++                KeptCommand::Timestamp(write) => write.record(raw, held),
+                 KeptCommand::Draw => {
+                     let Some((owned, pipeline)) = draws.next() else {
+                         break;

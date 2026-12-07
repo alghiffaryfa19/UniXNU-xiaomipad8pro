@@ -1,0 +1,20 @@
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -4091,6 +4091,7 @@
+ extern "C" bool nmb_render_set_scissors(NmbEncoder *,const uint64_t *,size_t);
+ extern "C" bool nmb_render_set_store(NmbEncoder *,uint32_t,uint64_t,bool);
+ extern "C" bool nmb_render_set_depth_clip(NmbEncoder *,uint64_t);
++extern "C" bool nmb_render_set_depth_bounds(NmbEncoder *,float,float);
+ static constexpr uint32_t kDepthStore=8,kStencilStore=9;
+ @interface NBRenderEncoder : NBEncoder
+ @property(nonatomic) uint64_t passKey;   // colour 0 format | load << 16 | surface << 18 | big << 19
+@@ -4291,6 +4292,9 @@
+  if(gDrawStats)[self noteState:kDSOther key:UINT32_MAX object:nullptr value:0];ENCODE([self check:nmb_render_set_depth_bias(self.handle,bias,slope,clamp) what:"setDepthBias"]);
+ }
+ - (void)setLineWidth:(float)width {ENCODE([self check:nmb_render_set_line_width(self.handle,width) what:"setLineWidth"]);}
++- (void)setDepthTestMinBound:(float)minimum maxBound:(float)maximum {
++ ENCODE([self check:nmb_render_set_depth_bounds(self.handle,minimum,maximum) what:"setDepthTestMinBound:maxBound:"]);
++}
+ - (void)setDepthClipMode:(MTLDepthClipMode)mode {
+  ENCODE([self check:nmb_render_set_depth_clip(self.handle,mode) what:"setDepthClipMode"]);
+ }

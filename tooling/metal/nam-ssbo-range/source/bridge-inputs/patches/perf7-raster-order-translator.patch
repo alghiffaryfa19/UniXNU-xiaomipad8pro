@@ -1,0 +1,567 @@
+--- a/crates/metal2vulkan/src/device/policy.rs
++++ b/crates/metal2vulkan/src/device/policy.rs
+@@ -140,7 +140,7 @@
+     }
+ }
+ 
+-/// Individually selectable shader lowering experiments.
++/// Individually selectable shader and graphics pipeline optimizations.
+ #[non_exhaustive]
+ #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+ #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+@@ -151,6 +151,9 @@
+     pub fast_divide: bool,
+     /// Share the image dimensions used for pixel-coordinate sampling.
+     pub pixel_sampler: bool,
++    /// Order color attachment access only for pipelines that fetch through input attachments.
++    #[cfg_attr(feature = "serde", serde(default))]
++    pub raster_order_fetch_only: bool,
+ }
+ 
+ impl ShaderPerf {
+@@ -158,12 +161,14 @@
+         barrier_scope: false,
+         fast_divide: false,
+         pixel_sampler: false,
++        raster_order_fetch_only: false,
+     };
+ 
+     pub(crate) fn bits(self) -> u8 {
+         u8::from(self.barrier_scope)
+             | (u8::from(self.fast_divide) << 1)
+             | (u8::from(self.pixel_sampler) << 2)
++            | (u8::from(self.raster_order_fetch_only) << 3)
+     }
+ }
+ 
+--- a/crates/metal2vulkan/src/tests/fast_paths.rs
++++ b/crates/metal2vulkan/src/tests/fast_paths.rs
+@@ -78,6 +78,7 @@
+                 barrier_scope: _,
+                 fast_divide: _,
+                 pixel_sampler: _,
++                raster_order_fetch_only: _,
+             },
+     } = p;
+     vec![
+@@ -99,6 +100,7 @@
+         barrier_scope: true,
+         fast_divide: true,
+         pixel_sampler: true,
++        raster_order_fetch_only: true,
+     };
+     let exact = policy.exact_answers().shader_perf;
+     assert_eq!(
+--- a/crates/metal2vulkan/tests/api_signatures.tsv
++++ b/crates/metal2vulkan/tests/api_signatures.tsv
+@@ -3879,6 +3879,7 @@
+ field	metal2vulkan::device::ShaderPerf.barrier_scope	pub barrier_scope: bool
+ field	metal2vulkan::device::ShaderPerf.fast_divide	pub fast_divide: bool
+ field	metal2vulkan::device::ShaderPerf.pixel_sampler	pub pixel_sampler: bool
++field	metal2vulkan::device::ShaderPerf.raster_order_fetch_only	pub raster_order_fetch_only: bool
+ field	metal2vulkan::device::SimdSupport.fragment	pub fragment: StageSimd
+ field	metal2vulkan::device::SimdSupport.kernel	pub kernel: StageSimd
+ field	metal2vulkan::device::SimdSupport.vertex	pub vertex: StageSimd
+--- a/crates/metal2vulkan-runtime/src/pipeline/graphics.rs
++++ b/crates/metal2vulkan-runtime/src/pipeline/graphics.rs
+@@ -620,7 +620,7 @@
+                 .text(&(
+                     &graphics.color_attachments,
+                     key.fixed.masks_color,
+-                    key.pass.fetch_inputs,
++                    !self.blend_flags.is_empty(),
+                     graphics.logic_op,
+                 ))
+                 .text(&multisample())
+@@ -865,6 +865,34 @@
+             },
+         })
+     }
++}
++
++/// The subpass enables ordered access, and each pipeline chooses whether to use it.
++fn raster_order_flags(
++    fetch_inputs: bool,
++    fetches: bool,
++    fetch_only: bool,
++) -> Result<vk::PipelineColorBlendStateCreateFlags, Error> {
++    if fetches && !fetch_inputs {
++        return Err(internal(
++            "a pipeline fetching in rasterization order outside a pass that does",
++        ));
++    }
++    Ok(if fetch_inputs && (fetches || !fetch_only) {
++        vk::PipelineColorBlendStateCreateFlags::RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXT
++    } else {
++        vk::PipelineColorBlendStateCreateFlags::empty()
++    })
++}
++
++#[test]
++fn ordered_color_blend_flags_follow_the_pipeline_in_a_fetch_inputs_pass() {
++    let ordered = vk::PipelineColorBlendStateCreateFlags::RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXT;
++    assert!(raster_order_flags(true, false, true).unwrap().is_empty());
++    assert!(raster_order_flags(true, true, true).unwrap() == ordered);
++    assert!(raster_order_flags(true, false, false).unwrap() == ordered);
++    assert!(raster_order_flags(false, false, false).unwrap().is_empty());
++    assert!(raster_order_flags(false, true, true).is_err());
+ }
+ 
+ /// The write mask and blend state of each element of the color blend state of a pipeline of
+@@ -1045,20 +1073,15 @@
+                     }
+                 })
+                 .collect();
+-        // In a pass whose draws fetch through input attachments every pipeline orders its color
+-        // attachment accesses by rasterization (`framebuffer_fetch.rs`), so a fetch reads what an
+-        // earlier fragment of any pipeline wrote.
+-        if graphics.rasterization_order_attachment_access && !key.pass.fetch_inputs {
+-            return Err(internal(
+-                "a pipeline fetching in rasterization order outside a pass that does",
+-            ));
+-        }
+-        let blend_flags = match key.pass.fetch_inputs {
+-            true => {
+-                vk::PipelineColorBlendStateCreateFlags::RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXT
+-            }
+-            false => vk::PipelineColorBlendStateCreateFlags::empty(),
+-        };
++        let blend_flags = raster_order_flags(
++            key.pass.fetch_inputs,
++            graphics.rasterization_order_attachment_access,
++            self.device
++                .compile_device()
++                .policy()
++                .shader_perf
++                .raster_order_fetch_only,
++        )?;
+         Ok(GraphicsContent {
+             dynamic,
+             bindings,
+--- a/crates/metal2vulkan-runtime/src/framebuffer_fetch.rs
++++ b/crates/metal2vulkan-runtime/src/framebuffer_fetch.rs
+@@ -19,10 +19,9 @@
+ //! (`image_plan.rs`; a caller's image made without that usage is not, `texture/wrapped.rs`, and
+ //! a pass that fetches it renders it into a scratch image that has it, `attachment_stand_in.rs`),
+ //! every pass's draws' subpass reads each color attachment as the input attachment of its index
+-//! with rasterization-order access (`render_target.rs`), and every
+-//! graphics pipeline made for such a subpass orders its color attachment accesses so
+-//! (`pipeline/graphics.rs`): a fetch then reads what each earlier fragment of the pixel wrote,
+-//! whichever pipeline drew it. Every attachment rests in `GENERAL`, the layout an attachment
++//! with rasterization-order access (`render_target.rs`). The fetch-only policy orders pipelines
++//! that fetch (`pipeline/graphics.rs`) and inserts a dependency before a fetch that follows
++//! unordered color writes in the same instance. Every attachment rests in `GENERAL`, the layout an attachment
+ //! read as both needs.
+ //!
+ //! The storage form ([`through_storage`]): a draw's fetched attachments are storage images it
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -1033,6 +1033,51 @@
+     }
+ }
+ 
++/// Whether a later input-attachment fetch needs a by-region dependency. An execution's
++/// commands can change up to replay, so its last run supplies the answer then.
++#[derive(Clone, Copy, Default, PartialEq, Eq)]
++enum ColorWrites {
++    #[default]
++    Clean,
++    Unordered,
++    AfterExecution,
++}
++
++impl ColorWrites {
++    /// The writes a fetching draw must synchronize, retaining earlier writes across nonwriters.
++    fn before_draw(&mut self, fetches: bool, writes: bool) -> Self {
++        if fetches {
++            std::mem::take(self)
++        } else {
++            if writes {
++                *self = Self::Unordered;
++            }
++            Self::Clean
++        }
++    }
++}
++
++#[test]
++fn color_fetch_barriers_follow_transitions() {
++    let mut state = ColorWrites::Clean;
++    let sequence = [
++        (false, true),
++        (false, true),
++        (false, false),
++        (true, false),
++        (true, false),
++        (false, true),
++        (false, true),
++        (true, false),
++    ];
++    let barriers = sequence
++        .map(|(fetches, writes)| state.before_draw(fetches, writes) == ColorWrites::Unordered);
++    assert_eq!(
++        barriers,
++        [false, false, false, true, false, false, false, true]
++    );
++}
++
+ /// One render pass instance of an encoder's pass (the module docs).
+ struct Instance {
+     /// The secondary command buffer its draws record into, against `compatible`. Null for a
+@@ -1059,6 +1104,7 @@
+     /// barrier: a draw that reaches any of it records after a barrier from them
+     /// (`InterlockedStorage`).
+     interlocked_writes: InterlockedStorage,
++    unordered_colors: ColorWrites,
+     /// The memory the draws recorded into `draws` read as their indirect arguments: a draw that
+     /// writes any of it records after a barrier from those reads
+     /// (`render_target::after_indirect_reads`).
+@@ -1950,6 +1996,7 @@
+                 shader_tests: false,
+                 imageblock: false,
+                 interlocked_writes: InterlockedStorage::NONE,
++                unordered_colors: ColorWrites::Clean,
+                 indirect_reads: IndirectReads::new(),
+                 geometry_writes: GeometryWrites::new(),
+                 tile_memory: false,
+@@ -6236,6 +6283,7 @@
+             shader_tests,
+             imageblock: false,
+             interlocked_writes: InterlockedStorage::NONE,
++            unordered_colors: ColorWrites::Clean,
+             indirect_reads: IndirectReads::new(),
+             geometry_writes: GeometryWrites::new(),
+             tile_memory: false,
+@@ -6351,6 +6399,7 @@
+             shader_tests: false,
+             imageblock: false,
+             interlocked_writes: InterlockedStorage::NONE,
++            unordered_colors: ColorWrites::Clean,
+             indirect_reads: IndirectReads::new(),
+             geometry_writes: GeometryWrites::new(),
+             tile_memory: false,
+@@ -6509,6 +6558,7 @@
+         // The barrier records in the instance: its draws record again no more.
+         self.current.rerecord = None;
+         self.current.barriers = true;
++        self.current.unordered_colors = ColorWrites::Clean;
+         self.driver_restarts = true;
+         let view_mask = self.current.shape.view_mask;
+         // An instance recorded inline after a split keeps it with its draws
+@@ -8501,6 +8551,27 @@
+             Next::Current => &self.current,
+             Next::New { instance, .. } => &**instance,
+         };
++        let fetch_only = instance.shape.fetch_inputs
++            && device
++                .compile_device()
++                .policy()
++                .shader_perf
++                .raster_order_fetch_only;
++        let fetches_color = fetch_only && graphics.rasterization_order_attachment_access;
++        let writes_unordered_color = fetch_only
++            && !fetches_color
++            && !graphics.rasterizer_discard
++            && !fixed.masks_color
++            && failing != Some(FailingDraw::Untouched)
++            && !unsized_points
++            && graphics
++                .color_attachments
++                .iter()
++                .enumerate()
++                .any(|(location, color)| {
++                    color.is_some_and(|a| !a.write_mask.is_empty())
++                        && instance.shape.references(location as u32)
++                });
+         // The class's list topology where the pipeline makes the topology dynamic.
+         let (keyed_topology, keyed_restart) =
+             super::pipeline::keyed_assembly(topology, primitive_restart, &graphics.dynamic_states);
+@@ -9359,6 +9430,27 @@
+             }
+             // A draw whose pipeline is being made records the barrier first in its own
+             // secondary (`render/pending.rs`).
++            let mut fetch_barrier = None;
++            match self.current.unordered_colors.before_draw(fetches_color, writes_unordered_color) {
++                ColorWrites::Clean => {}
++                ColorWrites::AfterExecution => {
++                    // Replay places the dependency at its tail if the last run left a writer.
++                    self.executions.last_mut().expect("preceding execution").fetch_follows = true;
++                }
++                ColorWrites::Unordered => {
++                    let mask = self.current.shape.view_mask;
++                    if pending.is_some() {
++                        fetch_barrier = Some(mask);
++                    } else if let Some(kept) = &mut self.current.kept {
++                        kept.barrier(mask);
++                    } else {
++                        // SAFETY: this encoder owns the recording inside the compatible pass.
++                        unsafe {
++                            render_target::between_draws(device.shared().vk(), self.current.draws, mask);
++                        }
++                    }
++                }
++            }
+             // A draw that reaches interlocked storage an earlier draw of the instance wrote, the
+             // imageblock's, a color's or the depth's stand-in, records after the barrier
+             // (`InterlockedStorage`).
+@@ -9608,6 +9700,7 @@
+                     draw: self.draw_calls,
+                     variant: variant.key().clone(),
+                     specialization: variant.constants(specialization),
++                    fetch_barrier,
+                     storage_barrier,
+                     indirect_barrier,
+                     geometry_barrier,
+--- a/crates/metal2vulkan-runtime/src/render/executions.rs
++++ b/crates/metal2vulkan-runtime/src/render/executions.rs
+@@ -278,7 +278,7 @@
+ use super::RenderCall;
+ use super::RenderCommandEncoder;
+ use super::{
+-    index_size, Assembly, Before, DrawBuffers, DrawingState, IndexedDraw, Instance,
++    index_size, Assembly, Before, ColorWrites, DrawBuffers, DrawingState, IndexedDraw, Instance,
+     InterlockedStorage, Next, PatchDraw, PendingDraw, Piece, PrivateForm, RenderLowering,
+     RenderStateKind, PASS_DRAW_STAGES,
+ };
+@@ -661,7 +661,12 @@
+         let mut state = (*self.state).clone();
+         state.set_provoking_last(false);
+         state.set_provoking_third(false);
++        let unordered_colors = std::mem::replace(
++            &mut self.current.unordered_colors,
++            ColorWrites::AfterExecution,
++        );
+         let snapshot = Snapshot {
++            unordered_colors,
+             layout: self.layout.clone(),
+             state,
+             vertex: if inherited {
+@@ -748,6 +753,7 @@
+         }
+         self.core.retain(icb.clone());
+         self.executions.push(RenderExecution {
++            fetch_follows: false,
+             icb: icb.clone(),
+             range,
+             pipeline,
+@@ -939,6 +945,8 @@
+ 
+ /// An execution of render commands, left to record with its pass ([`DeferredPass`]).
+ pub(crate) struct RenderExecution {
++    /// A later encoder fetch sees the colors as this execution leaves them.
++    pub(super) fetch_follows: bool,
+     icb: IndirectCommandBuffer,
+     /// The commands it runs: a range inside the buffer's size, or one read from a buffer.
+     range: ExecutionRange,
+@@ -970,6 +978,7 @@
+ /// The encoder's state an execution's draws take: as the call found it, its tables only where
+ /// the buffer inherits them, and the instance it was encoded in.
+ struct Snapshot {
++    unordered_colors: ColorWrites,
+     layout: PassLayout,
+     state: EncoderState,
+     vertex: ArgumentTable,
+@@ -1088,6 +1097,8 @@
+ /// commands ran as several on, with the backings of its memoryless attachments in their place
+ /// (`backed`).
+ struct Rendered {
++    /// Unordered color writes still visible to the next piece of this instance.
++    unordered_colors: ColorWrites,
+     layout: PassLayout,
+     bare: Option<PassLayout>,
+     backed: Vec<Backing>,
+@@ -2029,6 +2040,13 @@
+ }
+ 
+ impl RenderExecution {
++    fn colors_before_replay(&self, rendered: &Rendered) -> ColorWrites {
++        match self.snapshot.unordered_colors {
++            ColorWrites::AfterExecution => rendered.unordered_colors,
++            known => known,
++        }
++    }
++
+     /// Whether the commands may reach the pass's tile threadgroup memory: the encoder set an
+     /// argument of it at the call (`render/tile_memory.rs`).
+     pub(super) fn reaches_tile_memory(&self) -> bool {
+@@ -2124,6 +2142,7 @@
+             (storage, layout, residency),
+             forms,
+         );
++        encoder.current.unordered_colors = self.colors_before_replay(rendered);
+         // A draw can only use a late shadow for reading. The ordinary draw coverage check
+         // still refuses any write through it, or a shadow that has no copy planned.
+         encoder.gathering().add(late_reads, &[]);
+@@ -2322,6 +2341,7 @@
+         // begun against a pass compatible with it: a pass of one subpass ignores its resolves.
+         let ending = PassShape::of(pass)?;
+         let mut runs = Vec::with_capacity(earlier.len() + 1);
++        let tail_colors = current.unordered_colors;
+         for run in earlier.into_iter().chain([current]) {
+             let other =
+                 (*run.shape != snapshot.shape || run.views != ViewSetup::default()).then(|| {
+@@ -2360,6 +2380,18 @@
+                 before: run.before,
+             });
+         }
++        let last = runs.last().expect("an execution has a current run");
++        rendered.unordered_colors = if last.takes_more() {
++            tail_colors
++        } else {
++            ColorWrites::Clean // the next piece starts a new render pass instance
++        };
++        if self.fetch_follows && rendered.unordered_colors == ColorWrites::Unordered {
++            // SAFETY: this execution owns the still-recording last secondary. Its shape and
++            // view mask match the instance, and this dependency precedes the following fetch.
++            unsafe { render_target::between_draws(raw, last.draws, snapshot.shape.view_mask) };
++            rendered.unordered_colors = ColorWrites::Clean;
++        }
+         for run in &runs {
+             // SAFETY: only this recording records the secondary command buffers.
+             unsafe { core.command_buffer().end_raw(run.draws) }.map_err(vulkan)?;
+@@ -2407,6 +2439,7 @@
+                 imageblock: true,
+                 // So may they have written the instance's interlocked colors.
+                 interlocked_writes: InterlockedStorage::ALL,
++                unordered_colors: ColorWrites::Clean,
+                 // And read as their indirect arguments what the commands' draws may write.
+                 indirect_reads: snapshot.indirect_reads.clone(),
+                 // And wrote before their fragments what the commands' fragments may touch.
+@@ -3106,6 +3139,7 @@
+         // The pass's layout as its instances render it: its memoryless attachments backed from
+         // the first execution whose commands run as several on.
+         let mut rendered = Rendered {
++            unordered_colors: ColorWrites::Clean,
+             layout: self.layout.clone(),
+             bare: self.bare.clone(),
+             backed: Vec::new(),
+--- a/crates/metal2vulkan-runtime/src/render/executions/gpu.rs
++++ b/crates/metal2vulkan-runtime/src/render/executions/gpu.rs
+@@ -696,6 +696,7 @@
+             (storage, layout, residency),
+             forms,
+         );
++        encoder.current.unordered_colors = self.colors_before_replay(rendered);
+         encoder.gathering().add(late_reads, &[]);
+         // The first draw reads its arguments where the preprocess (or the last merge pass)
+         // wrote them.
+--- a/crates/metal2vulkan-runtime/src/render/pending.rs
++++ b/crates/metal2vulkan-runtime/src/render/pending.rs
+@@ -100,6 +100,8 @@
+     pub(super) draw: usize,
+     pub(super) variant: VariantKey,
+     pub(super) specialization: Vec<(SpecKey, u64)>,
++    /// The dependency on unordered color writes before this fetching draw.
++    pub(super) fetch_barrier: Option<u32>,
+     /// The view mask of the storage barrier it records first
+     /// (`render_target::between_storage_draws`), where it has one.
+     pub(super) storage_barrier: Option<u32>,
+@@ -197,6 +199,9 @@
+         // the encoder's draws count in, with none active in this secondary before it. Without its
+         // pipeline it records them around no draw.
+         unsafe {
++            if let Some(view_mask) = self.fetch_barrier {
++                render_target::between_draws(raw, cb, view_mask);
++            }
+             if let Some(view_mask) = self.storage_barrier {
+                 render_target::between_storage_draws(raw, cb, view_mask);
+             }
+--- a/crates/metal2vulkan-validation/src/runtime_lane.rs
++++ b/crates/metal2vulkan-validation/src/runtime_lane.rs
+@@ -1202,6 +1202,11 @@
+ /// switch enables ([`LaneChecks`]).
+ pub fn validated_options(messages: &Messages, cache: &Path) -> DeviceOptions {
+     let mut options = crate::candidate::runtime_case::validated_options(messages, cache);
++    // Run the device lanes with the same pre-open policy as the NAM bridge when requested.
++    #[cfg(test)]
++    if let Some(value) = std::env::var_os("NAM_PERF7_RASTER_ORDER_FETCH_ONLY") {
++        options.policy.shader_perf.raster_order_fetch_only = value != "0";
++    }
+     LaneChecks::switched().apply(&mut options);
+     options
+ }
+--- a/crates/metal2vulkan-validation/src/runtime_lane/framebuffer_fetch.rs
++++ b/crates/metal2vulkan-validation/src/runtime_lane/framebuffer_fetch.rs
+@@ -1968,6 +1968,82 @@
+     lane.device
+         .new_render_pipeline_state(&descriptor, &PipelineOptions::default())
+         .unwrap()
++}
++
++/// Two runs of unordered additive draws separated by a fetch. Every draw contributes to
++/// the final float, including the consecutive fetch across the end of the ICB.
++#[test]
++fn unordered_writes_then_fetch_match_the_ordered_image() {
++    let mut control = None;
++    let mut control_profile = None;
++    for fetch_only in [false, true] {
++        let (messages, _cache, lane) = super::resolves::lane_with(|options| {
++            options.policy.shader_perf.raster_order_fetch_only = fetch_only;
++        });
++        if !through_inputs(&lane) {
++            return;
++        }
++        let profile = lane.device.compile_device().profile_fingerprint();
++        if let Some(off) = control_profile {
++            assert_ne!(off, profile);
++        }
++        control_profile = Some(profile);
++        let vertices = &lane.library;
++        let pf = PixelFormat::R32Float;
++        let mut desc = blended_descriptor(vertices, &[pf]);
++        desc.support_indirect_command_buffers = true;
++        desc.color_attachments[0]
++            .as_mut()
++            .unwrap()
++            .destination_rgb_blend_factor = BlendFactor::One;
++        let add = lane
++            .device
++            .new_render_pipeline_state(&desc, &PipelineOptions::default())
++            .unwrap();
++        let fetch = library(&lane, "fragment_fetch");
++        let halve = indirect_pipeline(&lane, vertices, (&fetch, "fetch_scalar"), pf);
++        let sequence = [&add, &add, &add, &halve, &add, &add, &halve, &halve];
++        let target = lane.texture(pf, ONE, TextureUsage::RENDER_TARGET);
++        let descriptor = pass(
++            &[(
++                &target,
++                ClearColor::new(0.0, 0.0, 0.0, 0.0),
++                StoreAction::Store,
++            )],
++            None,
++        );
++        let mut images = Vec::new();
++        for path in 0..4 {
++            match path {
++                0 => steps(&lane, &descriptor, &sequence),
++                1 => execute_between(&lane, &descriptor, (&[], &sequence, &[])),
++                2 => execute_between(
++                    &lane,
++                    &descriptor,
++                    (&sequence[..2], &sequence[2..6], &sequence[6..]),
++                ),
++                _ => execute_between(
++                    &lane,
++                    &descriptor,
++                    (&sequence[..3], &sequence[3..7], &sequence[7..]),
++                ),
++            }
++            .unwrap();
++            let image = lane.read(&target, (0, 0), 4, BlitOption::None);
++            assert_eq!(
++                image,
++                0.875f32.to_le_bytes().repeat(TEXELS),
++                "fetch-only {fetch_only}, path {path}"
++            );
++            images.push(image);
++        }
++        if let Some(expected) = &control {
++            assert_eq!(&images, expected);
++        }
++        control = Some(images);
++        drop((target, add, fetch, halve));
++        quiet(lane, &messages);
++    }
+ }
+ 
+ /// Commands of an indirect command buffer that fetch the color attachment draw as the encoder's

@@ -74,10 +74,16 @@ _kc = json.loads(KC_PROOF.read_text())
 KC_SHA = _kc["sha256"] if VARIANT == "daily" else R5_KC
 KC_COMMIT = _kc["a830_commit"] if VARIANT == "daily" else R5_KC_COMMIT
 OLD_NAM = "cc2791d80c5ec1ccb408b3fde8d0fb2deaea8d11"   # final18-sd2, round 5's NAM
-NAMS = {
-    "a0274dcf1730886048942c9fa9a2fd8efdbcb414": ("nam-r6c-f1", Path("<local path>") / PAD / "userland-r6c-f1"),
-    "bac0381fcd47d3657cc78990afb715f531e99aac": ("nam-ssbo-range", Path("<local path>") / PAD / "userland-ssbo-range"),
+# A NAM kit directory holds trust-cache.tsv (the rows repack.py checks) and root/<tablet path> (the binaries). The ssbo-range
+# kit is staged from the v0.2.0-dp2 release assets by tooling/metal/fetch-dp2-gpu-assets.sh (checked against the GPU_ASSETS
+# rows of tooling/w49-ultimate-r5u9d/release.py); a relative R5U_NAM_KIT is taken from the repository root. The predecessor
+# kit (nam-r6c-f1) has no public staging: R5U_NAM_KIT_PREVIOUS must name its directory.
+REPO = Path(__file__).resolve().parents[2]
+NAM_KITS = {
+    "a0274dcf1730886048942c9fa9a2fd8efdbcb414": ("nam-r6c-f1", Path(os.environ.get("R5U_NAM_KIT_PREVIOUS", "out/nam-r6c-f1/kit"))),
+    "bac0381fcd47d3657cc78990afb715f531e99aac": ("nam-ssbo-range", Path(os.environ.get("R5U_NAM_KIT", "out/nam-ssbo-range/kit"))),
 }
+NAMS = {cdhash: (name, REPO / path) for cdhash, (name, path) in NAM_KITS.items()}
 NEW_NAM = os.environ.get("R5U5_NAM", "bac0381fcd47d3657cc78990afb715f531e99aac")
 NAM_COMMIT, NAM_KIT = NAMS[NEW_NAM]
 # r5u's additive trust set beyond round 5 (a0274dcf, final20-sd2 9193c6ed, four Piano Monitor CDHashes) stays trusted,
@@ -99,9 +105,13 @@ EXTRA_TRUST = {row[2] for row in OSKS.values()} - {OSK_CDHASH}
 # of code); requalified on pad1. t22 b54a3215 stays trusted (additive). The earlier local rebuild 761031f4 is NOT shipped.
 TURNIP_DEST = "/private/var/ngpu/app-library/Frameworks/NativeAdrenoMetal.bundle/Contents/MacOS/libvulkan_freedreno.dylib"
 TURNIP_FILE = W / "turnip/repro/libvulkan_freedreno.dylib"
+if not TURNIP_FILE.is_file():   # a clean checkout: the release asset the fetch script staged in the ssbo-range kit
+    TURNIP_FILE = NAMS["bac0381fcd47d3657cc78990afb715f531e99aac"][1] / "root" / TURNIP_DEST[1:]
 TURNIP_SHA = "8a49a71d514ef88d8c118b482e5ac092a39489e592858fee63cb31e614ceccd8"
 TURNIP_CDHASH = "de15736cefb76879f858627b2bcaefe77336ba85"
 TURNIP_OLD_CDHASH = "b54a32150b3653d5e2eeed590c955873effd9811"
+# The three v0.2.0-dp2 release assets (SHA-256, CDHash) live in tooling/w49-ultimate-r5u9d/release.py (GPU_ASSETS); the
+# NAM and the GL compiler of this release are the same binaries.
 NAM_DEST = "/private/var/ngpu/app-library/Frameworks/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal"
 STAGE_INSTALLER = "/private/var/piano/userland/install.sh"
 OLD_STAGE_INSTALLER = "4c3c1dbab8aa80b124c8fb947ce9f2fe9a6e0875a951fe6089dc84cc2ef29553"   # round 5 stage installer

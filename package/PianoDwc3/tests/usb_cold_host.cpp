@@ -18,7 +18,7 @@
 //            in the device role; then the gadget (Dwc3Gadget.h) replays the takeover to RUN_STOP on the same model. C6's own order
 //            is flagged (the check would have caught it).
 //   the arguments' parsing, the voted set point, the link watch's schedule, the reasons' text.
-//   c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined -I.. usb_cold_host.cpp -o /tmp/usb_cold_host && /tmp/usb_cold_host [v]
+//   c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined -I.. usb_cold_host.cpp ../UsbIdentity.cpp -o /tmp/usb_cold_host && /tmp/usb_cold_host [v]
 #include "UsbCold.h"
 #include "Dwc3Gadget.h"
 #include <cstdarg>

@@ -1,0 +1,232 @@
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -2183,6 +2183,16 @@
+ // ---- libraries, functions, states ----
+ // An argument encoder over the runtime's, or nil with the reason logged (defined with NBArgumentEncoder).
+ static id<MTLArgumentEncoder> argumentEncoder(NmbArgumentEncoder *handle,const char *what);
++// Keep compilation concurrency bounded. The handler runs on a separate queue so a
++// callback can submit another compilation and wait for it.
++static void compileAsync(dispatch_block_t work) {
++ static dispatch_queue_t queue=dispatch_queue_create("org.unixnu.native-metal.compile",
++     dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,QOS_CLASS_USER_INITIATED,0));
++ dispatch_async(queue,work);
++}
++static void completeCompilation(dispatch_block_t handler) {
++ dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),handler);
++}
+ @interface NBLibrary : NBObject
+ @property(nonatomic) NmbLibrary *handle;
+ @property(nonatomic,strong) id storage;          // what keeps the metallib's bytes mapped: its functions' bitcode, for stitching
+@@ -2688,8 +2698,13 @@
+  function.constantsText=text;function.library=self;function.constantValues=snapshot;if(error)*error=nil;return (id<MTLFunction>)function;
+ }
+ - (void)newFunctionWithName:(NSString *)name constantValues:(MTLFunctionConstantValues *)values completionHandler:(void (^)(id<MTLFunction>,NSError *))handler {
+- NSError *error=nil;id<MTLFunction> function=[self newFunctionWithName:name constantValues:values error:&error];
+- handler(function,error);
++ if(!handler)return;
++ NSString *functionName=[name copy];
++ MTLFunctionConstantValues *constants=[values copy];
++ compileAsync(^{
++  NSError *error=nil;id<MTLFunction> function=[self newFunctionWithName:functionName constantValues:constants error:&error];
++  completeCompilation(^{handler(function,error);});
++ });
+ }
+ - (MTLLibraryType)type {return MTLLibraryTypeExecutable;}
+ // The descriptor's name and constants; its specialized name only labels Metal's function and its options ask for compile-time work the
+@@ -2709,8 +2724,13 @@
+ }
+ // RenderBox sends the asynchronous form too: without it the selector was answered as a no-op and the handler never ran.
+ - (void)newFunctionWithDescriptor:(MTLFunctionDescriptor *)d completionHandler:(void (^)(id<MTLFunction>,NSError *))handler {
+- NSError *error=nil;id<MTLFunction> function=[self newFunctionWithDescriptor:d error:&error];
+- if(handler)handler(function,error);
++ if(!handler)return;
++ MTLFunctionDescriptor *descriptor=[d copy];
++ descriptor.constantValues=[d.constantValues copy];
++ compileAsync(^{
++  NSError *error=nil;id<MTLFunction> function=[self newFunctionWithDescriptor:descriptor error:&error];
++  completeCompilation(^{handler(function,error);});
++ });
+ }
+ - (NSArray<NSString *> *)functionNames {
+  NSMutableArray *names=[NSMutableArray array];
+@@ -2841,11 +2861,9 @@
+ @implementation NBRenderPipeline
+ - (void)dealloc {nmb_render_pipeline_release(_handle);}
+ - (MTLResourceID)gpuResourceID {MTLResourceID id_;id_._impl=nmb_render_pipeline_resource_id(_handle);return id_;}
+-// The threadgroup size a tile dispatch of this pipeline could use: the device's limit (no tile shaders are offered).
+-- (NSUInteger)maxTotalThreadsPerThreadgroup {
+- uint64_t s[3]={};if(!nmb_device_max_threads_per_threadgroup(gDevice,s))return 0;
+- return s[0];
+-}
++// These states have vertex and fragment stages. Tile pipeline creation is unavailable.
++- (NSUInteger)maxTotalThreadsPerThreadgroup {return 0;}
++- (BOOL)threadgroupSizeMatchesTileSize {return NO;}
+ @end
+ @interface NBSampler : NBObject
+ @property(nonatomic) NmbSampler *handle;
+@@ -5413,10 +5431,7 @@
+ - (NSUInteger)bufferAlignment {return reflectionValue(_json[@"buffer"],@"alignment");}
+ - (NSUInteger)bufferDataSize {return reflectionValue(_json[@"buffer"],@"size");}
+ - (MTLDataType)bufferDataType {return (MTLDataType)reflectionValue(_json[@"buffer"],@"dataType");}
+-- (MTLStructType *)bufferStructType {
+- if(!_madeStruct)_madeStruct=reflectionStruct(_json[@"buffer"][@"struct"]);
+- return _madeStruct;
+-}
++- (MTLStructType *)bufferStructType {return _madeStruct;}
+ - (MTLPointerType *)bufferPointerType {return (MTLPointerType *)reflectionPointer(_json[@"buffer"][@"pointer"]);}
+ - (NSUInteger)threadgroupMemoryAlignment {return reflectionValue(_json[@"threadgroup"],@"alignment");}
+ - (NSUInteger)threadgroupMemoryDataSize {return reflectionValue(_json[@"threadgroup"],@"size");}
+@@ -5425,13 +5440,40 @@
+ - (BOOL)isDepthTexture {return [_json[@"texture"][@"depth"] boolValue];}
+ - (NSUInteger)arrayLength {return _json[@"texture"]?reflectionValue(_json[@"texture"],@"arrayLength"):1;}
+ - (NSString *)description {return [NSString stringWithFormat:@"<NBArgument %@ type %lu index %lu>",self.name,(unsigned long)self.type,(unsigned long)self.index];}
++@end
++// A modern binding conforms to its own resource protocol. The legacy MTLArgument
++// base remains usable by callers of the deprecated reflection accessors.
++@interface NBReflectedBuffer : NBArgument
++@end
++@implementation NBReflectedBuffer
++@end
++@interface NBReflectedTexture : NBArgument
++@end
++@implementation NBReflectedTexture
++@end
++@interface NBReflectedThreadgroup : NBArgument
+ @end
++@implementation NBReflectedThreadgroup
++@end
++static Class reflectedBindingClass(MTLBindingType type) {
++ switch(type) {
++  case MTLBindingTypeBuffer:return [NBReflectedBuffer class];
++  case MTLBindingTypeTexture:return [NBReflectedTexture class];
++  case MTLBindingTypeThreadgroupMemory:return [NBReflectedThreadgroup class];
++  default:return [NBArgument class];
++ }
++}
++static NSArray *legacyArguments(NSArray *bindings) {
++ NSMutableArray *arguments=[NSMutableArray array];
++ for(NBArgument *binding in bindings)if(binding.isArgument)[arguments addObject:binding];
++ return arguments;
++}
+ @interface NBRenderPipelineReflection : MTLRenderPipelineReflection
+ @property(nonatomic,strong) NSArray *vertexList,*fragmentList;
+ @end
+ @implementation NBRenderPipelineReflection
+-- (NSArray *)vertexArguments {return _vertexList;}
+-- (NSArray *)fragmentArguments {return _fragmentList;}
++- (NSArray *)vertexArguments {return legacyArguments(_vertexList);}
++- (NSArray *)fragmentArguments {return legacyArguments(_fragmentList);}
+ - (NSArray *)tileArguments {return @[];}
+ - (NSArray *)vertexBindings {return _vertexList;}
+ - (NSArray *)fragmentBindings {return _fragmentList;}
+@@ -5443,7 +5485,7 @@
+ @property(nonatomic,strong) NSArray *argumentList;
+ @end
+ @implementation NBComputePipelineReflection
+-- (NSArray *)arguments {return _argumentList;}
++- (NSArray *)arguments {return legacyArguments(_argumentList);}
+ - (NSArray *)bindings {return _argumentList;}
+ @end
+ // The runtime's JSON as objects (nil, with the reason logged, for a refusal).
+@@ -5458,11 +5500,17 @@
+ }
+ static NSArray *reflectionArguments(NSArray *bindings) {
+  NSMutableArray *arguments=[NSMutableArray array];
+- for(NSDictionary *b in bindings)if([b isKindOfClass:[NSDictionary class]]){NBArgument *argument=[NBArgument new];argument.json=b;[arguments addObject:argument];}
++ for(NSDictionary *b in bindings)if([b isKindOfClass:[NSDictionary class]]) {
++  Class cls=reflectedBindingClass((MTLBindingType)reflectionValue(b,@"type"));
++  NBArgument *argument=[cls new];
++  argument.json=b;
++  argument.madeStruct=reflectionStruct(b[@"buffer"][@"struct"]);
++  [arguments addObject:argument];
++ }
+  return arguments;
+ }
+ // Metal answers a reflection where the options ask for argument or buffer type information.
+-static bool wantsReflection(MTLPipelineOption options) {return options&(MTLPipelineOptionArgumentInfo|MTLPipelineOptionBufferTypeInfo);}
++static bool wantsReflection(MTLPipelineOption options) {return options&(MTLPipelineOptionBindingInfo|MTLPipelineOptionBufferTypeInfo);}
+ static id renderReflection(const NmbRenderPipelineDescriptor *p) {
+  NSDictionary *json=reflectionJSON(nmb_render_pipeline_reflection(p),"render pipeline");
+  if(!json)return nil;
+@@ -6598,9 +6646,13 @@
+ }
+ - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)d options:(MTLPipelineOption)options
+                             completionHandler:(MTLNewComputePipelineStateWithReflectionCompletionHandler)handler {
+- NSError *error=nil;MTLComputePipelineReflection *reflection=nil;
+- id<MTLComputePipelineState> state=[(id<MTLDevice>)self newComputePipelineStateWithDescriptor:d options:options reflection:&reflection error:&error];
+- handler(state,reflection,error);
++ if(!handler)return;
++ MTLComputePipelineDescriptor *descriptor=[d copy];
++ compileAsync(^{
++  NSError *error=nil;MTLComputePipelineReflection *reflection=nil;
++  id<MTLComputePipelineState> state=[(id<MTLDevice>)self newComputePipelineStateWithDescriptor:descriptor options:options reflection:&reflection error:&error];
++  completeCompilation(^{handler(state,reflection,error);});
++ });
+ }
+ - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d error:(NSError **)error {
+  return [(id<MTLDevice>)self newRenderPipelineStateWithDescriptor:d options:MTLPipelineOptionNone reflection:nil error:error];
+@@ -6659,27 +6711,41 @@
+  if(dumpDescribes())state.dumpInfo=renderDumpInfo(d);
+  return (id<MTLRenderPipelineState>)state;
+ }
+-// The asynchronous forms make the pipeline on the caller's thread and call the handler before returning, as the library's
+-// newFunctionWithName:constantValues:completionHandler: does (RenderBox's pipeline loader, Core Image's bilateral solver).
+ - (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d completionHandler:(MTLNewRenderPipelineStateCompletionHandler)handler {
+- NSError *error=nil;id<MTLRenderPipelineState> state=[(id<MTLDevice>)self newRenderPipelineStateWithDescriptor:d error:&error];
+- handler(state,error);
++ if(!handler)return;
++ MTLRenderPipelineDescriptor *descriptor=[d copy];
++ compileAsync(^{
++  NSError *error=nil;
++  id<MTLRenderPipelineState> state=[(id<MTLDevice>)self newRenderPipelineStateWithDescriptor:descriptor error:&error];
++  completeCompilation(^{handler(state,error);});
++ });
+ }
+ - (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d options:(MTLPipelineOption)options
+                            completionHandler:(MTLNewRenderPipelineStateWithReflectionCompletionHandler)handler {
+- NSError *error=nil;MTLRenderPipelineReflection *reflection=nil;
+- id<MTLRenderPipelineState> state=[(id<MTLDevice>)self newRenderPipelineStateWithDescriptor:d options:options reflection:&reflection error:&error];
+- handler(state,reflection,error);
++ if(!handler)return;
++ MTLRenderPipelineDescriptor *descriptor=[d copy];
++ compileAsync(^{
++  NSError *error=nil;MTLRenderPipelineReflection *reflection=nil;
++  id<MTLRenderPipelineState> state=[(id<MTLDevice>)self newRenderPipelineStateWithDescriptor:descriptor options:options reflection:&reflection error:&error];
++  completeCompilation(^{handler(state,reflection,error);});
++ });
+ }
+ - (void)newComputePipelineStateWithFunction:(id<MTLFunction>)function completionHandler:(MTLNewComputePipelineStateCompletionHandler)handler {
+- NSError *error=nil;id<MTLComputePipelineState> state=[(id<MTLDevice>)self newComputePipelineStateWithFunction:function error:&error];
+- handler(state,error);
++ if(!handler)return;
++ compileAsync(^{
++  NSError *error=nil;
++  id<MTLComputePipelineState> state=[(id<MTLDevice>)self newComputePipelineStateWithFunction:function error:&error];
++  completeCompilation(^{handler(state,error);});
++ });
+ }
+ - (void)newComputePipelineStateWithFunction:(id<MTLFunction>)function options:(MTLPipelineOption)options
+                           completionHandler:(MTLNewComputePipelineStateWithReflectionCompletionHandler)handler {
+- NSError *error=nil;MTLComputePipelineReflection *reflection=nil;
+- id<MTLComputePipelineState> state=[(id<MTLDevice>)self newComputePipelineStateWithFunction:function options:options reflection:&reflection error:&error];
+- handler(state,reflection,error);
++ if(!handler)return;
++ compileAsync(^{
++  NSError *error=nil;MTLComputePipelineReflection *reflection=nil;
++  id<MTLComputePipelineState> state=[(id<MTLDevice>)self newComputePipelineStateWithFunction:function options:options reflection:&reflection error:&error];
++  completeCompilation(^{handler(state,reflection,error);});
++ });
+ }
+ // SPI: a precompiled pipeline library (RenderBox.framework/default.pipelinelib) holds Apple GPU binaries. None is opened; the caller logs the
+ // error and builds its pipelines from the shader library instead (RB::Device::render_pipeline_state).
+@@ -7018,7 +7084,9 @@
+    {"NBDepthStencil","MTLDepthStencilState"},{"NBEvent","MTLEvent"},{"NBSharedEvent","MTLSharedEvent"},{"NBFence","MTLFence"},
+    {"NBQueue","MTLCommandQueue"},{"NBCommandBuffer","MTLCommandBuffer"},{"NBEncoder","MTLCommandEncoder"},
+    {"NBComputeEncoder","MTLComputeCommandEncoder"},{"NBRenderEncoder","MTLRenderCommandEncoder"},{"NBBlitEncoder","MTLBlitCommandEncoder"},
+-   {"NBHeap","MTLHeap"},{"NBBinaryArchive","MTLBinaryArchive"},{"NBArgumentEncoder","MTLArgumentEncoder"}};
++   {"NBHeap","MTLHeap"},{"NBBinaryArchive","MTLBinaryArchive"},{"NBArgumentEncoder","MTLArgumentEncoder"},
++   {"NBArgument","MTLBinding"},{"NBReflectedBuffer","MTLBufferBinding"},
++   {"NBReflectedTexture","MTLTextureBinding"},{"NBReflectedThreadgroup","MTLThreadgroupBinding"}};
+   for(const auto &c:conformances){Class k=objc_getClass(c[0]);Protocol *pr=objc_getProtocol(c[1]);if(k&&pr)class_addProtocol(k,pr);}}
+  objc_registerClassPair(cls);
+  gDeviceObject=[cls new];

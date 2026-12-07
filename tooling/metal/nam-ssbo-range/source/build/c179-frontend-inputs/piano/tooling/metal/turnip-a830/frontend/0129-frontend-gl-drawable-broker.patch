@@ -1,0 +1,324 @@
+--- frontend.mm
++++ frontend.mm
+@@ -7716,8 +7716,182 @@
+                                                                       NSPointerFunctionsObjectPointerPersonality
+                                                         valueOptions:NSPointerFunctionsWeakMemory capacity:0];
+     return cache;
++}
++
++// SPDX-License-Identifier: MIT
++// Adapted from UniXNU/NativeMetal NMV2GLDrawable, b83570b5 and ea665bea.
++#include "GLDrawableBroker.h"
++
++static bool nbGLDrawableBrokerEnabled() {
++    static const bool enabled = [] {
++        if (const char *setting = std::getenv("NAM_GL_DRAWABLE_BROKER")) return strcmp(setting, "0") != 0;
++        id setting = CFBridgingRelease(CFPreferencesCopyValue(CFSTR("NAM_GL_DRAWABLE_BROKER"),
++            kCFPreferencesAnyApplication, kCFPreferencesAnyUser, kCFPreferencesAnyHost));
++        if (setting && CFGetTypeID((__bridge CFTypeRef)setting) == CFBooleanGetTypeID())
++            return (bool)CFBooleanGetValue((__bridge CFBooleanRef)setting);
++        return true;
++    }();
++    return enabled;
++}
++
++// The kernel keeps one pair per task and SID. Rendering and helper contexts
++// must see the same slots and share their registration until the last detach.
++__attribute__((visibility("hidden")))
++@interface NBGLBrokerSurface : NSObject {
++@public
++    uint32_t sid, users, surfaceWidth, surfaceHeight;
++    uint64_t generation, mode;
++    io_connect_t connection;
++    IOSurface *slots[2];
++}
++- (IOReturn)bindMode:(uint64_t)windowMode fixedSource:(bool)fixed width:(uint32_t)width height:(uint32_t)height;
++- (IOReturn)closeBroker;
++@end
++
++static NSMutableDictionary<NSNumber *, NBGLBrokerSurface *> *nbGLBrokerSurfaces() {
++    static NSMutableDictionary<NSNumber *, NBGLBrokerSurface *> *surfaces = [NSMutableDictionary new];
++    return surfaces;
++}
++
++static NBGLBrokerSurface *nbGLBrokerAcquire(uint32_t sid) {
++    auto cache = nbGLBrokerSurfaces();
++    NSNumber *key = @(sid);
++    @synchronized (cache) {
++        NBGLBrokerSurface *surface = [cache objectForKey:key];
++        if (!surface) {
++            surface = [NBGLBrokerSurface new];
++            if (!surface) return nil;
++            surface->sid = sid;
++            cache[key] = surface;
++        }
++        ++surface->users;
++        return surface;
++    }
++}
++
++static IOReturn nbGLBrokerRelease(NBGLBrokerSurface *surface) {
++    if (!surface) return kIOReturnSuccess;
++    auto cache = nbGLBrokerSurfaces();
++    @synchronized (cache) {
++        if (--surface->users) return kIOReturnSuccess;
++        IOReturn status = [surface closeBroker];
++        [cache removeObjectForKey:@(surface->sid)];
++        return status;
++    }
++}
++
++@implementation NBGLBrokerSurface
++- (IOReturn)closeBroker {
++    IOReturn status = kIOReturnSuccess;
++    if (generation) {
++        const uint64_t input[] = {sid, generation};
++        status = IOConnectCallScalarMethod(connection, kNBGLBrokerUnregister, input, 2, nullptr, nullptr);
++        if (logToStderr())
++            fprintf(stderr, "GL broker selector=22 sid=%u status=0x%08x token=%llu\n",
++                    sid, (unsigned)status, (unsigned long long)generation);
++    }
++    // Close also drops registrations if unregister failed or its token was lost.
++    if (connection) {
++        const IOReturn closed = IOServiceClose(connection);
++        if (status == kIOReturnSuccess) status = closed;
++    }
++    connection = IO_OBJECT_NULL;
++    generation = mode = 0;
++    surfaceWidth = surfaceHeight = 0;
++    slots[0] = slots[1] = nil;
++    return status;
++}
++
++- (IOReturn)bindMode:(uint64_t)windowMode fixedSource:(bool)fixed width:(uint32_t)width height:(uint32_t)height {
++    @synchronized (self) {
++        if (!connection) {
++            io_connect_t opened = IO_OBJECT_NULL;
++            const IOReturn status = nbOpenGLDrawableBroker(gRegistryID, opened);
++            if (logToStderr())
++                fprintf(stderr, "GL broker open type=0 sid=%u status=0x%08x\n", sid, (unsigned)status);
++            if (status != kIOReturnSuccess) return status;
++            connection = opened;
++        }
++
++        const uint64_t query = sid;
++        uint64_t info[4] = {};
++        uint32_t count = 4;
++        IOReturn status = IOConnectCallScalarMethod(connection, kNBGLBrokerQuery, &query, 1, info, &count);
++        if (status == kIOReturnSuccess) {
++            if (count != 4 || info[0] > 1) status = kIOReturnError;
++            else if (!info[0]) status = kIOReturnNotFound;
++            else if (!info[1] || !info[2]) status = kIOReturnNotReady;
++        }
++
++        const uint64_t backingWidth = fixed && width ? width : info[1];
++        const uint64_t backingHeight = fixed && height ? height : info[2];
++        if (status == kIOReturnSuccess &&
++            (info[1] > 16384 || info[2] > 16384 || backingWidth > 16384 || backingHeight > 16384 ||
++             backingWidth > IOSurfaceGetPropertyMaximum(kIOSurfaceWidth) ||
++             backingHeight > IOSurfaceGetPropertyMaximum(kIOSurfaceHeight)))
++            status = kIOReturnBadArgument;
++
++        const bool reuse = generation && mode == windowMode && slots[0].width == backingWidth &&
++            slots[0].height == backingHeight;
++        if (logToStderr() && (status != kIOReturnSuccess || !reuse))
++            fprintf(stderr, "GL broker selector=20 sid=%u status=0x%08x size=%llux%llu flags=0x%llx\n",
++                    sid, (unsigned)status, (unsigned long long)info[1], (unsigned long long)info[2],
++                    (unsigned long long)info[3]);
++        if (status != kIOReturnSuccess) return status;
++
++        if (!reuse) {
++            const size_t row = ((size_t)backingWidth * 4 + 255) & ~(size_t)255;
++            NSDictionary *properties = @{
++                (__bridge NSString *)kIOSurfaceWidth: @(backingWidth),
++                (__bridge NSString *)kIOSurfaceHeight: @(backingHeight),
++                (__bridge NSString *)kIOSurfaceBytesPerElement: @4,
++                (__bridge NSString *)kIOSurfaceBytesPerRow: @(row),
++                (__bridge NSString *)kIOSurfaceAllocSize: @(row * backingHeight),
++                (__bridge NSString *)kIOSurfacePixelFormat: @((uint32_t)'BGRA'),
++            };
++            IOSurface *next[2] = {};
++            for (IOSurface *__strong &slot : next) {
++                slot = CFBridgingRelease(IOSurfaceCreate((__bridge CFDictionaryRef)properties));
++                if (!slot) return kIOReturnNoMemory;
++            }
++
++            const mach_port_t ports[] = {
++                nbGLBrokerCreatePort((__bridge IOSurfaceRef)next[0]),
++                nbGLBrokerCreatePort((__bridge IOSurfaceRef)next[1]),
++            };
++            uint64_t token = 0;
++            count = 1;
++            if (MACH_PORT_VALID(ports[0]) && MACH_PORT_VALID(ports[1])) {
++                const uint64_t input[] = {sid, ports[0], ports[1], windowMode};
++                status = IOConnectCallScalarMethod(connection, kNBGLBrokerRegister, input, 4, &token, &count);
++                if (logToStderr())
++                    fprintf(stderr, "GL broker selector=21 sid=%u status=0x%08x token=%llu buffers=%u,%u\n",
++                            sid, (unsigned)status, (unsigned long long)token,
++                            IOSurfaceGetID((__bridge IOSurfaceRef)next[0]), IOSurfaceGetID((__bridge IOSurfaceRef)next[1]));
++            } else {
++                status = kIOReturnNoResources;
++            }
++            // The kernel retains both IOSurfaceSendRight objects on success.
++            for (mach_port_t port : ports)
++                if (MACH_PORT_VALID(port)) mach_port_deallocate(mach_task_self(), port);
++            if (status != kIOReturnSuccess) return status;
++            if (count != 1 || !token) {
++                [self closeBroker];
++                return kIOReturnError;
++            }
++            slots[0] = next[0];
++            slots[1] = next[1];
++            generation = token;
++            mode = windowMode;
++        }
++        surfaceWidth = (uint32_t)info[1];
++        surfaceHeight = (uint32_t)info[2];
++        return kIOReturnSuccess;
++    }
+ }
+
++@end
++
+ __attribute__((visibility("hidden")))
+ @interface NBGLDrawable : NSObject
+ // AppleMetalOpenGLRenderer releases each successful lookup with CFRelease.
+@@ -7727,6 +7901,7 @@
+ @implementation NBGLDrawable {
+     id _surface;
+     NBGLWindowBuffers *_windowBuffers;
++    NBGLBrokerSurface *_brokerSurface;
+     uint64_t _windowMode;
+ }
+ NB_REFLECTION_ANSWERS_MISSING
+@@ -7786,15 +7961,40 @@
+     return kIOReturnSuccess;
+ }
+
++- (IOReturn)bindGLBroker:(uint32_t)sid mode:(uint64_t)mode depth:(uint32_t)depth
++             fixedSource:(uint32_t)fixed width:(uint32_t)width height:(uint32_t)height {
++    if (!sid) return [self clearDrawable];
++    if ((mode & ~UINT64_C(0xc00)) || depth != 4) return kIOReturnUnsupported;
++    const bool alreadyBound = _brokerSurface && _brokerSurface->sid == sid;
++    NBGLBrokerSurface *surface = alreadyBound ? _brokerSurface : nbGLBrokerAcquire(sid);
++    if (!surface) return kIOReturnNoMemory;
++    const IOReturn status = [surface bindMode:mode fixedSource:fixed != 0 width:width height:height];
++    if (!alreadyBound) {
++        if (status == kIOReturnSuccess) {
++            nbGLBrokerRelease(_brokerSurface);
++            _brokerSurface = surface;
++        } else {
++            nbGLBrokerRelease(surface);
++        }
++    }
++    return status;
++}
++
+ - (IOReturn)setDrawableSurface:(uint32_t)surfaceID mode:(uint64_t)mode colorDepthMode:(uint32_t)colorDepthMode
+                           face:(uint32_t)face level:(uint32_t)level volatile:(uint32_t)isVolatile
+                    fixedSource:(uint32_t)fixedSource scaleOptions:(uint32_t)scaleOptions
+                    scaledWidth:(uint32_t)scaledWidth scaledHeight:(uint32_t)scaledHeight {
+     @synchronized (self) {
+-        if (mode && nbGLWindowSurfaceEnabled()) {
+-            IOReturn result = (face || level) ? kIOReturnUnsupported :
+-                [self bindGLWindow:surfaceID mode:mode depth:colorDepthMode fixedSource:fixedSource
+-                             width:scaledWidth height:scaledHeight];
++        const bool broker = mode && nbGLDrawableBrokerEnabled();
++        if (broker || (mode && nbGLWindowSurfaceEnabled())) {
++            IOReturn result = kIOReturnUnsupported;
++            if (!face && !level) {
++                result = broker ?
++                    [self bindGLBroker:surfaceID mode:mode depth:colorDepthMode fixedSource:fixedSource
++                                  width:scaledWidth height:scaledHeight] :
++                    [self bindGLWindow:surfaceID mode:mode depth:colorDepthMode fixedSource:fixedSource
++                                  width:scaledWidth height:scaledHeight];
++            }
+             if (result != kIOReturnSuccess) {
+                 [self clearDrawable];
+                 NBLOG(@"native-metal: GL drawable bind failed surface=%u mode=%#llx depth=%u status=%#x",
+@@ -7802,6 +8002,8 @@
+             }
+             return result;
+         }
++        nbGLBrokerRelease(_brokerSurface);
++        _brokerSurface = nil;
+         _windowBuffers = nil;
+         // Mode zero explicitly supplies a local IOSurface ID for a windowless drawable.
+         // Window modes must resolve through SkyLight even if the numbers collide.
+@@ -7819,6 +8021,9 @@
+
+ - (id)lookupIOSurfaceAtIndex:(NSUInteger)index {
+     @synchronized (self) {
++        if (_brokerSurface) {
++            @synchronized (_brokerSurface) { return index < 2 ? _brokerSurface->slots[index] : nil; }
++        }
+         if (_windowBuffers) return index < 2 ? _windowBuffers->slots[index] : nil;
+         // Mode zero and the final16 compatibility path use a single surface.
+         return index <= 1 ? _surface : nil;
+@@ -7826,25 +8031,60 @@
+ }
+
+ - (uint32_t)surfaceWidth {
+-    @synchronized (self) { return _surface ? (uint32_t)IOSurfaceGetWidth((__bridge IOSurfaceRef)_surface) : 0; }
++    @synchronized (self) {
++        if (_brokerSurface) {
++            @synchronized (_brokerSurface) { return _brokerSurface->surfaceWidth; }
++        }
++        return _surface ? (uint32_t)IOSurfaceGetWidth((__bridge IOSurfaceRef)_surface) : 0;
++    }
+ }
+ - (uint32_t)surfaceHeight {
+-    @synchronized (self) { return _surface ? (uint32_t)IOSurfaceGetHeight((__bridge IOSurfaceRef)_surface) : 0; }
++    @synchronized (self) {
++        if (_brokerSurface) {
++            @synchronized (_brokerSurface) { return _brokerSurface->surfaceHeight; }
++        }
++        return _surface ? (uint32_t)IOSurfaceGetHeight((__bridge IOSurfaceRef)_surface) : 0;
++    }
+ }
+-- (uint32_t)width { return [self surfaceWidth]; }
+-- (uint32_t)height { return [self surfaceHeight]; }
++- (uint32_t)width {
++    @synchronized (self) {
++        if (_brokerSurface) {
++            @synchronized (_brokerSurface) { return (uint32_t)_brokerSurface->slots[0].width; }
++        }
++        return [self surfaceWidth];
++    }
++}
++- (uint32_t)height {
++    @synchronized (self) {
++        if (_brokerSurface) {
++            @synchronized (_brokerSurface) { return (uint32_t)_brokerSurface->slots[0].height; }
++        }
++        return [self surfaceHeight];
++    }
++}
+ - (uint64_t)windowMode {
+-    @synchronized (self) { return _windowMode; }
++    @synchronized (self) {
++        if (_brokerSurface) {
++            @synchronized (_brokerSurface) { return _brokerSurface->mode; }
++        }
++        return _windowMode;
++    }
+ }
+ - (IOReturn)clearDrawable {
+     @synchronized (self) {
++        const IOReturn status = nbGLBrokerRelease(_brokerSurface);
++        _brokerSurface = nil;
+         _windowBuffers = nil;
+         _surface = nil;
+         _windowMode = 0;
+-        return kIOReturnSuccess;
++        return status;
+     }
+ }
+
++- (void)dealloc {
++    nbGLBrokerRelease(_brokerSurface);
++}
++
+ // The renderer keeps its own swap rectangle and IOSurface pacing state, and calls CGL to flush.
+ - (IOReturn)setSwapRectX:(uint32_t)x y:(uint32_t)y w:(uint32_t)width h:(uint32_t)height { return kIOReturnSuccess; }
+ - (IOReturn)setSwapInterval:(int32_t)interval limit:(int32_t)limit { return kIOReturnSuccess; }

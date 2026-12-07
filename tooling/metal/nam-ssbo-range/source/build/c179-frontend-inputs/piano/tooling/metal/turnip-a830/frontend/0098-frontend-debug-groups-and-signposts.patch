@@ -1,0 +1,127 @@
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -3254,6 +3254,14 @@
+   fwrite(IOSurfaceGetBaseAddress(surface),1,alloc,out);fclose(out);
+  }
+  if(manifest)fclose(manifest);
++}
++extern "C" bool nmb_debug_marker(NmbEncoder *,NmbCommandBuffer *,const char *);
++// Vulkan can place the work of one Metal group in several secondary command
++// buffers. Emit endpoints and signposts with the full path at each position.
++static NSString *debugMarker(NSArray<NSString *> *groups,NSString *action,NSString *name) {
++ NSString *path=[groups componentsJoinedByString:@" / "];
++ if(name.length)return path.length?[NSString stringWithFormat:@"%@ %@: %@",action,path,name]:name;
++ return [NSString stringWithFormat:@"%@ %@",action,path];
+ }
+ @interface NBCommandBuffer : NBObject {
+  std::vector<NBSurfaceLease> surfaceReadLeases;
+@@ -3270,6 +3278,7 @@
+ @property(nonatomic) BOOL retainedReferences;
+ @property(nonatomic) MTLCommandBufferErrorOption errorOptions;
+ @property(nonatomic,strong) NSMutableArray *encoderInfo;
++@property(nonatomic,strong) NSMutableArray<NSString *> *debugGroups;
+ @property(nonatomic,strong) NBQueue *queue;
+ @property(atomic,copy) NSString *encodeFailure;
+ @property(atomic) BOOL committed,failedLocally;
+@@ -3315,6 +3324,7 @@
+ @property(nonatomic) uint32_t drawIndex;   // this encoder's draws so far, for NATIVE_METAL_SKIP_DRAWS   // [pipeline info, depth info, first draw, count] for each run of draws with one state
+ - (void)noteState:(uint32_t)kind key:(uint32_t)key object:(const void *)object value:(uint64_t)value;
+ - (void)noteDraw;
++- (void)recordEncoderInfo;
+ - (void)use:(id<MTLResource>)resource usage:(MTLResourceUsage)usage stages:(uint64_t)stages;
+ - (void)useResourceObject:(id<MTLResource>)resource usage:(MTLResourceUsage)usage stages:(uint64_t)stages;
+ - (void)useHeap:(id<MTLHeap>)heap stagesRaw:(uint64_t)stages;
+@@ -3771,6 +3781,7 @@
+ 
+ @implementation NBEncoder {
+  std::unique_ptr<DrawStateNote> _drawNote;
++ NSMutableArray<NSString *> *_debugGroups,*_signposts;
+ }
+ - (void)dealloc {if(_handle)nmb_encoder_discard(_handle);}
+ // A setter of `kind` at `key` (UINT32_MAX: one not compared) binding `object` with `value`, for the draw-stats tally.
+@@ -3792,13 +3803,17 @@
+  if(!ok)[_commandBuffer refuse:[NSString stringWithFormat:@"%s: %@",what,lastError()]];
+  return ok;
+ }
+-- (void)endEncoding {
++- (void)recordEncoderInfo {
+  if(_commandBuffer.encoderInfo) {
+   NBEncoderInfo *info=[NBEncoderInfo new];
+   info.label=self.label?:@"";
+-  info.debugSignposts=@[];
++  info.debugSignposts=[_signposts copy]?:@[];
+   [_commandBuffer.encoderInfo addObject:info];
+  }
++}
++- (void)endEncoding {
++ while(_debugGroups.count)[self popDebugGroup];
++ [self recordEncoderInfo];
+  if(self.label.length)for(NSMutableDictionary *entry in _dumpEntries)entry[@"encoder"]=self.label;
+  if(_dumpDraws)dumpLine(_commandBuffer,[NSString stringWithFormat:@"pass %u: %u draws %@",_commandBuffer.dumpPasses,_dumpDraws,self.label?:@""]);
+  if(_dumpRuns.count>1 || _dumpDraws>6)for(NSArray *run in _dumpRuns)
+@@ -3809,9 +3824,29 @@
+         [self check:nmb_encoder_end(handle) what:"endEncoding"]);
+  encodeFlush();
+ }
+-- (void)insertDebugSignpost:(NSString *)s {(void)s;}
+-- (void)pushDebugGroup:(NSString *)s {(void)s;}
+-- (void)popDebugGroup {}
++- (void)debugMarker:(NSString *)text {
++ ENCODE(if(self.handle && !nmb_debug_marker(self.handle,nullptr,text.UTF8String))
++         NBLOG(@"native-metal: encoder marker refused: %@",lastError()));
++}
++- (void)insertDebugSignpost:(NSString *)name {
++ if(!name)return;
++ if(_commandBuffer.encoderInfo) {
++  if(!_signposts)_signposts=[NSMutableArray array];
++  [_signposts addObject:[name copy]];
++ }
++ [self debugMarker:debugMarker(_debugGroups,@"Signpost",[name copy])];
++}
++- (void)pushDebugGroup:(NSString *)name {
++ if(!name)return;
++ if(!_debugGroups)_debugGroups=[NSMutableArray array];
++ [_debugGroups addObject:[name copy]];
++ [self debugMarker:debugMarker(_debugGroups,@"Begin",nil)];
++}
++- (void)popDebugGroup {
++ if(!_debugGroups.count)return;
++ [self debugMarker:debugMarker(_debugGroups,@"End",nil)];
++ [_debugGroups removeLastObject];
++}
+ // NATIVE_METAL_DUMP_CB: what a stage has bound at an index, for the draws' lines.
+ - (void)dumpBind:(id)what index:(NSUInteger)index stage:(uint32_t)stage {
+  if(!dumpMaybe(_commandBuffer))return;
+@@ -4785,9 +4820,21 @@
+ #endif
+  return [self commandError:[NSString stringWithUTF8String:text] code:(NSInteger)code];
+ }
+-// Debug groups and cache hints name work for tools and the driver's caches; they change nothing the GPU computes here.
+-- (void)pushDebugGroup:(NSString *)name {(void)name;}
+-- (void)popDebugGroup {}
++- (void)debugMarker:(NSString *)text {
++ ENCODE(if(!nmb_debug_marker(nullptr,self->_handle,text.UTF8String))
++         NBLOG(@"native-metal: command buffer marker refused: %@",lastError()));
++}
++- (void)pushDebugGroup:(NSString *)name {
++ if(!name || self.committed)return;
++ if(!_debugGroups)_debugGroups=[NSMutableArray array];
++ [_debugGroups addObject:[name copy]];
++ [self debugMarker:debugMarker(_debugGroups,@"Begin",nil)];
++}
++- (void)popDebugGroup {
++ if(!_debugGroups.count || self.committed)return;
++ [self debugMarker:debugMarker(_debugGroups,@"End",nil)];
++ [_debugGroups removeLastObject];
++}
+ - (void)encodeCacheHintTag:(uint64_t)tag resourceGroups:(const id __unsafe_unretained [])groups count:(NSUInteger)count {(void)tag;(void)groups;(void)count;}
+ - (void)encodeCacheHintFinalize:(uint64_t)tag resourceGroups:(const id __unsafe_unretained [])groups count:(NSUInteger)count {(void)tag;(void)groups;(void)count;}
+ // The kernel driver's own submission times are not recorded: 0 is Metal's answer where they are unavailable.
+@@ -5042,6 +5089,7 @@
+ - (void)commit {
+  @synchronized(self) {
+   if(self.committed){NBLOG(@"native-metal: commit twice");return;}
++  while(_debugGroups.count)[self popDebugGroup];
+   if(!self.queueSlot)self.queueSlot=[_queue reserveSubmission:self];
+   dispatch_group_enter(_submissionGate);
+   dispatch_group_enter(_handlers);

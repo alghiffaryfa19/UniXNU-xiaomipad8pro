@@ -1,0 +1,38 @@
+diff --git a/bridge/NativeMetalObjects.rs b/bridge/NativeMetalObjects.rs
+index df9e666..27bc50f 100644
+--- a/bridge/NativeMetalObjects.rs
++++ b/bridge/NativeMetalObjects.rs
+@@ -2495,6 +2495,14 @@ pub extern "C" fn nmb_queue_new(device: *mut NmbDevice) -> *mut NmbQueue {
+     guard(std::ptr::null_mut(), || Ok(boxed(NmbQueue(get(device)?.0.new_command_queue().map_err(e("queue"))?))))
+ }
+ 
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_queue_new_with_limit(device: *mut NmbDevice, count: usize) -> *mut NmbQueue {
++    guard(std::ptr::null_mut(), || {
++        let queue = get(device)?.0.new_command_queue_with_max_command_buffer_count(count).map_err(e("queue"))?;
++        Ok(boxed(NmbQueue(queue)))
++    })
++}
++
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nmb_queue_release(queue: *mut NmbQueue) {
+     release(queue)
+@@ -3358,6 +3366,18 @@ pub extern "C" fn nmb_compute_encoder_new(command_buffer: *mut NmbCommandBuffer)
+     })
+ }
+ 
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_compute_encoder_new_with_dispatch_type(
++    command_buffer: *mut NmbCommandBuffer,
++    dispatch_type: u64,
++) -> *mut NmbEncoder {
++    guard(std::ptr::null_mut(), || {
++        let encoder = get(command_buffer)?.0.compute_command_encoder_with_raw_dispatch_type(dispatch_type)
++            .map_err(e("compute encoder"))?;
++        Ok(boxed(NmbEncoder::Compute(encoder)))
++    })
++}
++
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nmb_blit_encoder_new(command_buffer: *mut NmbCommandBuffer) -> *mut NmbEncoder {
+     guard(std::ptr::null_mut(), || Ok(boxed(NmbEncoder::Blit(get(command_buffer)?.0.blit_command_encoder().map_err(e("blit encoder"))?))))

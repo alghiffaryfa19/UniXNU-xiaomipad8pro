@@ -1,0 +1,272 @@
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -38,6 +38,7 @@
+ #include <mach-o/loader.h>
+ #include <execinfo.h>
+ #include <mach/mach.h>
++#include <mach/mach_time.h>
+ #include <thread>
+ #include <fcntl.h>
+ #include <unistd.h>
+@@ -58,6 +59,17 @@
+ extern "C" const uint8_t *nmb_dynamic_library_air(const NmbDynamicLibrary *,size_t *);
+ extern "C" bool nmb_dynamic_library_serialize(const NmbDynamicLibrary *,const char *);
+ extern "C" bool nmb_library_set_dependencies(NmbLibrary *,NmbDynamicLibrary *const *,uint64_t);
++
++struct NmbCounterSamples;
++extern "C" uint64_t nmb_timestamp_frequency(const NmbDevice *);
++extern "C" uint64_t nmb_timestamp_sample_limit(const NmbDevice *);
++extern "C" bool nmb_sample_timestamps(const NmbDevice *,uint64_t *);
++extern "C" NmbCounterSamples *nmb_counter_samples_new(const NmbDevice *,uint64_t);
++extern "C" void nmb_counter_samples_release(NmbCounterSamples *);
++extern "C" bool nmb_counter_samples_read(const NmbCounterSamples *,uint64_t,size_t,uint64_t *);
++extern "C" bool nmb_counter_samples_invalidate(const NmbCounterSamples *,uint64_t,uint64_t);
++extern "C" bool nmb_encoder_sample_timestamp(NmbEncoder *,const NmbCounterSamples *,uint64_t,bool);
++extern "C" bool nmb_blit_resolve_timestamps(NmbEncoder *,const NmbCounterSamples *,uint64_t,uint64_t,const NmbBuffer *,uint64_t);
+ 
+ extern "C" void sys_dcache_flush(void *start, size_t length);
+ 
+@@ -3644,7 +3656,64 @@
+ - (void)refuse:(NSString *)what;
+ - (void)submit;
+ @end
++__attribute__((visibility("hidden")))
++@interface NBTimestampCounter : NSObject <MTLCounter>
++@end
++@implementation NBTimestampCounter
++- (NSString *)name {return MTLCommonCounterTimestamp;}
++@end
++
++__attribute__((visibility("hidden")))
++@interface NBTimestampSet : NSObject <MTLCounterSet>
++@end
++@implementation NBTimestampSet
++- (NSString *)name {return MTLCommonCounterSetTimestamp;}
++- (NSArray<id<MTLCounter>> *)counters {
++ static NSArray *values;
++ static dispatch_once_t once;
++ dispatch_once(&once,^{values=@[[NBTimestampCounter new]];});
++ return values;
++}
++@end
++
++static NSData *nbReadTimestamps(NmbCounterSamples *handle,NSUInteger count,NSRange range) {
++ if(range.location>count || range.length>count-range.location)return nil;
++ NSMutableData *data=[NSMutableData dataWithLength:range.length*sizeof(uint64_t)];
++ if(!nmb_counter_samples_read(handle,range.location,range.length,(uint64_t *)data.mutableBytes))return nil;
++ return data;
++}
++
++__attribute__((visibility("hidden")))
++@interface NBTimestampSamples : NSObject <MTLCounterSampleBuffer>
++@property(nonatomic) NmbCounterSamples *handle;
++@property(nonatomic,strong) id<MTLDevice> device;
++@property(nonatomic,strong) NSString *label;
++@property(nonatomic) NSUInteger sampleCount;
++@property(nonatomic) MTLStorageMode storageMode;
++@end
++@implementation NBTimestampSamples
++- (void)dealloc {nmb_counter_samples_release(_handle);}
++- (NSData *)resolveCounterRange:(NSRange)range {
++ return _storageMode==MTLStorageModeShared?nbReadTimestamps(_handle,_sampleCount,range):nil;
++}
++@end
++
++__attribute__((visibility("hidden")))
++@interface NBTimestampHeap : NSObject
++@property(nonatomic) NmbCounterSamples *handle;
++@property(atomic,copy) NSString *label;
++@property(nonatomic) NSUInteger count;
++@end
++@implementation NBTimestampHeap
++- (void)dealloc {nmb_counter_samples_release(_handle);}
++- (MTL4CounterHeapType)type {return MTL4CounterHeapTypeTimestamp;}
++- (NSData *)resolveCounterRange:(NSRange)range {return nbReadTimestamps(_handle,_count,range);}
++- (void)invalidateCounterRange:(NSRange)range {nmb_counter_samples_invalidate(_handle,range.location,range.length);}
++@end
++
+ @interface NBEncoder : NBObject
++@property(nonatomic,copy) NSArray *timestampEnds;
++- (void)sampleCountersInBuffer:(id<MTLCounterSampleBuffer>)buffer atSampleIndex:(NSUInteger)index withBarrier:(BOOL)barrier;
+ @property(nonatomic) NmbEncoder *handle;
+ @property(nonatomic,strong) NBCommandBuffer *commandBuffer;
+ @property(nonatomic,strong) NSMutableArray *dumpEntries;   // its NATIVE_METAL_DUMP_CB targets, given its label at endEncoding
+@@ -4155,8 +4224,21 @@
+   [_commandBuffer.encoderInfo addObject:info];
+  }
+ }
++- (void)sampleCountersInBuffer:(id<MTLCounterSampleBuffer>)buffer atSampleIndex:(NSUInteger)index withBarrier:(BOOL)barrier {
++ if(![(id)buffer isKindOfClass:[NBTimestampSamples class]] || buffer.device!=(id<MTLDevice>)gDeviceObject ||
++    index>=buffer.sampleCount) {
++  [self.commandBuffer refuse:@"invalid timestamp sample buffer or index"];
++  return;
++ }
++ NBTimestampSamples *samples=(NBTimestampSamples *)buffer;
++ ENCODE([self check:nmb_encoder_sample_timestamp(self.handle,samples.handle,index,barrier)
++              what:"sampleCountersInBuffer:atSampleIndex:withBarrier:"]);
++}
+ - (void)closeDebugGroups {while(_debugGroups.count)[self popDebugGroup];}
+ - (void)endEncoding {
++ for(NSArray *entry in self.timestampEnds)
++  [self sampleCountersInBuffer:entry[0] atSampleIndex:[entry[1] unsignedIntegerValue] withBarrier:YES];
++ self.timestampEnds=nil;
+  [self closeDebugGroups];
+  [self recordEncoderInfo];
+  if(self.label.length)for(NSMutableDictionary *entry in _dumpEntries)entry[@"encoder"]=self.label;
+@@ -4905,9 +4987,23 @@
+ @interface NBBlitEncoder : NBEncoder
+ @end
+ @implementation NBBlitEncoder
++#define NB_OBJECTS(...) ((__unsafe_unretained id[]){__VA_ARGS__})
++- (void)resolveCounters:(id<MTLCounterSampleBuffer>)buffer inRange:(NSRange)range
++       destinationBuffer:(id<MTLBuffer>)destination destinationOffset:(NSUInteger)offset {
++ if(![(id)buffer isKindOfClass:[NBTimestampSamples class]] || buffer.device!=(id<MTLDevice>)gDeviceObject ||
++    range.location>buffer.sampleCount || range.length>buffer.sampleCount-range.location ||
++    offset%sizeof(uint64_t)) {
++  [self.commandBuffer refuse:@"invalid timestamp resolve"];
++  return;
++ }
++ if(![self buffers:NB_OBJECTS(destination) count:1])return;
++ NBTimestampSamples *samples=(NBTimestampSamples *)buffer;
++ NBBuffer *target=(NBBuffer *)destination;
++ ENCODE([self check:nmb_blit_resolve_timestamps(self.handle,samples.handle,range.location,range.length,target.handle,offset)
++              what:"resolveCounters:inRange:destinationBuffer:destinationOffset:"]);
++}
+ // The arguments are passed as a plain array: an NSArray literal raises on a nil element, and a nil resource (a refused allocation) must fail the
+ // command buffer like any invalid argument, not abort the host process.
+-#define NB_OBJECTS(...) ((__unsafe_unretained id[]){__VA_ARGS__})
+ - (bool)buffers:(__unsafe_unretained id *)objects count:(size_t)count {
+  for(size_t i=0;i<count;i++)if(![objects[i] isKindOfClass:[NBBuffer class]]){[self.commandBuffer refuse:@"missing or foreign blit buffer"];return false;}
+  for(size_t i=0;i<count;i++)[self.commandBuffer.resourceOwners addObject:objects[i]];
+@@ -5349,24 +5445,30 @@
+  NmbCommandBuffer *handle=_handle;
+  return [self encoder:[NBBlitEncoder new] make:^{return nmb_blit_encoder_new(handle);} what:@"blitCommandEncoder"];
+ }
+-// The pass descriptors WebKit's WebGPU begins every compute pass and copy with. Their counter sample buffers (timestamp queries) have
+-// nothing to sample: the device supports no counter sampling (supportsCounterSampling: answers NO), so one is noted and left out. A
+-// concurrent compute pass runs serially, which keeps every ordering a concurrent one promises.
+-static void noteSampleBuffers(id attachments,const char *what) {
+- for(NSUInteger k=0;k<4;k++) {
+-  if(![attachments[k] sampleBuffer])continue;
+-  static std::atomic<int> told{0};
+-  if(told.fetch_add(1)<8)NBLOG(@"native-metal: %s with a counter sample buffer: not sampled",what);
+-  return;
++// Snapshot counter attachments at encoder creation, like the rest of a pass descriptor.
++static void samplePassBoundaries(NBEncoder *encoder,id attachments) {
++ if(!encoder || !attachments)return;
++ NSMutableArray *ends=[NSMutableArray array];
++ for(NSUInteger index=0;index<4;index++) {
++  MTLBlitPassSampleBufferAttachmentDescriptor *attachment=attachments[index];
++  id<MTLCounterSampleBuffer> samples=attachment.sampleBuffer;
++  if(!samples)continue;
++  if(attachment.startOfEncoderSampleIndex!=MTLCounterDontSample)
++   [encoder sampleCountersInBuffer:samples atSampleIndex:attachment.startOfEncoderSampleIndex withBarrier:NO];
++  if(attachment.endOfEncoderSampleIndex!=MTLCounterDontSample)
++   [ends addObject:@[samples,@(attachment.endOfEncoderSampleIndex)]];
+  }
++ encoder.timestampEnds=ends;
+ }
+ - (id<MTLComputeCommandEncoder>)computeCommandEncoderWithDescriptor:(MTLComputePassDescriptor *)d {
+- noteSampleBuffers(d.sampleBufferAttachments,"compute pass");
+- return [self computeCommandEncoderWithDispatchType:d.dispatchType];
++ id<MTLComputeCommandEncoder> encoder=[self computeCommandEncoderWithDispatchType:d.dispatchType];
++ samplePassBoundaries((NBEncoder *)encoder,d.sampleBufferAttachments);
++ return encoder;
+ }
+ - (id<MTLBlitCommandEncoder>)blitCommandEncoderWithDescriptor:(MTLBlitPassDescriptor *)d {
+- noteSampleBuffers(d.sampleBufferAttachments,"blit pass");
+- return [self blitCommandEncoder];
++ id<MTLBlitCommandEncoder> encoder=[self blitCommandEncoder];
++ samplePassBoundaries((NBEncoder *)encoder,d.sampleBufferAttachments);
++ return encoder;
+ }
+ - (id<MTLParallelRenderCommandEncoder>)parallelRenderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)descriptor {
+  if(!descriptor){[self refuse:@"a parallel render pass descriptor is required"];return nil;}
+@@ -7106,9 +7208,9 @@
+ - (BOOL)supportsPlacementSparseTextures {return NO;}
+ - (BOOL)supportsSummaryStatisticsSampleBuffers {return NO;}
+ - (BOOL)supportsPerStageCounterSampling {return NO;}
+-- (BOOL)supportsNonPrimitiveCounterSampling {return NO;}
+-- (BOOL)supportsSampleBufferCounterSampling {return NO;}
+-- (NSUInteger)maxCounterSampleBufferLength {return 0;}
++- (BOOL)supportsNonPrimitiveCounterSampling {return nmb_timestamp_frequency(gDevice)!=0;}
++- (BOOL)supportsSampleBufferCounterSampling {return nmb_timestamp_frequency(gDevice)!=0;}
++- (NSUInteger)maxCounterSampleBufferLength {return nmb_timestamp_sample_limit(gDevice);}
+ - (NSUInteger)maxSampleBufferCount {return 0;}
+ - (NSUInteger)maxResidencySetCount {return kMaxResidencySets;}
+ - (id<MTLResidencySet>)newResidencySetWithDescriptor:(MTLResidencySetDescriptor *)descriptor error:(NSError **)error {
+@@ -7117,7 +7219,65 @@
+  set.pending=[NSMutableSet setWithCapacity:std::min<NSUInteger>(descriptor.initialCapacity,4096)];
+  if(error)*error=nil;return (id<MTLResidencySet>)set;
+ }
+-- (NSArray<id<MTLCounterSet>> *)counterSets {return @[];}
++- (NSArray<id<MTLCounterSet>> *)counterSets {
++ if(!nmb_timestamp_frequency(gDevice))return @[];
++ static NSArray *sets;
++ static dispatch_once_t once;
++ dispatch_once(&once,^{sets=@[[NBTimestampSet new]];});
++ return sets;
++}
++- (id<MTLCounterSampleBuffer>)newCounterSampleBufferWithDescriptor:(MTLCounterSampleBufferDescriptor *)descriptor
++                                                             error:(NSError **)error {
++ const BOOL storage=descriptor.storageMode==MTLStorageModeShared || descriptor.storageMode==MTLStorageModePrivate;
++ if(!descriptor || !storage || ![descriptor.counterSet isKindOfClass:[NBTimestampSet class]]) {
++  if(error)*error=[NSError errorWithDomain:MTLCounterErrorDomain code:MTLCounterSampleBufferErrorInvalid userInfo:nil];
++  return nil;
++ }
++ NmbCounterSamples *handle=nmb_counter_samples_new(gDevice,descriptor.sampleCount);
++ if(!handle) {
++  if(error)*error=[NSError errorWithDomain:MTLCounterErrorDomain
++     code:(descriptor.sampleCount==0 || descriptor.sampleCount>nmb_timestamp_sample_limit(gDevice)
++       ?MTLCounterSampleBufferErrorInvalid:MTLCounterSampleBufferErrorInternal)
++     userInfo:@{NSLocalizedDescriptionKey:lastError()}];
++  return nil;
++ }
++ NBTimestampSamples *samples=[NBTimestampSamples new];
++ samples.handle=handle;
++ samples.device=(id<MTLDevice>)self;
++ samples.label=[descriptor.label copy];
++ samples.sampleCount=descriptor.sampleCount;
++ samples.storageMode=descriptor.storageMode;
++ if(error)*error=nil;
++ return samples;
++}
++- (void)sampleTimestamps:(MTLTimestamp *)cpuTimestamp gpuTimestamp:(MTLTimestamp *)gpuTimestamp {
++ uint64_t pair[2]={};
++ if(nmb_sample_timestamps(gDevice,pair) && cpuTimestamp) {
++  static const mach_timebase_info_data_t timebase=[] {
++   mach_timebase_info_data_t result={};mach_timebase_info(&result);return result;
++  }();
++  if(timebase.numer)pair[0]=(uint64_t)((__uint128_t)pair[0]*timebase.denom/timebase.numer);
++ }
++ if(cpuTimestamp)*cpuTimestamp=pair[0];
++ if(gpuTimestamp)*gpuTimestamp=pair[1];
++}
++- (uint64_t)queryTimestampFrequency {return nmb_timestamp_frequency(gDevice);}
++- (NSUInteger)sizeOfCounterHeapEntry:(MTL4CounterHeapType)type {
++ return type==MTL4CounterHeapTypeTimestamp && nmb_timestamp_frequency(gDevice)?sizeof(MTL4TimestampHeapEntry):0;
++}
++- (id<MTL4CounterHeap>)newCounterHeapWithDescriptor:(MTL4CounterHeapDescriptor *)descriptor error:(NSError **)error {
++ if(!descriptor || descriptor.type!=MTL4CounterHeapTypeTimestamp) {
++  if(error)*error=nbError(@"a timestamp counter heap descriptor is required");
++  return nil;
++ }
++ NmbCounterSamples *handle=nmb_counter_samples_new(gDevice,descriptor.count);
++ if(!handle)return failWith<id<MTL4CounterHeap>>(error,@"timestamp counter heap",nil);
++ NBTimestampHeap *heap=[NBTimestampHeap new];
++ heap.handle=handle;heap.count=descriptor.count;
++ nmb_counter_samples_invalidate(handle,0,descriptor.count);
++ if(error)*error=nil;
++ return (id<MTL4CounterHeap>)heap;
++}
+ - (BOOL)respondsToSelector:(SEL)selector {
+  if(selector==sel_registerName("targetDeviceInfo"))return NO;   // the inherited _MTLDevice one, NULL without IOGPU
+  return [super respondsToSelector:selector];
+@@ -8074,6 +8234,7 @@
+    {"NBDepthStencil","MTLDepthStencilState"},{"NBEvent","MTLEvent"},{"NBSharedEvent","MTLSharedEvent"},{"NBFence","MTLFence"},
+    {"NBQueue","MTLCommandQueue"},{"NBCommandBuffer","MTLCommandBuffer"},{"NBEncoder","MTLCommandEncoder"},
+    {"NBParallelRenderEncoder","MTLParallelRenderCommandEncoder"},{"NBParallelChild","MTLRenderCommandEncoder"},
++   {"NBTimestampHeap","MTL4CounterHeap"},
+    {"NBComputeEncoder","MTLComputeCommandEncoder"},{"NBRenderEncoder","MTLRenderCommandEncoder"},{"NBBlitEncoder","MTLBlitCommandEncoder"},
+    {"NBHeap","MTLHeap"},{"NBResidencySet","MTLResidencySet"},{"NBBinaryArchive","MTLBinaryArchive"},{"NBBinaryArchive","MTL4Archive"},{"NBCompiler","MTL4Compiler"},{"NBFunctionHandle","MTLFunctionHandle"},{"NBBinaryFunction","MTL4BinaryFunction"},{"NBArgumentEncoder","MTLArgumentEncoder"},
+    {"NBArgument","MTLBinding"},{"NBReflectedBuffer","MTLBufferBinding"},

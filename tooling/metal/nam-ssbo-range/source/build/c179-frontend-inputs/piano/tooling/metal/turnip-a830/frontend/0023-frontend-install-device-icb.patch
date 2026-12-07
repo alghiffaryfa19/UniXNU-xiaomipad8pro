@@ -1,0 +1,96 @@
+--- a/frontend.mm
++++ b/frontend.mm
+@@ -5689,6 +5689,45 @@
+ }
+ // UniXNU-piano (0016): whether this device draws a fragment function that reads [[barycentric_coord]] (with the family answers below).
+ static BOOL deviceDoesBarycentrics();
++// A new-family Objective-C IMP returns an owned object.
++__attribute__((ns_returns_retained))
++static id<MTLIndirectCommandBuffer> newIndirectCommandBuffer(id, SEL, MTLIndirectCommandBufferDescriptor *d,
++                                                            NSUInteger count, MTLResourceOptions options) {
++ if(!d)return nil;
++ NmbIndirectCommandBufferDescriptor descriptor={};
++ descriptor.command_types=d.commandTypes;
++ descriptor.max_vertex_buffers=d.maxVertexBufferBindCount;
++ descriptor.max_fragment_buffers=d.maxFragmentBufferBindCount;
++ descriptor.max_kernel_buffers=d.maxKernelBufferBindCount;
++ descriptor.max_kernel_threadgroup_memory=d.maxKernelThreadgroupMemoryBindCount;
++ descriptor.max_object_buffers=d.maxObjectBufferBindCount;
++ descriptor.max_mesh_buffers=d.maxMeshBufferBindCount;
++ descriptor.max_object_threadgroup_memory=d.maxObjectThreadgroupMemoryBindCount;
++ descriptor.inherit_buffers=d.inheritBuffers;
++ descriptor.inherit_pipeline=d.inheritPipelineState;
++ descriptor.dynamic_attribute_stride=d.supportDynamicAttributeStride;
++ // Newer descriptors expose these switches. On earlier SDK runtimes they inherit by default.
++ auto inherits=[d](SEL selector) {
++  return ![d respondsToSelector:selector] || ((BOOL (*)(id,SEL))objc_msgSend)(d,selector);
++ };
++ descriptor.inherit_depth_stencil=inherits(@selector(inheritDepthStencilState));
++ descriptor.inherit_depth_bias=inherits(@selector(inheritDepthBias));
++ descriptor.inherit_depth_clip=inherits(@selector(inheritDepthClipMode));
++ descriptor.inherit_cull=inherits(@selector(inheritCullMode));
++ descriptor.inherit_winding=inherits(@selector(inheritFrontFacingWinding));
++ descriptor.inherit_fill=inherits(@selector(inheritTriangleFillMode));
++ NmbIndirectCommandBuffer *handle=nmb_device_new_indirect_command_buffer(gDevice,&descriptor,count,options);
++ if(!handle){icbCheck(false,"newIndirectCommandBufferWithDescriptor");return nil;}
++ NBIndirectCommandBuffer *icb=[NBIndirectCommandBuffer new];icb.handle=handle;
++ return (id<MTLIndirectCommandBuffer>)icb;
++}
++
++extern "C" __attribute__((visibility("hidden"))) void native_bridge_metal_install_device_icb(Class cls) {
++ // Install the typed implementation directly on the runtime device class, independently of NBDeviceMethods.
++ class_replaceMethod(cls,@selector(newIndirectCommandBufferWithDescriptor:maxCommandCount:options:),
++                     (IMP)newIndirectCommandBuffer,"@40@0:8@16Q24Q32");
++}
++
+ @interface NBDeviceMethods : NSObject
+ @end
+ @implementation NBDeviceMethods
+@@ -5804,36 +5843,6 @@
+ - (id<MTLCommandQueue>)newCommandQueue {
+  NmbQueue *handle=nmb_queue_new(gDevice);if(!handle)return nil;
+  NBQueue *queue=[NBQueue new];queue.handle=handle;return (id<MTLCommandQueue>)queue;
+-}
+-- (id<MTLIndirectCommandBuffer>)newIndirectCommandBufferWithDescriptor:(MTLIndirectCommandBufferDescriptor *)d
+-                                                      maxCommandCount:(NSUInteger)count options:(MTLResourceOptions)options {
+- if(!d)return nil;
+- NmbIndirectCommandBufferDescriptor descriptor={};
+- descriptor.command_types=d.commandTypes;
+- descriptor.max_vertex_buffers=d.maxVertexBufferBindCount;
+- descriptor.max_fragment_buffers=d.maxFragmentBufferBindCount;
+- descriptor.max_kernel_buffers=d.maxKernelBufferBindCount;
+- descriptor.max_kernel_threadgroup_memory=d.maxKernelThreadgroupMemoryBindCount;
+- descriptor.max_object_buffers=d.maxObjectBufferBindCount;
+- descriptor.max_mesh_buffers=d.maxMeshBufferBindCount;
+- descriptor.max_object_threadgroup_memory=d.maxObjectThreadgroupMemoryBindCount;
+- descriptor.inherit_buffers=d.inheritBuffers;
+- descriptor.inherit_pipeline=d.inheritPipelineState;
+- descriptor.dynamic_attribute_stride=d.supportDynamicAttributeStride;
+- // Newer descriptors expose these switches. On earlier SDK runtimes they inherit by default.
+- auto inherits=[d](SEL selector) {
+-  return ![d respondsToSelector:selector] || ((BOOL (*)(id,SEL))objc_msgSend)(d,selector);
+- };
+- descriptor.inherit_depth_stencil=inherits(@selector(inheritDepthStencilState));
+- descriptor.inherit_depth_bias=inherits(@selector(inheritDepthBias));
+- descriptor.inherit_depth_clip=inherits(@selector(inheritDepthClipMode));
+- descriptor.inherit_cull=inherits(@selector(inheritCullMode));
+- descriptor.inherit_winding=inherits(@selector(inheritFrontFacingWinding));
+- descriptor.inherit_fill=inherits(@selector(inheritTriangleFillMode));
+- NmbIndirectCommandBuffer *handle=nmb_device_new_indirect_command_buffer(gDevice,&descriptor,count,options);
+- if(!handle){icbCheck(false,"newIndirectCommandBufferWithDescriptor");return nil;}
+- NBIndirectCommandBuffer *icb=[NBIndirectCommandBuffer new];icb.handle=handle;
+- return (id<MTLIndirectCommandBuffer>)icb;
+ }
+ - (id<MTLHeap>)newHeapWithDescriptor:(MTLHeapDescriptor *)d {
+  if(!d)return nil;
+@@ -6736,7 +6745,9 @@
+  Class cls=objc_allocateClassPair(base,"NativeBridgeMetalDevice",0);if(!cls)return nil;
+  unsigned count=0;Method *methods=class_copyMethodList([NBDeviceMethods class],&count);
+  for(unsigned i=0;i<count;i++)class_addMethod(cls,method_getName(methods[i]),method_getImplementation(methods[i]),method_getTypeEncoding(methods[i]));
+- free(methods);installAnswers(cls);class_addProtocol(cls,@protocol(MTLDevice));
++ free(methods);
++ native_bridge_metal_install_device_icb(cls);
++ installAnswers(cls);class_addProtocol(cls,@protocol(MTLDevice));
+  // The original registration (_MTLAddDevice) asserts that a plugin's device conforms to Metal's private device protocol as well; the target's own
+  // drivers get it from their IOGPU base class. Conformance only answers conformsToProtocol:, the methods are still looked up one by one.
+  if(Protocol *spi=objc_getProtocol("MTLDeviceSPI"))class_addProtocol(cls,spi);

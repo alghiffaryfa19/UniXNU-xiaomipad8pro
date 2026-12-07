@@ -1,0 +1,74 @@
+--- a/frontend.mm
++++ b/frontend.mm
+@@ -780,12 +780,14 @@
+   NSMutableArray<NSString *> *found=[NSMutableArray array];
+   if(!getenv("NATIVE_METAL_NO_SHADER_CACHE")) {
+    char user[PATH_MAX]={};
+-   if(confstr(_CS_DARWIN_USER_CACHE_DIR,user,sizeof user) && user[0])
++   const size_t length=confstr(_CS_DARWIN_USER_CACHE_DIR,user,sizeof user);
++   if(length && length<=sizeof user && user[0]=='/')
+     [found addObject:[@(user) stringByAppendingPathComponent:@"native-metal-shaders"]];
+    NSString *caches=NSSearchPathForDirectoriesInDomains(NSCachesDirectory,NSUserDomainMask,YES).firstObject;
+-   if(caches)[found addObject:[caches stringByAppendingPathComponent:@"native-metal-shaders"]];
+-   // Made where the profile lets it be made; one that cannot be made now may still be readable, and the calls below ask anyway.
+-   for(NSString *path in found)[[NSFileManager defaultManager] createDirectoryAtPath:path withIntermediateDirectories:YES attributes:nil error:nil];
++   if(caches.isAbsolutePath) {
++    NSString *legacy=[caches stringByAppendingPathComponent:@"native-metal-shaders"];
++    if(![found containsObject:legacy])[found addObject:legacy];
++   }
+   }
+   directories=[found copy];
+  });
+@@ -834,10 +836,21 @@
+  uint8_t *bytes=(uint8_t *)file.mutableBytes;
+  CC_SHA256(bytes+sizeof header,(CC_LONG)(warned.length+metallib.length),((NBShaderCacheHeader *)bytes)->digest);
+  for(NSString *directory in shaderCacheDirectories()) {
++  if(![[NSFileManager defaultManager] createDirectoryAtPath:directory withIntermediateDirectories:YES
++      attributes:@{NSFilePosixPermissions:@0700} error:nil])continue;
+   NSString *path=[directory stringByAppendingPathComponent:name];
+-  NSString *temporary=[path stringByAppendingFormat:@".%d.%u.tmp",getpid(),pthread_mach_thread_np(pthread_self())];
+-  if([file writeToFile:temporary atomically:NO] && !rename(temporary.fileSystemRepresentation,path.fileSystemRepresentation))return;
+-  unlink(temporary.fileSystemRepresentation);
++  // A sibling temporary needs only the cache directory's sandbox permissions.
++  char temporary[PATH_MAX];
++  const int length=snprintf(temporary,sizeof temporary,"%s.XXXXXX",path.fileSystemRepresentation);
++  if(length<0 || (size_t)length>=sizeof temporary)continue;
++  const int fd=mkstemp(temporary);
++  if(fd<0)continue;
++  if(FILE *stream=fdopen(fd,"wb")) {
++   const bool wrote=fwrite(file.bytes,1,file.length,stream)==file.length;
++   const bool closed=fclose(stream)==0;
++   if(wrote && closed && !rename(temporary,path.fileSystemRepresentation))return;
++  } else close(fd);
++  unlink(temporary);
+  }
+ }
+ // For refusal texts: the compiler version loaded ("top", "Current", the version directory's number, "none") and stitched libraries made
+@@ -6774,11 +6787,14 @@
+  }
+ }
+ 
+-extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint64_t registryID,void (*missing)(const char *,const char *)) {
++extern "C" NmbDevice *nmb_device_open_with_legacy_cache(const char *,const char *,const char *);
++__attribute__((visibility("hidden")))
++id nativeBridgeOpenWithLegacyCache(const char *loader,const char *cache,const char *legacy,
++                                  uint64_t registryID,void (*missing)(const char *,const char *)) {
+  if(gDeviceObject)return gDeviceObject;
+  gMissing=missing;gInFlight=[NSMutableSet set];
+  nmb_set_panic_note([](const char *what){NBLOG(@"native-metal: %s",what);});
+- gDevice=nmb_device_open(loader,cache);
++ gDevice=nmb_device_open_with_legacy_cache(loader,cache,legacy);
+  if(loader)gLoaderPath=loader;
+  if(!gDevice){NBLOG(@"native-metal: device refused: %s",nmb_last_error());return nil;}
+  watchImportPressure();watchIdleMemory();
+@@ -6832,6 +6848,10 @@
+  return gDeviceObject;
+ }
+ 
++extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint64_t registryID,void (*missing)(const char *,const char *)) {
++ return cache?nativeBridgeOpenWithLegacyCache(loader,cache,nullptr,registryID,missing):nil;
++}
++
+ // Bare AIR bitcode (no metallib wrapper), which Metal itself refuses: for the bridge's own fixtures only.
+ extern "C" id native_bridge_metal_library_with_air(const void *bytes,size_t length) {
+  NmbLibrary *handle=gDevice?nmb_library_new(gDevice,bytes,length,true):nullptr;if(!handle)return nil;

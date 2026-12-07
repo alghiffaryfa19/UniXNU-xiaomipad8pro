@@ -1,0 +1,216 @@
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -2417,7 +2417,91 @@
+ @property(nonatomic,strong) id nbReturnType;          // its reflection (frontend 0010): made once, the same objects after
+ @property(nonatomic,strong) NSArray *nbArguments;
+ @property(nonatomic) BOOL nbReflected;
++@end
++#include "GLCoreIRProtocol.h"
++#include <mach/mach_vm.h>
++#include <spawn.h>
++#include <sys/socket.h>
++#include <sys/wait.h>
++
++static id nbGLRefuse(NSString *reason) {
++ NBLOG(@"native-metal: GLCoreIR refused: %@",reason);
++ return nil;
++}
++static bool nbGLCopyBytes(const void *p, void *out, size_t size) {
++ mach_vm_size_t count=0;
++ return p && mach_vm_read_overwrite(mach_task_self(),(mach_vm_address_t)p,size,(mach_vm_address_t)out,&count)==KERN_SUCCESS && count==size;
++}
++static NSData *nbGLConvert(NSData *ir, dispatch_data_t inputs, NSData *variant, NSUInteger stage, NSData **info) {
++ Dl_info image={};
++ if(!dladdr((void *)&nbGLConvert,&image) || !image.dli_fname)return nbGLRefuse(@"cannot locate the compiler beside NAM");
++ NSString *worker=[[@(image.dli_fname) stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"nam-gl-compiler"];
++ int fd[2];
++ if(socketpair(AF_UNIX,SOCK_STREAM,0,fd))return nbGLRefuse(@"compiler socket unavailable");
++ int one=1;timeval limit={20,0};
++ setsockopt(fd[0],SOL_SOCKET,SO_NOSIGPIPE,&one,sizeof one);
++ setsockopt(fd[0],SOL_SOCKET,SO_SNDTIMEO,&limit,sizeof limit);
++ setsockopt(fd[0],SOL_SOCKET,SO_RCVTIMEO,&limit,sizeof limit);
++ // Close other client file descriptors and keep injected graphics libraries out of the compiler.
++ posix_spawn_file_actions_t actions;posix_spawnattr_t attr;
++ posix_spawn_file_actions_init(&actions);posix_spawnattr_init(&attr);
++ posix_spawnattr_setflags(&attr,POSIX_SPAWN_CLOEXEC_DEFAULT);
++ posix_spawn_file_actions_adddup2(&actions,fd[1],STDIN_FILENO);
++ posix_spawn_file_actions_adddup2(&actions,fd[1],STDOUT_FILENO);
++ posix_spawn_file_actions_addinherit_np(&actions,STDERR_FILENO);
++ char *args[]={(char *)worker.fileSystemRepresentation,nullptr};
++ NSString *tmp=[@"TMPDIR=" stringByAppendingString:@(getenv("TMPDIR")?:"/tmp")];
++ char *env[]={(char *)tmp.UTF8String,nullptr};
++ pid_t pid;int rc=posix_spawn(&pid,args[0],&actions,&attr,args,env);
++ posix_spawnattr_destroy(&attr);posix_spawn_file_actions_destroy(&actions);close(fd[1]);
++ if(rc){close(fd[0]);return nbGLRefuse([NSString stringWithFormat:@"compiler launch: %s",strerror(rc)]);}
++ const void *inputBytes=nullptr;size_t inputSize=0;
++ __attribute__((objc_precise_lifetime)) dispatch_data_t map=inputs?dispatch_data_create_map(inputs,&inputBytes,&inputSize):nil;
++ NBGLRequest req={(uint32_t)ir.length,(uint32_t)variant.length,(uint32_t)stage,(uint32_t)inputSize};
++ NBGLReply reply={};NSMutableData *air=nil,*returned=nil;
++ bool ok=nbGLTransfer(fd[0],&req,sizeof req,true) && nbGLTransfer(fd[0],(void *)ir.bytes,ir.length,true) &&
++     nbGLTransfer(fd[0],(void *)variant.bytes,variant.length,true) && nbGLTransfer(fd[0],(void *)inputBytes,inputSize,true) && nbGLTransfer(fd[0],&reply,sizeof reply,false) &&
++     reply.airSize && reply.airSize<=nbGLLimit && reply.infoSize<=nbGLLimit;
++ if(ok){
++  air=[NSMutableData dataWithLength:reply.airSize];returned=[NSMutableData dataWithLength:reply.infoSize];
++  ok=nbGLTransfer(fd[0],air.mutableBytes,air.length,false) && nbGLTransfer(fd[0],returned.mutableBytes,returned.length,false);
++ }
++ close(fd[0]);if(!ok)kill(pid,SIGKILL);
++ int status=0;pid_t waited;
++ do {waited=waitpid(pid,&status,0);} while(waited<0 && errno==EINTR);
++ if(!ok || waited!=pid || !WIFEXITED(status) || WEXITSTATUS(status)!=0)
++  return nbGLRefuse([NSString stringWithFormat:@"compiler failed for stage %lu (status %d)",(unsigned long)stage,status]);
++ *info=returned.length?returned:nil;return air;
++}
++
++__attribute__((visibility("hidden")))
++@interface NBGLFunction : NBFunction
++@property(nonatomic,strong) NSData *glIR;
++@property(nonatomic,strong) dispatch_data_t functionInputs;
++@property(nonatomic,strong) NSData *glPluginReturn;
++@end
++
++static NBGLFunction *nbGLFunction(NSData *ir,dispatch_data_t inputs,MTLFunctionType stage,NSData *variant) {
++ NSData *info=nil,*air=nbGLConvert(ir,inputs,variant,stage,&info);
++ if(!air)return nil;
++ NmbLibrary *library=nmb_library_new(gDevice,air.bytes,air.length,true);
++ if(!library)return nbGLRefuse(lastError());
++ NBLibrary *lib=[NBLibrary new];lib.handle=library;lib.storage=air;lib.bytes=(const uint8_t *)air.bytes;lib.length=air.length;
++ NmbFunction *handle=nmb_function_new(library,"__main");
++ if(!handle)return nbGLRefuse(lastError());
++ NBGLFunction *fn=[NBGLFunction new];fn.handle=handle;fn.library=lib;fn.functionType=(MTLFunctionType)nmb_function_type(handle);
++ if(fn.functionType!=stage)return nbGLRefuse(@"AIR entry stage differs from requested function type");
++ fn.name=@"__main";fn.glIR=ir;fn.functionInputs=inputs;fn.glPluginReturn=info;
++ return fn;
++}
++@implementation NBGLFunction
++- (id)newFunctionWithPluginData:(NSData *)data bitcodeType:(NSUInteger)kind {
++ if((kind!=1 && kind!=2) || ![data isKindOfClass:NSData.class] || !data.length || data.length>nbGLLimit)
++  return nbGLRefuse(@"invalid renderer variant");
++ return nbGLFunction(self.glIR,self.functionInputs,self.functionType,[data copy]);
++}
+ @end
++
+ // MTLDynamicLibrary: iPadOS 27's Core Image keeps its kernel language's standard library as one (CoreImage.framework/CoreImage.metallib,
+ // every function exported) and its kernels import from it by install name; the runtime loads it (newDynamicLibraryWithURL:error:) and a
+ // pipeline stage searches it (preloadedLibraries), or loads it by the install name its library imports from when the pipeline is made.
+@@ -6869,6 +6953,18 @@
+ - (NSArray *)arguments {return legacyArguments(_argumentList);}
+ - (NSArray *)bindings {return _argumentList;}
+ @end
++__attribute__((visibility("hidden")))
++@interface NBGLRenderReflection : NBRenderPipelineReflection
++@property(nonatomic,strong) NSData *vertexPluginReturnData,*fragmentPluginReturnData;
++@end
++@implementation NBGLRenderReflection
++@end
++__attribute__((visibility("hidden")))
++@interface NBGLComputeReflection : NBComputePipelineReflection
++@property(nonatomic,strong) NSData *pluginReturnData;
++@end
++@implementation NBGLComputeReflection
++@end
+ // The runtime's JSON as objects (nil, with the reason logged, for a refusal).
+ static NSDictionary *reflectionJSON(NmbReflection *reflection,const char *what) {
+  if(!reflection){NBLOG(@"native-metal: %s reflection refused: %@",what,lastError());return nil;}
+@@ -6892,23 +6988,33 @@
+ }
+ // Metal answers a reflection where the options ask for argument or buffer type information.
+ static bool wantsReflection(MTLPipelineOption options) {return options&(MTLPipelineOptionBindingInfo|MTLPipelineOptionBufferTypeInfo);}
+-static MTLRenderPipelineReflection *renderReflectionFromHandle(NmbReflection *handle,const char *what) {
++static MTLRenderPipelineReflection *renderReflectionFromHandle(NmbReflection *handle,const char *what,id vertex=nil,id fragment=nil) {
+  NSDictionary *json=reflectionJSON(handle,what);
+  if(!json)return nil;
+- NBRenderPipelineReflection *reflection=[NBRenderPipelineReflection new];
++ NBRenderPipelineReflection *reflection;
++ if([vertex isKindOfClass:NBGLFunction.class] || [fragment isKindOfClass:NBGLFunction.class]){
++  NBGLRenderReflection *gl=[NBGLRenderReflection new];
++  if([vertex isKindOfClass:NBGLFunction.class])gl.vertexPluginReturnData=((NBGLFunction *)vertex).glPluginReturn;
++  if([fragment isKindOfClass:NBGLFunction.class])gl.fragmentPluginReturnData=((NBGLFunction *)fragment).glPluginReturn;
++  reflection=gl;
++ }else reflection=[NBRenderPipelineReflection new];
+  reflection.vertexList=reflectionArguments(json[@"vertex"]);reflection.fragmentList=reflectionArguments(json[@"fragment"]);
+  if(NSArray *bindings=json[@"object"])reflection.objectList=reflectionArguments(bindings);
+  if(NSArray *bindings=json[@"mesh"])reflection.meshList=reflectionArguments(bindings);
+  return reflection;
+ }
+-static MTLRenderPipelineReflection *renderReflection(const NBRenderDescriptor *p) {
++static MTLRenderPipelineReflection *renderReflection(const NBRenderDescriptor *p,MTLRenderPipelineDescriptor *d) {
+  const auto binaries=p->binaryLinks();
+- return renderReflectionFromHandle(nmb_render_pipeline_reflection_with_binaries(p,binaries.data()),"render pipeline");
++ return renderReflectionFromHandle(nmb_render_pipeline_reflection_with_binaries(p,binaries.data()),"render pipeline",d.vertexFunction,d.fragmentFunction);
+ }
+-static id computeReflection(const NmbComputePipelineDescriptor *p,const NmbFunctionArray *binaries=nullptr) {
++static id computeReflection(const NmbComputePipelineDescriptor *p,id function,const NmbFunctionArray *binaries=nullptr) {
+  NSDictionary *json=reflectionJSON(nmb_compute_pipeline_reflection_with_binaries(p,binaries),"compute pipeline");
+  if(!json)return nil;
+- NBComputePipelineReflection *reflection=[NBComputePipelineReflection new];reflection.argumentList=reflectionArguments(json[@"bindings"]);
++ NBComputePipelineReflection *reflection;
++ if([function isKindOfClass:NBGLFunction.class]){
++  NBGLComputeReflection *gl=[NBGLComputeReflection new];gl.pluginReturnData=((NBGLFunction *)function).glPluginReturn;reflection=gl;
++ }else reflection=[NBComputePipelineReflection new];
++ reflection.argumentList=reflectionArguments(json[@"bindings"]);
+  return reflection;
+ }
+ 
+@@ -8307,6 +8413,24 @@
+  }
+  if(told.fetch_add(1)<64)NBLOG(@"native-metal: fat metallib: %u slice(s), none an AIR slice: refused as Metal refuses the system's archives",count);
+  if(error)*error=nbNoAirSliceError();return nullptr;
++}
++- (id)newFunctionWithGLCoreIR:(const void *)ir inputsDescription:(dispatch_data_t)inputs functionType:(MTLFunctionType)stage {
++ if(stage!=MTLFunctionTypeVertex && stage!=MTLFunctionTypeFragment && stage!=MTLFunctionTypeKernel)
++  return nbGLRefuse(@"unsupported function type");
++ uint32_t size=0;
++ if(!nbGLCopyBytes(ir,&size,sizeof size) || size<4 || size>nbGLLimit-4)return nbGLRefuse(@"invalid length prefix");
++ NSMutableData *snapshot=[NSMutableData dataWithLength:(size_t)size+4];
++ if(!nbGLCopyBytes(ir,snapshot.mutableBytes,snapshot.length) || memcmp(snapshot.bytes,&size,4))return nbGLRefuse(@"unreadable GLVM record");
++ if(inputs){
++  size_t n=dispatch_data_get_size(inputs);
++  if(n<2 || n>2+2*UINT16_MAX)return nbGLRefuse(@"invalid input description length");
++  const void *bytes=nullptr;
++  __attribute__((objc_precise_lifetime)) dispatch_data_t map=dispatch_data_create_map(inputs,&bytes,&n);
++  uint16_t count=0;if(!map || !bytes)return nbGLRefuse(@"unreadable input description");
++  memcpy(&count,bytes,2);
++  if(n!=2+2*(size_t)count)return nbGLRefuse(@"input description count differs from length");
++ }
++ return nbGLFunction(snapshot,inputs,stage,nil);
+ }
+ - (id<MTLLibrary>)newLibraryWithData:(dispatch_data_t)data error:(NSError **)error {
+  const void *bytes=nullptr;size_t size=0;dispatch_data_t mapped=dispatch_data_create_map(data,&bytes,&size);
+@@ -8526,7 +8650,7 @@
+  }
+  if(reflection && wantsReflection(options)) {
+   NmbComputePipelineDescriptor p={};p.function=built.handle;p.max_call_stack_depth=1;
+-  *reflection=(MTLComputePipelineReflection *)computeReflection(&p);
++  *reflection=(MTLComputePipelineReflection *)computeReflection(&p,function);
+  }
+  nbNotePipeline(true,true,nowUs()-pipelineBegan,0,0,0,((NBFunction *)function).name.UTF8String,"-","");
+  NBComputePipeline *state=[NBComputePipeline new];state.handle=handle;gPipelines++;if(error)*error=nil;return (id<MTLComputePipelineState>)state;
+@@ -8552,7 +8676,7 @@
+   computeRefused(d.computeFunction,lastError());
+   return failWith<id<MTLComputePipelineState>>(error,@"compute pipeline",nil);
+  }
+- if(reflection && wantsReflection(options))*reflection=(MTLComputePipelineReflection *)computeReflection(&p,&binaries);
++ if(reflection && wantsReflection(options))*reflection=(MTLComputePipelineReflection *)computeReflection(&p,d.computeFunction,&binaries);
+  NBComputePipeline *state=[NBComputePipeline new];state.handle=handle;state.label=d.label;gPipelines++;
+  if(error)*error=nil;return (id<MTLComputePipelineState>)state;
+ }
+@@ -8689,7 +8813,7 @@
+  const auto binaries=p->binaryLinks();
+  NmbRenderPipeline *handle=nmb_render_pipeline_new_with_binaries(gDevice,p,&creation,binaryStages,binaries.data());gTimePipeline.add(pipelineBegan);
+  nbLastProgram(&programVs,&programFs);
+- if(handle && reflection && wantsReflection(options))*reflection=(MTLRenderPipelineReflection *)renderReflection(p);
++ if(handle && reflection && wantsReflection(options))*reflection=(MTLRenderPipelineReflection *)renderReflection(p,d);
+  delete p;
+  std::string cost=gJournalPath.empty()?std::string():NBCost::now().since(costBegan);
+  if(!gJournalPath.empty()) {   // what the shader cache did for this making: artifacts found, not found, handed to the directory
+@@ -8987,8 +9111,10 @@
+  const char *setting=getenv("NAM_DEVICE_LIBRARY_DESCRIPTOR");
+  id preference=setting?@(setting):[[NSUserDefaults standardUserDefaults] objectForKey:@"NAM_DEVICE_LIBRARY_DESCRIPTOR"];
+  const bool libraryDescriptors=!preference || [preference boolValue];
++ const char *glSwitch=getenv("NAM_GL_COREIR");
+  for(unsigned i=0;i<count;i++) {
+   SEL selector=method_getName(methods[i]);
++  if(glSwitch && !strcmp(glSwitch,"0") && selector==sel_registerName("newFunctionWithGLCoreIR:inputsDescription:functionType:"))continue;
+   if(!libraryDescriptors && (selector==@selector(newLibraryWithDescriptor:error:) ||
+      selector==@selector(newLibraryWithDescriptor:destinationBinaryArchive:error:) ||
+      selector==@selector(newLibraryWithDescriptor:completionHandler:)))continue;

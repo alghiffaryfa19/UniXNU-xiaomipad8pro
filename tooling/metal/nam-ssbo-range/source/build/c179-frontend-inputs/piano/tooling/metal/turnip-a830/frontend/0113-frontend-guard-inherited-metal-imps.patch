@@ -1,0 +1,217 @@
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -1376,6 +1376,27 @@
+   if(types)return [NSMethodSignature signatureWithObjCTypes:types];
+  }
+  return [NSMethodSignature signatureWithObjCTypes:"@@:"];
++}
++// The runtime uses these encodings for private packed flag structs. Foundation's
++// NSMethodSignature reports them as empty structs, but the arm64 ABI returns the
++// storage unit in x0. Normalize just these return types when forwarding them.
++static NSMethodSignature *bridgeMethodSignature(id self,SEL selector) {
++ if(Method method=class_getInstanceMethod(object_getClass(self),selector)) {
++  const char *types=method_getTypeEncoding(method);
++  if(const char *end=strchr(types,'}');types[0]=='{' && end) {
++   const std::string result(types,end+1);
++   if(result=="{IndirectArgumentBufferCapabilities=b1b1b1b29}") {
++    const std::string signature=std::string("I")+(end+1);
++    return [NSMethodSignature signatureWithObjCTypes:signature.c_str()];
++   }
++   if(result=="{?=b1b1b1b1b1b1b1b57}" || result=="{?=b1b1b1b1b1b1b1b1b1b1b1b53}") {
++    const std::string signature=std::string("Q")+(end+1);
++    return [NSMethodSignature signatureWithObjCTypes:signature.c_str()];
++   }
++  }
++  return [NSMethodSignature signatureWithObjCTypes:types];
++ }
++ return missingSignature(self,selector);
+ }
+ static void logMissing(id self,SEL selector) {
+  const char *receiver=object_getClassName(self),*name=sel_getName(selector);
+@@ -1398,6 +1419,69 @@
+  }
+ }
+ 
++// Reviewed on the desktop Metal implementations. DAG serialization uses self
++// only as its diagnostic context. Sample positions use the NAM sample-count
++// query and a constant table; sparse conversion operates only on arguments.
++// The remaining queries are constant defaults in Metal.
++static bool statelessMetalDeviceMethod(Class base,SEL selector) {
++ if(strcmp(class_getName(base),"_MTLDevice"))return false;
++ return selector==sel_registerName("newDagStringWithGraphs:") ||
++        selector==@selector(getDefaultSamplePositions:count:) ||
++        selector==@selector(convertSparsePixelRegions:toTileRegions:withTileSize:alignmentMode:numRegions:) ||
++        selector==@selector(convertSparseTileRegions:toPixelRegions:withTileSize:numRegions:) ||
++        selector==@selector(sparseTileSizeInBytes) ||
++        selector==sel_registerName("isMsaa32bSupported") || selector==sel_registerName("llvmVersion") ||
++        selector==sel_registerName("requiresRaytracingEmulation") ||
++        selector==sel_registerName("requiresMeshShaderEmulation");
++}
++
++// A failed initializer consumes its +1 receiver. Message forwarding can
++// return nil, but it cannot infer the init family's ownership convention.
++static id __attribute__((ns_returns_retained)) refuseMetalInitializer(id __attribute__((ns_consumed)) self,SEL selector) {
++ logMissing(self,selector);
++ return nil;
++}
++
++// These objects keep their state in NAM. A Metal implementation reached by
++// inheritance may access Apple storage, even when the selector looks like a
++// simple property. Interpose on the subclass only and keep the original ABI.
++static std::unordered_set<SEL> gDeviceMetalFallbacks;
++static void guardMetalSuperclass(Class cls,std::unordered_set<SEL> *fallbacks=nullptr) {
++ Class root=objc_getClass("NSObject");
++ for(Class base=class_getSuperclass(cls);base && base!=root;base=class_getSuperclass(base)) {
++  const char *image=class_getImageName(base);
++  if(!image || !strstr(image,"/Metal.framework/"))continue;
++  unsigned count=0;
++  Method *methods=class_copyMethodList(base,&count);
++  for(unsigned i=0;i<count;i++) {
++   Method method=methods[i];
++   SEL selector=method_getName(method);
++   if(class_getInstanceMethod(cls,selector)!=method)continue;
++   const char *name=sel_getName(selector);
++   // ObjC dispatches C++ construction and destruction for the actual ivars.
++   if(!strncmp(name,".cxx_",5))continue;
++   if(statelessMetalDeviceMethod(base,selector))continue;
++   Method rootMethod=class_getInstanceMethod(root,selector);
++   if(rootMethod) {
++    class_addMethod(cls,selector,method_getImplementation(rootMethod),method_getTypeEncoding(rootMethod));
++    continue;
++   }
++   const char *types=method_getTypeEncoding(method);
++   while(*name=='_')++name;
++   const bool initializer=types[0]=='@' && !strncmp(name,"init",4) && !(name[4]>='a' && name[4]<='z');
++   if(class_addMethod(cls,selector,initializer?(IMP)refuseMetalInitializer:(IMP)_objc_msgForward,types) && fallbacks)
++    fallbacks->insert(selector);
++  }
++  free(methods);
++ }
++}
++
++__attribute__((visibility("hidden")))
++bool nativeBridgeHasMetalFallback(Class cls,SEL selector) {
++ // Census can wrap the IMP as soon as the class is registered.
++ return cls==object_getClass(gDeviceObject) && gDeviceMetalFallbacks.count(selector);
++}
++
+ @interface NBObject : NSObject
+ @property(atomic,copy) NSString *label;
+ @end
+@@ -1978,6 +2062,8 @@
+ @property(nonatomic) uint64_t registry;
+ @end
+ @implementation NBSharedTextureHandle
++- (NSMethodSignature *)methodSignatureForSelector:(SEL)selector {return bridgeMethodSignature(self,selector);}
++- (void)forwardInvocation:(NSInvocation *)invocation {answerMissing(self,invocation);}
+ + (BOOL)supportsSecureCoding {return YES;}
+ - (NSString *)label {return _textureLabel;}
+ - (id<MTLDevice>)device {return gDeviceObject;}
+@@ -2350,7 +2436,7 @@
+ // struct type from a plain one by its class).
+ #define NB_REFLECTION_ANSWERS_MISSING \
+  - (NSMethodSignature *)methodSignatureForSelector:(SEL)selector { \
+-  NSMethodSignature *signature=[super methodSignatureForSelector:selector];return signature?signature:missingSignature(self,selector); \
++  return bridgeMethodSignature(self,selector); \
+  } \
+  - (void)forwardInvocation:(NSInvocation *)invocation {answerMissing(self,invocation);}
+ @interface NBFunctionType : MTLType
+@@ -3457,6 +3543,8 @@
+ @property(nonatomic,copy) NSString *eventLabel;
+ @end
+ @implementation NBSharedEventHandle
++- (NSMethodSignature *)methodSignatureForSelector:(SEL)selector {return bridgeMethodSignature(self,selector);}
++- (void)forwardInvocation:(NSInvocation *)invocation {answerMissing(self,invocation);}
+ + (BOOL)supportsSecureCoding {return YES;}
+ - (NSString *)label {return _eventLabel;}
+ - (instancetype)initWithCoder:(NSCoder *)coder {
+@@ -6340,8 +6428,7 @@
+ // ---- pipeline reflection ----
+ // The `reflection:` of a pipeline's creation, from the runtime's JSON (nmb_*_pipeline_reflection): subclasses of Metal's own reflection
+ // classes (MTLArgument, which also answers MTLBinding's selectors, MTLStructType, MTLStructMember, MTLArrayType, MTLPointerType,
+-// MTLTextureReferenceType and the pipeline reflections), so a caller's class checks pass and a getter not answered here is the base
+-// class's. GFXBench's NGL engine (Aztec Ruins) reads every uniform's offset and every texture's index from it: without it, it binds
++// MTLTextureReferenceType and the pipeline reflections), so a caller's class checks pass. GFXBench's NGL engine (Aztec Ruins) reads every uniform's offset and every texture's index from it: without it, it binds
+ // nothing and every draw reads zeros.
+ @class NBStructType,NBArrayType,NBPointerType,NBTextureReferenceType;
+ static NSUInteger reflectionValue(NSDictionary *json,NSString *key) {return [json[key] unsignedIntegerValue];}
+@@ -7306,6 +7393,32 @@
+ @interface NBDeviceMethods : NSObject
+ @end
+ @implementation NBDeviceMethods
+++ (void)load {
++ // Install these before census or other instrumentation can overlay inherited
++ // methods on the static classes. Queue and command buffer derive from NBObject.
++ const char *const reflections[]={
++  "NBSharedTextureHandle","NBSharedEventHandle",
++  "NBFunctionType","NBFunctionStructType","NBFunctionTextureType",
++  "NBFunctionPointerType","NBFunctionArrayType","NBFunctionStructMember",
++  "NBFunctionArgument","NBTextureReferenceType","NBPointerType",
++  "NBArrayType","NBStructMember","NBStructType","NBArgument",
++  "NBRenderPipelineReflection","NBComputePipelineReflection","NBDeviceArchitecture",
++ };
++ for(const char *name:reflections)if(Class cls=objc_getClass(name))guardMetalSuperclass(cls);
++}
++// The bridge serializes asynchronous pipeline work. The Metal 3 preference
++// round-trips without enabling Apple's compiler or changing the task count.
++static std::atomic<BOOL> gShouldMaximizeConcurrentCompilation{NO};
++- (BOOL)shouldMaximizeConcurrentCompilation {return gShouldMaximizeConcurrentCompilation.load(std::memory_order_relaxed);}
++- (void)setShouldMaximizeConcurrentCompilation:(BOOL)should {
++ gShouldMaximizeConcurrentCompilation.store(should,std::memory_order_relaxed);
++}
++- (NSUInteger)maximumConcurrentCompilationTaskCount {return 1;}
++// Metal's base accepts registration for the integrated device. The plugin
++// owns the accelerator service for the lifetime of the NAM device.
++- (BOOL)_registerInterestNotification {return YES;}
++- (BOOL)isBCTextureCompressionSupported {return [(id<MTLDevice>)self supportsBCTextureCompression];}
++- (BOOL)isFloat32FilteringSupported {return [(id<MTLDevice>)self supports32BitFloatFiltering];}
+ - (id)newGLDrawable { return [NBGLDrawable new]; }
+ - (NSString *)name {return gName;}
+ // MPSCore reads the GPU core count of every Apple GPU family (no count: no MPS device, and its image cache is nil); the Adreno's
+@@ -7452,7 +7565,7 @@
+  return (id<MTL4CounterHeap>)heap;
+ }
+ - (BOOL)respondsToSelector:(SEL)selector {
+- if(selector==sel_registerName("targetDeviceInfo"))return NO;   // the inherited _MTLDevice one, NULL without IOGPU
++ if(selector==sel_registerName("targetDeviceInfo"))return NO;   // no Apple compiler target data
+  return [super respondsToSelector:selector];
+ }
+ // Core Image's CIMetalDeviceGetLimits reads both (Apple's GPU devices answer them; _MTLDevice does not): without them every CIContext
+@@ -7487,7 +7600,7 @@
+ // The original discovery (_MTLAddDevice) runs these four on every device it registers. The target's own versions fill the base class's limits
+ // and feature tables from a hardware profile (`featureProfile`, `indirectArgumentBufferCapabilities`, a table of Apple GPUs) that this device
+ // has not got: running them would claim an Apple GPU's capabilities. They are empty here, so a limit or feature the runtime measured is answered
+-// by this file's own answers (installAnswers) and any other stays the base class's neutral 0/NO. Nothing is claimed that nothing measured.
++// by this file's own answers (installAnswers).
+ - (void)initLimits {}
+ - (void)initFeatureQueries {}
+ - (void)initGPUFamilySupport {}
+@@ -7499,8 +7612,7 @@
+  return MTLSizeMake(s[0],s[1],s[2]);
+ }
+ - (NSMethodSignature *)methodSignatureForSelector:(SEL)selector {
+- NSMethodSignature *signature=[super methodSignatureForSelector:selector];
+- return signature?signature:missingSignature(self,selector);
++ return bridgeMethodSignature(self,selector);
+ }
+ - (void)forwardInvocation:(NSInvocation *)invocation {answerMissing(self,invocation);}
+ - (id<MTLEvent>)newEvent {
+@@ -8347,7 +8459,9 @@
+   case NMB_ANSWER_FLAG_ARG: class_addMethod(cls,sel,(IMP)flagArgAnswer,"B24@0:8Q16");break;
+   }
+  }
+- if(Method family=class_getInstanceMethod(cls,@selector(supportsFamily:))) {
++ SEL familySelector=@selector(supportsFamily:);
++ Method family=class_getInstanceMethod(cls,familySelector);
++ if(family && family!=class_getInstanceMethod(class_getSuperclass(cls),familySelector)) {
+   gFamilyAnswer=(BOOL (*)(id,SEL,NSInteger))method_getImplementation(family);
+   method_setImplementation(family,(IMP)familyForCaller);
+  }
+@@ -8413,6 +8527,7 @@
+    {"NBArgument","MTLBinding"},{"NBReflectedBuffer","MTLBufferBinding"},
+    {"NBReflectedTexture","MTLTextureBinding"},{"NBReflectedThreadgroup","MTLThreadgroupBinding"}};
+   for(const auto &c:conformances){Class k=objc_getClass(c[0]);Protocol *pr=objc_getProtocol(c[1]);if(k&&pr)class_addProtocol(k,pr);}}
++ guardMetalSuperclass(cls,&gDeviceMetalFallbacks);
+  objc_registerClassPair(cls);
+  gDeviceObject=[cls new];
+  return gDeviceObject;

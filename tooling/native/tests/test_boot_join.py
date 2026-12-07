@@ -622,8 +622,13 @@ int main(void) {
         with tempfile.TemporaryDirectory() as d:
             path = Path(d)
             (path / 'driver.cpp').write_text(driver)
-            subprocess.run(['xcrun', 'clang++', '-std=c++20', *HOST_FLAGS, '-I', str(W), '-c',
-                            str(path / 'driver.cpp'), '-o', str(path / 'driver.o')], check=True, capture_output=True)
+            # -idirafter (not -I) so the repo root cannot shadow libc++ headers; a root-level "version"
+            # file (0.2.0-dp2) otherwise replaces libc++'s <version> and the include chain fails to parse.
+            compile_cmd = ['xcrun', 'clang++', '-std=c++20', *HOST_FLAGS, '-idirafter', str(W), '-c',
+                           str(path / 'driver.cpp'), '-o', str(path / 'driver.o')]
+            completed = subprocess.run(compile_cmd, capture_output=True, text=True)
+            self.assertEqual(completed.returncode, 0,
+                             f'driver fixture did not compile:\n{completed.stderr}')
             (path / 'test.m').write_text(source)
             subprocess.run(['xcrun', 'clang', *HOST_FLAGS, '-fobjc-arc', '-I', str(W),
                             str(path / 'test.m'), str(path / 'driver.o'), '-framework', 'Foundation', '-framework', 'CoreWLAN',

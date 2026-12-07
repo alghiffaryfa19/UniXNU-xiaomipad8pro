@@ -1,0 +1,65 @@
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -4704,7 +4704,6 @@
+   if(!parent || ended || parent.ended){[_target.commandBuffer refuse:@"parallel render child endEncoding twice"];return;}
+   RecordParallelCalls capture(recording);
+   [_target closeDebugGroups];
+-  [_target recordEncoderInfo];
+   ended=YES;
+  }
+ }
+@@ -4749,19 +4748,27 @@
+   _ended=YES;
+   NBRenderEncoder *root=_root;
+   NSArray<NBParallelChild *> *children=[_children copy];
+-  for(NBParallelChild *child in children)
+-   if(!child->ended)[root.commandBuffer refuse:@"parallel render child must end before its parent"];
++  bool complete=true;
++  for(NBParallelChild *child in children)complete=complete && child->ended;
+   [_children removeAllObjects];
+   root.label=self.label;
+-  ENCODE(bool first=true;
+-         for(NBParallelChild *child in children) {
+-          if(!first && ![root check:nmb_render_next_parallel_child(root.handle) what:"parallel render child"])break;
+-          first=false;
+-          child.target.handle=root.handle;
+-          for(auto &call:child->recording)call();
+-          child.target.handle=nullptr;
+-          child->recording.clear();
+-         });
++  if(!complete) {
++   [root.commandBuffer refuse:@"parallel render child must end before its parent"];
++   for(NBParallelChild *child in children)child->recording.clear();
++  } else {
++   for(NBParallelChild *child in children)[child.target recordEncoderInfo];
++   ENCODE(bool first=true,failed=false;
++          for(NBParallelChild *child in children) {
++           if(!failed && !first)failed=![root check:nmb_render_next_parallel_child(root.handle) what:"parallel render child"];
++           first=false;
++           if(!failed) {
++            child.target.handle=root.handle;
++            for(auto &call:child->recording)call();
++            child.target.handle=nullptr;
++           }
++           child->recording.clear();
++          });
++  }
+   [root endEncoding];
+   root.commandBuffer.parallelEncoderActive=NO;
+  }
+@@ -5237,6 +5244,7 @@
+  return [self blitCommandEncoder];
+ }
+ - (id<MTLParallelRenderCommandEncoder>)parallelRenderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)descriptor {
++ if(!descriptor){[self refuse:@"a parallel render pass descriptor is required"];return nil;}
+  NBRenderEncoder *root=(NBRenderEncoder *)[self renderCommandEncoderWithDescriptor:descriptor];
+  if(!root)return nil;
+  NBParallelRenderEncoder *parallel=[NBParallelRenderEncoder new];
+@@ -5447,6 +5455,7 @@
+    _residentAllocations=allocations;
+    _residencySets=nil;
+   }
++  if(self.parallelEncoderActive)[self refuse:@"parallel render encoder must end before commit"];
+   while(_debugGroups.count)[self popDebugGroup];
+   if(!self.queueSlot)self.queueSlot=[_queue reserveSubmission:self];
+   dispatch_group_enter(_submissionGate);

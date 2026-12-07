@@ -1,0 +1,63 @@
+# SPDX-License-Identifier: MIT
+# Adapted from AdrenoMetal 364b42f6c3c9a0d73ca5a70495c2457a7ce28b27.
+--- NativeBridgeMetalFrontend.mm
++++ NativeBridgeMetalFrontend.mm
+@@ -5045,6 +5045,14 @@
+ - (void)setVertexBytes:(const void *)p length:(NSUInteger)n atIndex:(NSUInteger)i {[self bytes:p length:n index:i stage:1];}
+ - (void)setFragmentBytes:(const void *)p length:(NSUInteger)n atIndex:(NSUInteger)i {[self bytes:p length:n index:i stage:2];}
+ - (void)setVertexTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {[self texture:t index:i stage:1];}
++// SPDX-License-Identifier: MIT
++// Adapted from AdrenoMetal 364b42f (Dawn encoder selectors).
++- (void)nb_setVertexTextures:(const id<MTLTexture> __unsafe_unretained [])textures withRange:(NSRange)range {
++ if(range.length && (!textures || range.location>UINT32_MAX || range.length-1>UINT32_MAX-range.location)){
++  [self.commandBuffer refuse:@"invalid vertex texture range"];return;
++ }
++ for(NSUInteger i=0;i<range.length;++i)[self setVertexTexture:textures[i] atIndex:range.location+i];
++}
+ - (void)setFragmentTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {[self texture:t index:i stage:2];}
+ - (void)setFragmentTextures:(const id<MTLTexture> __unsafe_unretained [])t withRange:(NSRange)r {
+  for(NSUInteger k=0;k<r.length;k++)[self texture:t[k] index:r.location+k stage:2];
+@@ -5643,7 +5651,34 @@
+  ENCODE(NmbTexture *handle=[self.commandBuffer readTexture:texture];
+         if(handle)[self check:nmb_blit_sync_texture(self.handle,handle,slice,level) what:"synchronizeTexture:slice:level:"]);
+ }
+-@end
++// The access hints require no layout change on this backend.
++- (void)nb_optimizeContents:(id<MTLTexture>)texture {
++ if(![(id)texture isKindOfClass:[NBTexture class]])[self.commandBuffer refuse:@"invalid texture optimization hint"];
++}
++- (void)nb_optimizeContents:(id<MTLTexture>)texture slice:(NSUInteger)slice level:(NSUInteger)level {
++ if(![(id)texture isKindOfClass:[NBTexture class]]){
++  [self.commandBuffer refuse:@"invalid texture optimization hint"];return;
++ }
++ const bool cube=texture.textureType==MTLTextureTypeCube || texture.textureType==MTLTextureTypeCubeArray;
++ if(level>=texture.mipmapLevelCount || (cube?slice/6:slice)>=texture.arrayLength)
++  [self.commandBuffer refuse:@"invalid texture subresource for optimization hint"];
++}
++@end
++
++static void installDawnEncoderSelectors() {
++ Class render=[NBRenderEncoder class],blit=[NBBlitEncoder class];
++ const struct { Class cls; SEL selector; SEL implementation; } methods[]={
++  {render,@selector(setVertexTextures:withRange:),@selector(nb_setVertexTextures:withRange:)},
++  {blit,@selector(optimizeContentsForGPUAccess:),@selector(nb_optimizeContents:)},
++  {blit,@selector(optimizeContentsForCPUAccess:),@selector(nb_optimizeContents:)},
++  {blit,@selector(optimizeContentsForGPUAccess:slice:level:),@selector(nb_optimizeContents:slice:level:)},
++  {blit,@selector(optimizeContentsForCPUAccess:slice:level:),@selector(nb_optimizeContents:slice:level:)},
++ };
++ for(const auto &entry:methods) {
++  Method method=class_getInstanceMethod(entry.cls,entry.implementation);
++  class_addMethod(entry.cls,entry.selector,method_getImplementation(method),method_getTypeEncoding(method));
++ }
++}
+ 
+ static void completed(void *context);
+ static void scheduled(void *context);
+@@ -9577,6 +9612,7 @@
+  }
+  free(methods);
+  native_bridge_metal_install_device_icb(cls);
++ installDawnEncoderSelectors();
+  if(options.webGPUUpstream)
+   class_addMethod([NBRenderEncoder class],sel_registerName("textureBarrier"),(IMP)legacyTextureBarrier,"v@:");
+  installAnswers(cls);class_addProtocol(cls,@protocol(MTLDevice));

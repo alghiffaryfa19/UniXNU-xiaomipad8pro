@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// Build: clang++ -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -x c++ duplex_timing_model_host.cpp -x c ../AudioLive.c ../AudioSpkProt.c ../AudioSession.c ../AudioAmps.c ../Fs19xx.c ../AudioSha256.c ../AudioSequence.c ../PianoAudioReach.c ../PianoGpr.c ../AudioSafety.c ../AudioDspLink.c ../../PianoPower/QcomGlink.c -lm -o /tmp/duplex_timing_model_host && /tmp/duplex_timing_model_host
+// Build: clang++ -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -x c++ duplex_timing_model_host.cpp -x c ../AudioLive.c ../AudioSpkProt.c ../AudioMicNs.c ../AudioSession.c ../AudioAmps.c ../Fs19xx.c ../AudioSha256.c ../AudioSequence.c ../PianoAudioReach.c ../PianoGpr.c ../AudioSafety.c ../AudioDspLink.c ../../PianoPower/QcomGlink.c -lm -o /tmp/duplex_timing_model_host && /tmp/duplex_timing_model_host
 // Offline Goal 6/7 regression test. Active duplex tablet qualification is HOLD.
 // AudioTiming, AudioLive, AudioSpkProt, FS19xx and QcomGlink supply the real
 // geometry, graph commands, gain limits and protocol. HAL deadlines, PCM,

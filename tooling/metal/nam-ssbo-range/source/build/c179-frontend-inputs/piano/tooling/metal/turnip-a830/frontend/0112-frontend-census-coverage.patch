@@ -1,0 +1,342 @@
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -55,6 +55,9 @@
+ extern "C" bool nmb_buffer_is_aliasable(const NmbBuffer *);
+ extern "C" bool nmb_texture_make_aliasable(const NmbTexture *);
+ extern "C" bool nmb_texture_is_aliasable(const NmbTexture *);
++extern "C" uint32_t nmb_texture_swizzle_key(const NmbTexture *);
++extern "C" bool nmb_command_buffer_may_write_texture(const NmbCommandBuffer *,const NmbTexture *);
++extern "C" uint32_t nmb_function_constant_bytes(uint64_t);
+ 
+ extern "C" const uint8_t *nmb_dynamic_library_air(const NmbDynamicLibrary *,size_t *);
+ extern "C" bool nmb_dynamic_library_serialize(const NmbDynamicLibrary *,const char *);
+@@ -1414,6 +1417,8 @@
+ // caller's usual resource synchronization. Storage dependency checks are in the runtime.
+ static NSMutableSet *gInFlight;
+ static void waitForResource(id resource);
++@class NBTexture;
++static bool textureWriteComplete(NBTexture *texture);
+ // Resource SPI the runtime has no state for: no protected content (Metal's default options), and no owner transfer
+ // (memory attribution is the kernel driver's, by the importing task), refused as not supported.
+ #define NB_RESOURCE_SPI \
+@@ -2038,6 +2043,17 @@
+ - (void)dealloc {_residency.reset();nmb_texture_release(_handle);if(_surface){if(_counted)IOSurfaceDecrementUseCount(_surface);CFRelease(_surface);}}
+ - (void)countUse {if(_surface && !_counted && gCountsSurfaceUse){IOSurfaceIncrementUseCount(_surface);_counted=YES;}}
+ - (MTLTextureType)textureType {return (MTLTextureType)_descriptor.type;}
++- (uint32_t)swizzleKey {
++ auto lease=[self residentLease];
++ const NmbTexture *texture=lease?lease->handle:[self hasResidency]?nullptr:self.handle;
++ return texture?nmb_texture_swizzle_key(texture):0x05040302;
++}
++- (MTLTextureSwizzleChannels)swizzle {
++ const uint32_t key=[self swizzleKey];
++ return {(MTLTextureSwizzle)(key&0xff),(MTLTextureSwizzle)((key>>8)&0xff),
++         (MTLTextureSwizzle)((key>>16)&0xff),(MTLTextureSwizzle)(key>>24)};
++}
++- (BOOL)isWriteComplete {return textureWriteComplete(self);}
+ // The word an argument buffer holds for the texture (MTLArgumentEncoder writes the same); a view has its own.
+ - (MTLResourceID)gpuResourceID {MTLResourceID id_;id_._impl=nmb_texture_resource_id(self.handle);return id_;}
+ - (MTLPixelFormat)pixelFormat {return (MTLPixelFormat)(_pvrtc?_pvrtc:_descriptor.format);}
+@@ -2687,24 +2703,6 @@
+  Method method=class_getInstanceMethod(object_getClass(object),selector);
+  return method && !strcmp(method_getTypeEncoding(method),encoding);
+ }
+-// Bytes of a function constant of MTLDataType `type` (scalars and 2/4-wide vectors; 3-wide vectors are not qualified).
+-static uint64_t constantBytes(uint64_t type) {
+- switch(type) {
+-  case 3:case 29:case 33:return 4;
+-  case 4:case 30:case 34:return 8;
+-  case 6:case 32:case 36:return 16;
+-  case 16:case 37:case 41:return 2;
+-  case 17:case 38:case 42:return 4;
+-  case 19:case 40:case 44:return 8;
+-  case 45:case 49:case 53:return 1;
+-  case 46:case 50:case 54:return 2;
+-  case 48:case 52:case 56:return 4;
+-  case 81:case 85:return 8;
+-  case 82:case 86:return 16;
+-  case 84:case 88:return 32;
+-  default:return 0;
+- }
+-}
+ static std::string quartzCoreCallers();
+ // A Core Image kernel library (metallib file_type 1: ci_stdlib, ci_filters, ci_raw, ci_stdlib_h) lists its kernels as TYPE 5 entries over
+ // one shared module. Metal names none of them (functionNames is empty) yet answers newFunctionWithName: and
+@@ -2737,7 +2735,7 @@
+    if(error)*error=nbError(@"unqualified constant value ABI");return nil;
+   }
+   id<NBOriginalConstantValue> v=value;
+-  const uint64_t bytes=constantBytes(v.dataType);
++  const uint32_t bytes=nmb_function_constant_bytes(v.dataType);
+   if(!bytes || !v.data){if(error)*error=nbError([NSString stringWithFormat:@"constant type %lu is not qualified",(unsigned long)v.dataType]);return nil;}
+   constants.push_back({v.dataType,group?0:v.index,group?v.name.UTF8String:nullptr,v.data,bytes});
+  }
+@@ -2949,7 +2947,13 @@
+ extern "C" bool nmb_visible_tables_bind(NmbEncoder *,const NmbArgumentEncoder *,uint32_t,const NmbVisibleTable *const *,uint32_t,size_t);
+ extern "C" bool nmb_function_handle_matches(const NmbFunctionHandle *,const NmbFunctionHandle *);
+ extern "C" NmbComputePipeline *nmb_compute_pipeline_add_binary(const NmbComputePipeline *,NmbFunction *const *,size_t);
+-extern "C" NmbRenderPipeline *nmb_render_pipeline_new_linkable(NmbDevice *,const NmbRenderPipelineDescriptor *,const NmbPipelineOptions *,uint64_t);
++struct NmbFunctionArray {NmbFunction *const *functions;uint64_t count;};
++extern "C" NmbRenderPipeline *nmb_render_pipeline_new_with_binaries(NmbDevice *,const NmbRenderPipelineDescriptor *,const NmbPipelineOptions *,uint64_t,const NmbFunctionArray *);
++extern "C" NmbComputePipeline *nmb_compute_pipeline_new_with_binaries(NmbDevice *,const NmbComputePipelineDescriptor *,const NmbPipelineOptions *,const NmbFunctionArray *);
++extern "C" NmbReflection *nmb_render_pipeline_reflection_with_binaries(const NmbRenderPipelineDescriptor *,const NmbFunctionArray *);
++extern "C" NmbReflection *nmb_compute_pipeline_reflection_with_binaries(const NmbComputePipelineDescriptor *,const NmbFunctionArray *);
++extern "C" bool nmb_binary_archive_add_render_with_binaries(NmbBinaryArchive *,const NmbRenderPipelineDescriptor *,const NmbFunctionArray *);
++extern "C" bool nmb_binary_archive_add_compute_with_binaries(NmbBinaryArchive *,const NmbComputePipelineDescriptor *,const NmbFunctionArray *);
+ extern "C" NmbRenderPipeline *nmb_render_pipeline_add_binary(const NmbRenderPipeline *,NmbFunction *const *,size_t,NmbFunction *const *,size_t);
+ 
+ __attribute__((visibility("hidden")))
+@@ -3619,7 +3623,7 @@
+ @property(nonatomic) NmbQueue *handle;
+ @property(atomic,strong) dispatch_queue_t completionQueue;   // SPI: where command buffers' handlers run (nil: the runtime's thread)
+ - (uint64_t)reserveSubmission:(NBCommandBuffer *)buffer;
+-- (void)readyToSubmit:(uint64_t)slot;
++- (void)readyToSubmit:(uint64_t)slot hold:(BOOL)hold;
+ - (void)cancelSubmission:(uint64_t)slot;
+ - (NSSet *)residencySetsSnapshot;
+ @end
+@@ -4221,6 +4225,18 @@
+ }
+ // Held while a resource wait reads an in-flight command buffer's runtime handle and while a locally refused command buffer frees it.
+ static std::mutex gRuntimeHandleLock;
++static bool textureWriteComplete(NBTexture *texture) {
++ encodeDrain();
++ auto lease=[texture residentLease];
++ const NmbTexture *handle=lease?lease->handle:[texture hasResidency]?nullptr:texture.handle;
++ if(!handle)return true;
++ NSArray *pending;@synchronized(gInFlight){pending=gInFlight.allObjects;}
++ for(NBCommandBuffer *commandBuffer in pending) {
++  std::lock_guard<std::mutex> guard(gRuntimeHandleLock);
++  if(commandBuffer.handle && nmb_command_buffer_may_write_texture(commandBuffer.handle,handle))return false;
++ }
++ return true;
++}
+ static void waitForResource(id resource) {
+  encodeDrain();   // every committed command buffer's uses recorded
+  const uint64_t began=nowUs();
+@@ -5806,7 +5822,9 @@
+    [self refuse:@"invalid command buffer residency sets"];
+  }
+ }
+-- (void)commit {
++- (void)commit { [self commitWithHold:NO]; }
++- (void)commitAndHold { [self commitWithHold:YES]; }
++- (void)commitWithHold:(BOOL)hold {
+  @synchronized(self) {
+   if(self.committed){NBLOG(@"native-metal: commit twice");return;}
+   NSSet *queueSets=[_queue residencySetsSnapshot];
+@@ -5836,7 +5854,7 @@
+  }
+  @synchronized(gInFlight){[gInFlight addObject:self];}
+  surfaceTicket=surfacesync::begin(_surfaces,_writtenSurfaces);   // before the commit returns: the caller may lock a surface next
+- ENCODE([self->_queue readyToSubmit:self.queueSlot]);
++ ENCODE([self->_queue readyToSubmit:self.queueSlot hold:hold]);
+  encodeFlush();
+ }
+ - (void)waitForSubmission {
+@@ -5969,10 +5987,12 @@
+  uint64_t slot;
+  __weak NBCommandBuffer *buffer;
+  bool ready;
++ bool held;
+ };
+ @implementation NBQueue {
+  std::deque<NBSubmission> _submissions;
+  uint64_t _lastSlot;
++ uint64_t _submitThrough;
+  bool _submitting;
+  NSMutableSet *_residencySets;
+ }
+@@ -5998,7 +6018,7 @@
+ - (uint64_t)reserveSubmission:(NBCommandBuffer *)buffer {
+  @synchronized(self) {
+   const uint64_t slot=++_lastSlot;
+-  _submissions.push_back({slot,buffer,false});
++  _submissions.push_back({slot,buffer,false,false});
+   return slot;
+  }
+ }
+@@ -6013,7 +6033,7 @@
+    while(!_submissions.empty()) {
+     const NBSubmission &head=_submissions.front();
+     buffer=head.buffer;
+-    if(buffer && !head.ready){buffer=nil;break;}
++    if(buffer && (!head.ready || (head.held && head.slot>_submitThrough))){buffer=nil;break;}
+     _submissions.pop_front();
+     if(buffer)break;
+    }
+@@ -6029,10 +6049,14 @@
+   dispatch_group_leave(buffer.submissionGate);
+  }
+ }
+-- (void)readyToSubmit:(uint64_t)slot {
++- (void)readyToSubmit:(uint64_t)slot hold:(BOOL)hold {
+  @synchronized(self) {
+   auto entry=std::find_if(_submissions.begin(),_submissions.end(),[=](const NBSubmission &s){return s.slot==slot;});
+-  if(entry!=_submissions.end())entry->ready=true;
++  if(entry!=_submissions.end()) {
++   entry->ready=true;
++   entry->held=hold;
++   if(!hold)_submitThrough=std::max(_submitThrough,slot);
++  }
+  }
+  [self drainSubmissions];
+ }
+@@ -6210,7 +6234,13 @@
+ }
+ // A render pipeline descriptor in the bridge's form; false, with the error, for a function of another device.
+ // A render descriptor with the storage its linked-function arrays point into (it outlives every call that reads the descriptor).
+-struct NBRenderDescriptor : NmbRenderPipelineDescriptor {std::vector<NmbFunction *> linked[4];std::vector<NmbDynamicLibrary *> preloaded[2];};
++struct NBRenderDescriptor : NmbRenderPipelineDescriptor {
++ std::vector<NmbFunction *> linked[4],binaries[2];
++ std::vector<NmbDynamicLibrary *> preloaded[2];
++ std::array<NmbFunctionArray,2> binaryLinks() const {
++  return {{{binaries[0].data(),binaries[0].size()},{binaries[1].data(),binaries[1].size()}}};
++ }
++};
+ // A stage's preloaded dynamic libraries as handles; false for one of another device.
+ static bool preloadedHandles(NSArray<id<MTLDynamicLibrary>> *libraries,std::vector<NmbDynamicLibrary *> &out) {
+  for(id<MTLDynamicLibrary> l in libraries){if(![(id)l isKindOfClass:[NBDynamicLibrary class]] || ![(NBDynamicLibrary *)l handle])return false;auto handle=[(NBDynamicLibrary *)l handle];if(std::find(out.begin(),out.end(),handle)==out.end())out.push_back(handle);}
+@@ -6232,10 +6262,11 @@
+  MTLLinkedFunctions *stages[2]={d.vertexLinkedFunctions,d.fragmentLinkedFunctions};
+  for(unsigned stage=0;stage<2;++stage) {
+   MTLLinkedFunctions *linked=stages[stage];
+-  if(linked.binaryFunctions.count || linked.groups.count) {
+-   if(error)*error=nbError(@"render binary/grouped linked functions are not implemented");return false;
++  if(linked.groups.count) {
++   if(error)*error=nbError(@"render grouped linked functions are not implemented");return false;
+   }
+-  if(!linkedHandles(linked.functions,p->linked[stage*2]) || !linkedHandles(linked.privateFunctions,p->linked[stage*2+1])) {
++  if(!linkedHandles(linked.functions,p->linked[stage*2]) || !linkedHandles(linked.privateFunctions,p->linked[stage*2+1]) ||
++     !linkedHandles(linked.binaryFunctions,p->binaries[stage])) {
+    if(error)*error=nbError(@"foreign linked function");return false;
+   }
+  }
+@@ -6502,15 +6533,16 @@
+ }
+ // Metal answers a reflection where the options ask for argument or buffer type information.
+ static bool wantsReflection(MTLPipelineOption options) {return options&(MTLPipelineOptionBindingInfo|MTLPipelineOptionBufferTypeInfo);}
+-static id renderReflection(const NmbRenderPipelineDescriptor *p) {
+- NSDictionary *json=reflectionJSON(nmb_render_pipeline_reflection(p),"render pipeline");
++static id renderReflection(const NBRenderDescriptor *p) {
++ const auto binaries=p->binaryLinks();
++ NSDictionary *json=reflectionJSON(nmb_render_pipeline_reflection_with_binaries(p,binaries.data()),"render pipeline");
+  if(!json)return nil;
+  NBRenderPipelineReflection *reflection=[NBRenderPipelineReflection new];
+  reflection.vertexList=reflectionArguments(json[@"vertex"]);reflection.fragmentList=reflectionArguments(json[@"fragment"]);
+  return reflection;
+ }
+-static id computeReflection(const NmbComputePipelineDescriptor *p) {
+- NSDictionary *json=reflectionJSON(nmb_compute_pipeline_reflection(p),"compute pipeline");
++static id computeReflection(const NmbComputePipelineDescriptor *p,const NmbFunctionArray *binaries=nullptr) {
++ NSDictionary *json=reflectionJSON(nmb_compute_pipeline_reflection_with_binaries(p,binaries),"compute pipeline");
+  if(!json)return nil;
+  NBComputePipelineReflection *reflection=[NBComputePipelineReflection new];reflection.argumentList=reflectionArguments(json[@"bindings"]);
+  return reflection;
+@@ -6747,9 +6779,12 @@
+  if(rebuilt)gZeroRest++;
+  return rebuilt;
+ }
+-// The handles `p` points at live in `linked` and `privateLinked`, which outlive its use.
+-static bool computeDescriptor(MTLComputePipelineDescriptor *d,NmbComputePipelineDescriptor *p,std::vector<NmbFunction *> &linkedStore,
+-                              std::vector<NmbFunction *> &privateStore,std::vector<NmbDynamicLibrary *> &preloadedStore,NSError **error) {
++struct NBComputeDescriptor : NmbComputePipelineDescriptor {
++ std::vector<NmbFunction *> linkedStore,privateStore,binaries;
++ std::vector<NmbDynamicLibrary *> preloadedStore;
++ NmbFunctionArray binaryLinks() const {return {binaries.data(),binaries.size()};}
++};
++static bool computeDescriptor(MTLComputePipelineDescriptor *d,NBComputeDescriptor *p,NSError **error) {
+  if(!d || ![(id)d.computeFunction isKindOfClass:[NBFunction class]] || ![(NBFunction *)d.computeFunction handle]){if(error)*error=nbError(@"foreign compute function");return false;}
+  // Metal may materialize empty stage/linked descriptors on access. Preserve the
+  // default meaning while refusing state this frontend cannot yet represent.
+@@ -6762,18 +6797,19 @@
+  }
+  if(!empty){if(error)*error=nbError(@"compute stage inputs are not implemented");return false;}
+  MTLLinkedFunctions *linked=d.linkedFunctions;
+- if(linked.binaryFunctions.count || linked.groups.count) {
+-  if(error)*error=nbError(@"compute binary/grouped linked functions are not implemented");return false;
++ if(linked.groups.count) {
++  if(error)*error=nbError(@"compute grouped linked functions are not implemented");return false;
+  }
+- if(!preloadedHandles(d.preloadedLibraries,preloadedStore) || !preloadedHandles(d.insertLibraries,preloadedStore)) {
++ if(!preloadedHandles(d.preloadedLibraries,p->preloadedStore) || !preloadedHandles(d.insertLibraries,p->preloadedStore)) {
+   if(error)*error=nbError(@"foreign preloaded library");return false;
+  }
+- p->preloaded=preloadedStore.data();p->preloaded_count=preloadedStore.size();
+- if(!linkedHandles(linked.functions,linkedStore) || !linkedHandles(linked.privateFunctions,privateStore)) {
++ p->preloaded=p->preloadedStore.data();p->preloaded_count=p->preloadedStore.size();
++ if(!linkedHandles(linked.functions,p->linkedStore) || !linkedHandles(linked.privateFunctions,p->privateStore) ||
++    !linkedHandles(linked.binaryFunctions,p->binaries)) {
+   if(error)*error=nbError(@"foreign linked function");return false;
+  }
+- p->linked=linkedStore.data();p->linked_count=linkedStore.size();
+- p->private_linked=privateStore.data();p->private_linked_count=privateStore.size();
++ p->linked=p->linkedStore.data();p->linked_count=p->linkedStore.size();
++ p->private_linked=p->privateStore.data();p->private_linked_count=p->privateStore.size();
+  p->function=[(NBFunction *)d.computeFunction handle];p->max_threads=d.maxTotalThreadsPerThreadgroup;
+  p->multiple_of_execution_width=d.threadGroupSizeIsMultipleOfThreadExecutionWidth;p->indirect=d.supportIndirectCommandBuffers;
+  p->max_call_stack_depth=d.maxCallStackDepth;p->adding_binary_functions=d.supportAddingBinaryFunctions;
+@@ -7018,15 +7054,17 @@
+ - (NSUInteger)options {return 0;}
+ - (BOOL)addRenderPipelineFunctionsWithDescriptor:(MTLRenderPipelineDescriptor *)d error:(NSError **)error {
+  auto *p=new NBRenderDescriptor();
+- const bool ok=renderDescriptor(d,p,error) && nmb_binary_archive_add_render(_handle,p);delete p;
++ const bool valid=renderDescriptor(d,p,error);
++ const auto binaries=p->binaryLinks();
++ const bool ok=valid && nmb_binary_archive_add_render_with_binaries(_handle,p,binaries.data());delete p;
+  if(!ok)return failWith<BOOL>(error,@"archive render pipeline",NO);
+  if(error)*error=nil;return YES;
+ }
+ - (BOOL)addComputePipelineFunctionsWithDescriptor:(MTLComputePipelineDescriptor *)d error:(NSError **)error {
+- NmbComputePipelineDescriptor p={};std::vector<NmbFunction *> linked,privateLinked;
+- std::vector<NmbDynamicLibrary *> preloaded;
+- if(!computeDescriptor(d,&p,linked,privateLinked,preloaded,error))return NO;
+- if(!nmb_binary_archive_add_compute_descriptor(_handle,&p))return failWith<BOOL>(error,@"archive compute pipeline",NO);
++ NBComputeDescriptor p={};
++ if(!computeDescriptor(d,&p,error))return NO;
++ const auto binaries=p.binaryLinks();
++ if(!nmb_binary_archive_add_compute_with_binaries(_handle,&p,&binaries))return failWith<BOOL>(error,@"archive compute pipeline",NO);
+  if(error)*error=nil;return YES;
+ }
+ - (BOOL)serializeToURL:(NSURL *)url error:(NSError **)error {
+@@ -8005,24 +8043,25 @@
+ - (id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)d options:(MTLPipelineOption)options
+                                                        reflection:(MTLAutoreleasedComputePipelineReflection *)reflection error:(NSError **)error {
+  if(reflection)*reflection=nil;
+- NmbComputePipelineDescriptor p={};std::vector<NmbFunction *> linked,privateLinked;std::vector<NmbDynamicLibrary *> preloaded;
+- if(!computeDescriptor(d,&p,linked,privateLinked,preloaded,error)){computeRefused(d.computeFunction,error && *error?(*error).localizedDescription:@"descriptor");return nil;}
++ NBComputeDescriptor p={};
++ if(!computeDescriptor(d,&p,error)){computeRefused(d.computeFunction,error && *error?(*error).localizedDescription:@"descriptor");return nil;}
+  std::vector<NmbBinaryArchive *> archives;
+  if(!pipelineArchives(d.binaryArchives,archives,error))return nil;
+  const NmbPipelineOptions creation={(uint64_t)options,archives.data(),archives.size()};
+  const uint64_t pipelineBegan=nowUs();
+- NmbComputePipeline *handle=nmb_compute_pipeline_new_with_descriptor(gDevice,&p,&creation);
++ const auto binaries=p.binaryLinks();
++ NmbComputePipeline *handle=nmb_compute_pipeline_new_with_binaries(gDevice,&p,&creation,&binaries);
+  // Metal builds a kernel that reads a constant nobody set; the runtime refuses it: once more with those constants zero.
+  __attribute__((objc_precise_lifetime)) NBFunction *rebuilt=nil;
+  if(!handle && (rebuilt=zeroRestFunction((NBFunction *)d.computeFunction))) {
+-  p.function=rebuilt.handle;handle=nmb_compute_pipeline_new_with_descriptor(gDevice,&p,&creation);
++  p.function=rebuilt.handle;handle=nmb_compute_pipeline_new_with_binaries(gDevice,&p,&creation,&binaries);
+  }
+  gTimePipeline.add(pipelineBegan);
+  if(!handle) {
+   computeRefused(d.computeFunction,lastError());
+   return failWith<id<MTLComputePipelineState>>(error,@"compute pipeline",nil);
+  }
+- if(reflection && wantsReflection(options))*reflection=(MTLComputePipelineReflection *)computeReflection(&p);
++ if(reflection && wantsReflection(options))*reflection=(MTLComputePipelineReflection *)computeReflection(&p,&binaries);
+  NBComputePipeline *state=[NBComputePipeline new];state.handle=handle;state.label=d.label;gPipelines++;
+  if(error)*error=nil;return (id<MTLComputePipelineState>)state;
+ }
+@@ -8064,7 +8103,8 @@
+  uint32_t programVs=0,programFs=0;nbLastProgram(&programVs,&programFs);   // clear what an earlier creation on this thread left
+  const uint64_t binaryStages=(d.supportAddingVertexBinaryFunctions?MTLRenderStageVertex:0) |
+                              (d.supportAddingFragmentBinaryFunctions?MTLRenderStageFragment:0);
+- NmbRenderPipeline *handle=nmb_render_pipeline_new_linkable(gDevice,p,&creation,binaryStages);gTimePipeline.add(pipelineBegan);
++ const auto binaries=p->binaryLinks();
++ NmbRenderPipeline *handle=nmb_render_pipeline_new_with_binaries(gDevice,p,&creation,binaryStages,binaries.data());gTimePipeline.add(pipelineBegan);
+  nbLastProgram(&programVs,&programFs);
+  if(handle && reflection && wantsReflection(options))*reflection=(MTLRenderPipelineReflection *)renderReflection(p);
+  delete p;

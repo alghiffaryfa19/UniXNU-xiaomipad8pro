@@ -1,0 +1,120 @@
+NativeAdrenoMetal includes an MIT-licensed adaptation from
+UniXNU/NativeMetal (https://github.com/UniXNU/NativeMetal).
+
+- b83570b54f1b309fd2b6df0950a21d980fca0490 and
+  ea665bea1b2b85d9381bc3fee534d1d365aa78ef provide the reference
+  NativeAdrenoMetalV2 GL function selectors and GL-to-AIR path.
+- 834d66bf84c7e5fa057c40c99fc441d3e67b8c52 provides the per-stage
+  GLDPlugin data minimums adapted in 0130-frontend-gl-upstream-fixes.patch.
+
+The referenced NativeAdrenoMetalV2.mm source and the adapted frontend
+patch carry the SPDX-License-Identifier: MIT notice. The frontend's
+license text is in source/build/c179-frontend-inputs/piano/tooling/metal/turnip-a830/frontend/LICENSE.
+
+# Upstream notices
+
+The legacy Metal `textureBarrier` implementation adapts the fragment-to-fragment
+texture-scope alias from UniXNU/AdrenoMetal commit
+`364b42f6c3c9a0d73ca5a70495c2457a7ce28b27`.
+https://github.com/UniXNU/AdrenoMetal/commit/364b42f6c3c9a0d73ca5a70495c2457a7ce28b27
+
+MIT License
+
+Copyright (c) 2026 NativeMetal contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+# Third-party notices
+
+The AIR inline-assembly reader and empty-call handling are adapted from
+steelbrain/metal2vulkan. They retain the upstream
+`GPL-2.0-or-later OR LGPL-3.0-or-later` license. The reader and IR are
+from commit `6e67fd2a08e7ded7de3357e597bb06cc4e0c9e73`. The empty-call
+handling is from commit `1e44dcf8da053ad4b318013b9ca6cd6301be5658`.
+[Reader](https://github.com/steelbrain/metal2vulkan/commit/6e67fd2a08e7ded7de3357e597bb06cc4e0c9e73) · [Empty call](https://github.com/steelbrain/metal2vulkan/commit/1e44dcf8da053ad4b318013b9ca6cd6301be5658)
+
+The license text is carried in `source/work/translator/LICENSE` and the
+GPL and LGPL license files alongside it.
+
+NativeMetal compatibility ports, catalogue rows 5, 6, 8 and 9
+
+The Metal-facing behavior is based on UniXNU NativeMetal pull requests #2,
+#3, #5 and #8. The adaptations use the existing metal2vulkan and Turnip
+interfaces. Upstream source and SPDX notices are available at
+https://github.com/UniXNU/NativeMetal.
+
+  2d38833cb73d5602905541c7d364ea36e3f77d04  framebuffer capability answers
+  3699c2eeb00d70203627d2489e7c7ac07a161743  unaligned no-copy host ranges
+  d1e8a2098468cc390e308ffc8c5b956da1d55e69  per-binding sampler LOD bias
+  0db204507271129cd337ec027396389c3929a89f  event signals on command failure
+
+The MIT notice below applies to those adaptations. The pre-existing
+component license notices continue to apply to their respective code.
+
+MIT License
+
+Copyright (c) 2026 NativeMetal contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+MIT License
+
+Copyright (c) 2026 NativeMetal contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+Upstream material used under this notice
+
+- UniXNU/AdrenoMetal 364b42f6c3c9a0d73ca5a70495c2457a7ce28b27.
+  The Dawn encoder selector patch adapts vertex texture range binding, the render
+  texture barrier, and the CPU and GPU optimization hints.
+- UniXNU/AdrenoMetal e14b5d02e8155cc1e16d2bdd83f1619ba18fcbba and
+  8ae847d. The command buffer callback patch adapts failure delivery and late
+  registration.

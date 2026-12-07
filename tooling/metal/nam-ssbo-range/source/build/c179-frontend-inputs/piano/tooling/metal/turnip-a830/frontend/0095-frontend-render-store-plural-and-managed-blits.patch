@@ -1,0 +1,122 @@
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -1507,6 +1507,7 @@
+  void (^deallocator)(void *,NSUInteger)=(__bridge_transfer void (^)(void *,NSUInteger))context;deallocator(pointer,(NSUInteger)length);
+ }
+ static void releaseSurface(void *context,void *,uint64_t) {gSurfaceImportsReleased++;CFRelease((IOSurfaceRef)context);}
++extern "C" bool nmb_buffer_did_modify(NmbBuffer *,uint64_t,uint64_t);
+ @implementation NBBuffer
+ - (void)dealloc {
+  nmb_buffer_release(_handle);
+@@ -1518,7 +1519,9 @@
+ - (MTLStorageMode)storageMode {return (MTLStorageMode)((_options&MTLResourceStorageModeMask)>>MTLResourceStorageModeShift);}
+ - (MTLCPUCacheMode)cpuCacheMode {return (MTLCPUCacheMode)((_options&MTLResourceCPUCacheModeMask)>>MTLResourceCPUCacheModeShift);}
+ - (MTLHazardTrackingMode)hazardTrackingMode {return (MTLHazardTrackingMode)((_options&MTLResourceHazardTrackingModeMask)>>MTLResourceHazardTrackingModeShift);}
+-- (void)didModifyRange:(NSRange)range {(void)range;}
++- (void)didModifyRange:(NSRange)range {
++ if(!nmb_buffer_did_modify(_handle,range.location,range.length))NBLOG(@"native-metal: didModifyRange refused: %@",lastError());
++}
+ - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state {
+  const uint64_t answer=nmb_buffer_set_purgeable_state(_handle,state);
+  if(!answer)NBLOG(@"native-metal: buffer setPurgeableState refused: %@",lastError());
+@@ -4028,6 +4031,11 @@
+ - (void)memoryBarrierWithScope:(MTLBarrierScope)s {(void)s;}
+ @end
+ 
++extern "C" bool nmb_render_set_viewports(NmbEncoder *,const double *,size_t);
++extern "C" bool nmb_render_set_scissors(NmbEncoder *,const uint64_t *,size_t);
++extern "C" bool nmb_render_set_store(NmbEncoder *,uint32_t,uint64_t,bool);
++extern "C" bool nmb_render_set_depth_clip(NmbEncoder *,uint64_t);
++static constexpr uint32_t kDepthStore=8,kStencilStore=9;
+ @interface NBRenderEncoder : NBEncoder
+ @property(nonatomic) uint64_t passKey;   // colour 0 format | load << 16 | surface << 18 | big << 19
+ @property(nonatomic) uint64_t passPixels;   // colour attachment 0's pixels
+@@ -4162,6 +4170,43 @@
+  if(gDrawStats)[self noteState:kDSDepth key:0 object:(__bridge const void *)state value:0];
+  ENCODE([self check:nmb_render_set_depth_stencil(self.handle,state?[(NBDepthStencil *)state handle]:nullptr) what:"setDepthStencilState"]);
+ }
++- (void)setViewports:(const MTLViewport *)viewports count:(NSUInteger)count {
++ if(!viewports || !count || count>16){[self.commandBuffer refuse:@"invalid viewport array"];return;}
++ std::vector<double> values;
++ values.reserve(count*6);
++ for(NSUInteger i=0;i<count;i++) {
++  const MTLViewport &v=viewports[i];
++  values.insert(values.end(),{v.originX,v.originY,v.width,v.height,v.znear,v.zfar});
++ }
++ ENCODE([self check:nmb_render_set_viewports(self.handle,values.data(),count) what:"setViewports:count:"]);
++}
++- (void)setScissorRects:(const MTLScissorRect *)rects count:(NSUInteger)count {
++ if(!rects || !count){[self.commandBuffer refuse:@"empty scissor array"];return;}
++ // A render stage can select at most sixteen viewports.
++ count=std::min<NSUInteger>(count,16);
++ std::vector<uint64_t> values;
++ values.reserve(count*4);
++ for(NSUInteger i=0;i<count;i++) {
++  const MTLScissorRect &r=rects[i];
++  values.insert(values.end(),{r.x,r.y,r.width,r.height});
++ }
++ ENCODE([self check:nmb_render_set_scissors(self.handle,values.data(),count) what:"setScissorRects:count:"]);
++}
++- (void)setStore:(uint64_t)value slot:(uint32_t)slot options:(bool)options {
++ ENCODE([self check:nmb_render_set_store(self.handle,slot,value,options) what:"render store action"]);
++}
++- (void)setColorStoreAction:(MTLStoreAction)action atIndex:(NSUInteger)index {
++ if(index>=kDepthStore){[self.commandBuffer refuse:@"invalid color store index"];return;}
++ [self setStore:action slot:(uint32_t)index options:false];
++}
++- (void)setDepthStoreAction:(MTLStoreAction)action {[self setStore:action slot:kDepthStore options:false];}
++- (void)setStencilStoreAction:(MTLStoreAction)action {[self setStore:action slot:kStencilStore options:false];}
++- (void)setColorStoreActionOptions:(MTLStoreActionOptions)options atIndex:(NSUInteger)index {
++ if(index>=kDepthStore){[self.commandBuffer refuse:@"invalid color store options index"];return;}
++ [self setStore:options slot:(uint32_t)index options:true];
++}
++- (void)setDepthStoreActionOptions:(MTLStoreActionOptions)options {[self setStore:options slot:kDepthStore options:true];}
++- (void)setStencilStoreActionOptions:(MTLStoreActionOptions)options {[self setStore:options slot:kStencilStore options:true];}
+ - (void)setViewport:(MTLViewport)v {
+  const std::array<double,6> values={v.originX,v.originY,v.width,v.height,v.znear,v.zfar};
+  if(dumpMaybe(self.commandBuffer) && dumpShown(self.dumpDraws+1))dumpLine(self.commandBuffer,[NSString stringWithFormat:@"pass %u viewport %g,%g %gx%g depth %g..%g",self.commandBuffer.dumpPasses,
+@@ -4191,8 +4236,7 @@
+ }
+ - (void)setLineWidth:(float)width {ENCODE([self check:nmb_render_set_line_width(self.handle,width) what:"setLineWidth"]);}
+ - (void)setDepthClipMode:(MTLDepthClipMode)mode {
+- static std::atomic<bool> told{false};
+- if(mode!=MTLDepthClipModeClip && !told.exchange(true))NBLOG(@"native-metal: depth clamp requested; drawn with depth clipping");
++ ENCODE([self check:nmb_render_set_depth_clip(self.handle,mode) what:"setDepthClipMode"]);
+ }
+ - (void)setVisibilityResultMode:(MTLVisibilityResultMode)mode offset:(NSUInteger)offset {
+  ENCODE([self check:nmb_render_set_visibility_mode(self.handle,mode,offset) what:"setVisibilityResultMode"]);
+@@ -4352,6 +4396,8 @@
+ - (void)waitForFence:(id<MTLFence>)fence beforeStages:(MTLRenderStages)stages {[self fence:fence stages:stages update:false];}
+ @end
+ 
++extern "C" bool nmb_blit_sync_resource(NmbEncoder *,NmbBuffer *,NmbTexture *);
++extern "C" bool nmb_blit_sync_texture(NmbEncoder *,NmbTexture *,uint64_t,uint64_t);
+ @interface NBBlitEncoder : NBEncoder
+ @end
+ @implementation NBBlitEncoder
+@@ -4469,7 +4515,24 @@
+                          (unsigned long)t.pixelFormat,(unsigned long)t.textureType,(unsigned long)t.mipmapLevelCount].UTF8String;
+  ENCODE([self check:nmb_blit_generate_mipmaps(self.handle,[(NBTexture *)t handle]) what:what.c_str()]);
+ }
+-- (void)synchronizeResource:(id<MTLResource>)r {(void)r;}
++- (void)synchronizeResource:(id<MTLResource>)resource {
++ if([(id)resource isKindOfClass:[NBBuffer class]]) {
++  NBBuffer *buffer=(NBBuffer *)resource;
++  if(![self buffers:NB_OBJECTS(buffer) count:1])return;
++  ENCODE([self check:nmb_blit_sync_resource(self.handle,buffer.handle,nullptr) what:"synchronizeResource:"]);
++ } else {
++  NBTexture *texture=(NBTexture *)resource;
++  if(![self textures:NB_OBJECTS(texture) count:1])return;
++  ENCODE(NmbTexture *handle=[self.commandBuffer readTexture:texture];
++         if(handle)[self check:nmb_blit_sync_resource(self.handle,nullptr,handle) what:"synchronizeResource:"]);
++ }
++}
++- (void)synchronizeTexture:(id<MTLTexture>)resource slice:(NSUInteger)slice level:(NSUInteger)level {
++ NBTexture *texture=(NBTexture *)resource;
++ if(![self textures:NB_OBJECTS(texture) count:1])return;
++ ENCODE(NmbTexture *handle=[self.commandBuffer readTexture:texture];
++        if(handle)[self check:nmb_blit_sync_texture(self.handle,handle,slice,level) what:"synchronizeTexture:slice:level:"]);
++}
+ @end
+ 
+ static void completed(void *context);

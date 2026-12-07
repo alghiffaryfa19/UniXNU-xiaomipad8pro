@@ -1,0 +1,225 @@
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -1987,6 +1987,14 @@
+ - (BOOL)isFramebufferOnly {return _descriptor.framebuffer_only!=0;}
+ - (BOOL)isDrawable {return _descriptor.is_drawable!=0;}
+ - (IOSurfaceRef)iosurface {return _surface;}
++- (NSUInteger)allocatedSize {
++ if(_parent)return _parent.allocatedSize;
++ if(_surface)return IOSurfaceGetAllocSize(_surface);
++ if(_buffer)return _buffer.length;
++ if(_asked)return _asked.bytes;
++ uint64_t answer[2]={};NmbTextureDescriptor descriptor=_descriptor;
++ return nmb_device_heap_texture_size_and_align(gDevice,&descriptor,answer)?answer[0]:0;
++}
+ - (NSUInteger)iosurfacePlane {return 0;}
+ - (id<MTLBuffer>)buffer {return _surface?nil:(id<MTLBuffer>)_buffer;}
+ - (NSUInteger)bufferOffset {return _offset;}
+@@ -3282,6 +3290,94 @@
+ - (void)dealloc {nmb_fence_release(_handle);}
+ @end
+ 
++// Vulkan binds the underlying allocations already. A committed set keeps those
++// allocations alive, and a command buffer retains its committed snapshot.
++static constexpr NSUInteger kMaxResidencySets=32;
++__attribute__((visibility("hidden")))
++@interface NBResidencySet : NBObject
++@property(nonatomic,strong) NSMutableSet *pending;
++@property(nonatomic,copy) NSSet *committedAllocations;
++@property(nonatomic) uint64_t committedSize;
++- (NSSet *)snapshot;
++@end
++@implementation NBResidencySet
++- (void)requestResidency {}
++- (void)endResidency {}
++- (void)changeAllocations:(const id<MTLAllocation> __unsafe_unretained *)allocations count:(NSUInteger)count add:(bool)add {
++ if(!allocations)return;
++ @synchronized(self) {
++  for(NSUInteger i=0;i<count;++i) {
++   id allocation=allocations[i];
++   if(!allocation)continue;
++   if(add) {
++    if([allocation isKindOfClass:[NBObject class]] && [allocation respondsToSelector:@selector(allocatedSize)])
++     [_pending addObject:allocation];
++   } else {
++    [_pending removeObject:allocation];
++   }
++  }
++ }
++}
++- (void)addAllocation:(id<MTLAllocation>)allocation {
++ id<MTLAllocation> __unsafe_unretained value=allocation;
++ [self addAllocations:&value count:1];
++}
++- (void)addAllocations:(const id<MTLAllocation> __unsafe_unretained *)allocations count:(NSUInteger)count {
++ [self changeAllocations:allocations count:count add:true];
++}
++- (void)removeAllocation:(id<MTLAllocation>)allocation {
++ id<MTLAllocation> __unsafe_unretained value=allocation;
++ [self removeAllocations:&value count:1];
++}
++- (void)removeAllocations:(const id<MTLAllocation> __unsafe_unretained *)allocations count:(NSUInteger)count {
++ [self changeAllocations:allocations count:count add:false];
++}
++- (void)removeAllAllocations {@synchronized(self){[_pending removeAllObjects];}}
++- (BOOL)containsAllocation:(id<MTLAllocation>)allocation {@synchronized(self){return [_pending containsObject:allocation];}}
++- (NSArray *)allAllocations {@synchronized(self){return _pending.allObjects;}}
++- (NSUInteger)allocationCount {@synchronized(self){return _pending.count;}}
++- (uint64_t)allocatedSize {@synchronized(self){return _committedSize;}}
++- (NSSet *)snapshot {@synchronized(self){return _committedAllocations;}}
++- (void)commit {
++ @synchronized(self) {
++  _committedAllocations=[_pending copy];
++  uint64_t size=0;
++  NSMutableSet *counted=[NSMutableSet set];
++  for(id<MTLAllocation> allocation in _committedAllocations) {
++   id storage=allocation;
++   // A view names the same allocation as its backing texture or buffer.
++   if([storage isKindOfClass:[NBTexture class]]) {
++    NBTexture *texture=(NBTexture *)storage;
++    while(texture.parent)texture=(NBTexture *)texture.parent;
++    storage=texture.buffer?:texture;
++   }
++   if([counted containsObject:storage])continue;
++   [counted addObject:storage];
++   if([storage respondsToSelector:@selector(heap)] &&
++      [_committedAllocations containsObject:[storage heap]])continue;
++   uint64_t bytes=[(id<MTLAllocation>)storage allocatedSize];
++   size+=std::min(bytes,UINT64_MAX-size);
++  }
++  _committedSize=size;
++ }
++}
++@end
++
++static bool changeResidencySets(NSMutableSet *__strong &sets,const id<MTLResidencySet> __unsafe_unretained *values,
++                                NSUInteger count,bool add) {
++ if(!count)return true;
++ if(!values)return false;
++ NSMutableSet *next=[sets mutableCopy]?:[NSMutableSet set];
++ for(NSUInteger i=0;i<count;++i) {
++  id set=values[i];
++  if(![set isKindOfClass:[NBResidencySet class]])return false;
++  if(add)[next addObject:set];else [next removeObject:set];
++ }
++ if(next.count>kMaxResidencySets)return false;
++ sets=next;
++ return true;
++}
++
+ // ---- command buffers and encoders ----
+ extern "C" NmbQueue *nmb_queue_new_with_limit(NmbDevice *,size_t);
+ extern "C" NmbEncoder *nmb_compute_encoder_new_with_dispatch_type(NmbCommandBuffer *,uint64_t);
+@@ -3293,6 +3389,7 @@
+ - (uint64_t)reserveSubmission:(NBCommandBuffer *)buffer;
+ - (void)readyToSubmit:(uint64_t)slot;
+ - (void)cancelSubmission:(uint64_t)slot;
++- (NSSet *)residencySetsSnapshot;
+ @end
+ // Diagnostic, render server only, while /private/var/ngpu/debug/source-race exists when it starts: each small source a command buffer
+ // samples (a texture over an IOSurface or over a no-copy buffer, at most 1 MiB of rows) is hashed at commit and again at completion.
+@@ -3404,6 +3501,8 @@
+ // Runtime handles retain GPU storage, but only the Objective-C owner retains
+ // a no-copy deallocator, its memory owner and texture/heap ancestry.
+ @property(nonatomic,strong) NSMutableSet *resourceOwners;
++@property(nonatomic,strong) NSMutableSet *residencySets;
++@property(nonatomic,strong) NSSet *residentAllocations;
+ // The sampled sources watched for a rewrite while the GPU could read them (gWatchSources), kept alive until completion.
+ @property(nonatomic,strong) NSMutableSet *sampled;
+ - (void)watchTexture:(NBTexture *)texture;
+@@ -5297,6 +5396,7 @@
+   NmbCommandBuffer *handle=_handle;_handle=nullptr;
+   nmb_command_buffer_release(handle);
+  }
++ _residentAllocations=nil;
+  surfaceReadLeases.clear();
+  NSArray *completedHandlers;
+  @synchronized(self){
+@@ -5325,10 +5425,28 @@
+  };
+  dispatch_queue_t queue=_queue.completionQueue;
+  if(queue)dispatch_async(queue,run);else run();
++}
++- (void)useResidencySet:(id<MTLResidencySet>)set {
++ id<MTLResidencySet> __unsafe_unretained value=set;
++ [self useResidencySets:&value count:1];
+ }
++- (void)useResidencySets:(const id<MTLResidencySet> __unsafe_unretained *)sets count:(NSUInteger)count {
++ @synchronized(self) {
++  if(!self.committed && !changeResidencySets(_residencySets,sets,count,true))
++   [self refuse:@"invalid command buffer residency sets"];
++ }
++}
+ - (void)commit {
+  @synchronized(self) {
+   if(self.committed){NBLOG(@"native-metal: commit twice");return;}
++  NSSet *queueSets=[_queue residencySetsSnapshot];
++  if(queueSets.count || _residencySets.count) {
++   NSMutableSet *allocations=[NSMutableSet set];
++   for(NBResidencySet *set in queueSets)[allocations unionSet:[set snapshot]?:[NSSet set]];
++   for(NBResidencySet *set in _residencySets)[allocations unionSet:[set snapshot]?:[NSSet set]];
++   _residentAllocations=allocations;
++   _residencySets=nil;
++  }
+   while(_debugGroups.count)[self popDebugGroup];
+   if(!self.queueSlot)self.queueSlot=[_queue reserveSubmission:self];
+   dispatch_group_enter(_submissionGate);
+@@ -5485,6 +5603,26 @@
+  std::deque<NBSubmission> _submissions;
+  uint64_t _lastSlot;
+  bool _submitting;
++ NSMutableSet *_residencySets;
++}
++- (NSSet *)residencySetsSnapshot {@synchronized(self){return [_residencySets copy];}}
++- (void)addResidencySet:(id<MTLResidencySet>)set {
++ id<MTLResidencySet> __unsafe_unretained value=set;
++ [self addResidencySets:&value count:1];
++}
++- (void)addResidencySets:(const id<MTLResidencySet> __unsafe_unretained *)sets count:(NSUInteger)count {
++ @synchronized(self) {
++  if(!changeResidencySets(_residencySets,sets,count,true))NBLOG(@"native-metal: invalid queue residency sets");
++ }
++}
++- (void)removeResidencySet:(id<MTLResidencySet>)set {
++ id<MTLResidencySet> __unsafe_unretained value=set;
++ [self removeResidencySets:&value count:1];
++}
++- (void)removeResidencySets:(const id<MTLResidencySet> __unsafe_unretained *)sets count:(NSUInteger)count {
++ @synchronized(self) {
++  if(!changeResidencySets(_residencySets,sets,count,false))NBLOG(@"native-metal: invalid queue residency sets");
++ }
+ }
+ - (uint64_t)reserveSubmission:(NBCommandBuffer *)buffer {
+  @synchronized(self) {
+@@ -6149,6 +6287,7 @@
+ - (NSUInteger)size {return nmb_heap_size(_handle);}
+ - (NSUInteger)usedSize {return nmb_heap_used_size(_handle);}
+ - (NSUInteger)currentAllocatedSize {return nmb_heap_allocated_size(_handle);}
++- (NSUInteger)allocatedSize {return self.currentAllocatedSize;}
+ - (NSUInteger)maxAvailableSizeWithAlignment:(NSUInteger)alignment {return nmb_heap_max_available_size(_handle,alignment);}
+ - (MTLResourceOptions)resourceOptions {return _options;}
+ - (MTLStorageMode)storageMode {return (MTLStorageMode)((_options&MTLResourceStorageModeMask)>>MTLResourceStorageModeShift);}
+@@ -6834,7 +6973,13 @@
+ - (BOOL)supportsSampleBufferCounterSampling {return NO;}
+ - (NSUInteger)maxCounterSampleBufferLength {return 0;}
+ - (NSUInteger)maxSampleBufferCount {return 0;}
+-- (NSUInteger)maxResidencySetCount {return 0;}
++- (NSUInteger)maxResidencySetCount {return kMaxResidencySets;}
++- (id<MTLResidencySet>)newResidencySetWithDescriptor:(MTLResidencySetDescriptor *)descriptor error:(NSError **)error {
++ if(!descriptor){if(error)*error=nbError(@"a residency set descriptor is required");return nil;}
++ NBResidencySet *set=[NBResidencySet new];set.label=descriptor.label;
++ set.pending=[NSMutableSet setWithCapacity:std::min<NSUInteger>(descriptor.initialCapacity,4096)];
++ if(error)*error=nil;return (id<MTLResidencySet>)set;
++}
+ - (NSArray<id<MTLCounterSet>> *)counterSets {return @[];}
+ - (BOOL)respondsToSelector:(SEL)selector {
+  if(selector==sel_registerName("targetDeviceInfo"))return NO;   // the inherited _MTLDevice one, NULL without IOGPU
+@@ -7752,7 +7897,7 @@
+    {"NBQueue","MTLCommandQueue"},{"NBCommandBuffer","MTLCommandBuffer"},{"NBEncoder","MTLCommandEncoder"},
+    {"NBParallelRenderEncoder","MTLParallelRenderCommandEncoder"},{"NBParallelChild","MTLRenderCommandEncoder"},
+    {"NBComputeEncoder","MTLComputeCommandEncoder"},{"NBRenderEncoder","MTLRenderCommandEncoder"},{"NBBlitEncoder","MTLBlitCommandEncoder"},
+-   {"NBHeap","MTLHeap"},{"NBBinaryArchive","MTLBinaryArchive"},{"NBBinaryArchive","MTL4Archive"},{"NBCompiler","MTL4Compiler"},{"NBFunctionHandle","MTLFunctionHandle"},{"NBBinaryFunction","MTL4BinaryFunction"},{"NBArgumentEncoder","MTLArgumentEncoder"},
++   {"NBHeap","MTLHeap"},{"NBResidencySet","MTLResidencySet"},{"NBBinaryArchive","MTLBinaryArchive"},{"NBBinaryArchive","MTL4Archive"},{"NBCompiler","MTL4Compiler"},{"NBFunctionHandle","MTLFunctionHandle"},{"NBBinaryFunction","MTL4BinaryFunction"},{"NBArgumentEncoder","MTLArgumentEncoder"},
+    {"NBArgument","MTLBinding"},{"NBReflectedBuffer","MTLBufferBinding"},
+    {"NBReflectedTexture","MTLTextureBinding"},{"NBReflectedThreadgroup","MTLThreadgroupBinding"}};
+   for(const auto &c:conformances){Class k=objc_getClass(c[0]);Protocol *pr=objc_getProtocol(c[1]);if(k&&pr)class_addProtocol(k,pr);}}

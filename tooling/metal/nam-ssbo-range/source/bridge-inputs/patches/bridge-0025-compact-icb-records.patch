@@ -1,0 +1,971 @@
+--- a/crates/metal2vulkan/src/bind/indirect_commands.rs
++++ b/crates/metal2vulkan/src/bind/indirect_commands.rs
+@@ -17,8 +17,8 @@
+ pub use crate::indirect_commands::records_address;
+ pub use crate::indirect_commands::{
+     Action, AddressError, BindingError, Bindings, BufferBinding, BufferStage, CommandBuffer,
+-    CommandBufferError, CommandDescriptor, CommandRecord, ComputeDispatch, Inheritance,
+-    RecordError, RecordField, RecordView, RegisteredBuffer, RenderDraws, ResolvedBindings,
+-    ResolvedBuffer, StateSource, BINDING_COUNT, COMMAND_BUFFER_HEADER_BYTES, COMMAND_BYTES,
+-    RECORDS_ADDRESS_BASE, RECORDS_ID_LIMIT, THREADGROUP_BUFFER_ARGUMENT_COUNT,
++    CommandBufferError, CommandDescriptor, CommandRecord, CompactDrawRecord, ComputeDispatch,
++    Inheritance, RecordError, RecordField, RecordView, RegisteredBuffer, RenderDraws,
++    ResolvedBindings, ResolvedBuffer, StateSource, BINDING_COUNT, COMMAND_BUFFER_HEADER_BYTES,
++    COMMAND_BYTES, RECORDS_ADDRESS_BASE, RECORDS_ID_LIMIT, THREADGROUP_BUFFER_ARGUMENT_COUNT,
+ };
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -60,7 +60,7 @@
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 1924;
++pub const SEMANTICS_VERSION: u32 = 1925;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
+@@ -93,7 +93,7 @@
+ /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
+ /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
+ /// keeps no history.
+-pub const RUNTIME_VERSION: u32 = 1696;
++pub const RUNTIME_VERSION: u32 = 1697;
+ 
+ /// The digest of the sources this build of the crate was compiled from: SHA-256, as lowercase hex,
+ /// of the manifest, the build script, and exactly the files the crate roots' module tree compiles
+--- a/crates/metal2vulkan/src/indirect_commands/descriptor.rs
++++ b/crates/metal2vulkan/src/indirect_commands/descriptor.rs
+@@ -296,6 +296,13 @@
+         inheritance: Inheritance,
+     ) -> Result<(), CommandBufferError> {
+         let expected = self.encode_header(capacity, inheritance)?;
++        Self::check_header(bytes, &expected)
++    }
++
++    pub(super) fn check_header(
++        bytes: &[u8],
++        expected: &[u8; COMMAND_BUFFER_HEADER_BYTES],
++    ) -> Result<(), CommandBufferError> {
+         if bytes.len() != expected.len() {
+             return Err(CommandBufferError::Length);
+         }
+--- a/crates/metal2vulkan/src/indirect_commands.rs
++++ b/crates/metal2vulkan/src/indirect_commands.rs
+@@ -93,6 +93,38 @@
+     ((THREADGROUP_WORD + THREADGROUP_COUNT + 2) * 4).next_multiple_of(8);
+ /// Host-initialized command count, atomic encoding-fault flag, descriptor flags, and packed binding counts.
+ pub const COMMAND_BUFFER_HEADER_BYTES: usize = 16;
++
++/// Storage for a render record with at most an indexed draw and all state inherited.
++/// It keeps the action and barrier, followed by the indexed draw arguments.
++pub struct CompactDrawRecord;
++
++impl CompactDrawRecord {
++    /// The full-record ranges retained in the compact record, in storage order.
++    pub const SEGMENTS: [(usize, usize); 2] = [
++        (0, layout::PIPELINE as usize),
++        (layout::ARGUMENTS as usize, 8 * 4),
++    ];
++
++    /// Size of one compact record, with 8-byte alignment for the index-buffer address.
++    pub const BYTES: usize = Self::SEGMENTS[0].1 + Self::SEGMENTS[1].1;
++
++    /// Mark an encoded descriptor header as using compact draw records.
++    /// Only render buffers with indexed draws, inherited pipeline and buffers, and no
++    /// per-command binding slots may use this layout.
++    pub fn mark_header(header: &mut [u8; COMMAND_BUFFER_HEADER_BYTES]) {
++        let word = layout::POLICY as usize / 4;
++        let policy = host::get_word(header, word);
++        put_word(header, word, policy | COMPACT_DRAW);
++    }
++
++    /// Validate completed compact storage against its original tagged header.
++    pub fn validate_header(
++        bytes: &[u8],
++        expected: &[u8; COMMAND_BUFFER_HEADER_BYTES],
++    ) -> Result<(), CommandBufferError> {
++        CommandDescriptor::check_header(bytes, expected)
++    }
++}
+ 
+ /// The guest address of the records of the indirect command buffer of resource ID 0, the null
+ /// one, which no records lie at ([`records_address`]).
+@@ -274,6 +306,8 @@
+ pub(crate) const DRAW_MESH_THREADGROUPS: u32 = 2048;
+ /// The header bit of a render descriptor that allows mesh draws of threads.
+ pub(crate) const DRAW_MESH_THREADS: u32 = 4096;
++/// A render buffer uses the compact, inherited-state draw layout.
++pub(crate) const COMPACT_DRAW: u32 = 8192;
+ 
+ impl BufferStage {
+     /// The stage's words in a record: a render command's mesh buffers take a compute command's
+--- a/crates/metal2vulkan/src/lower/access/encode.rs
++++ b/crates/metal2vulkan/src/lower/access/encode.rs
+@@ -65,8 +65,8 @@
+ use crate::device::requirements::VkFeature;
+ use crate::error::{Capability, Error, Feature, Unsupported};
+ use crate::indirect_commands::{
+-    layout, BufferStage, CommandEncoderOperation, Policy, DYNAMIC_STRIDE, INHERIT_BUFFERS,
+-    INHERIT_PIPELINE, RECORDS_ADDRESS_BASE, RECORDS_ADDRESS_SHIFT,
++    layout, BufferStage, CommandEncoderOperation, CompactDrawRecord, Policy, COMPACT_DRAW,
++    DYNAMIC_STRIDE, INHERIT_BUFFERS, INHERIT_PIPELINE, RECORDS_ADDRESS_BASE, RECORDS_ADDRESS_SHIFT,
+ };
+ use crate::lower::arith::{Form, Held};
+ use crate::lower::emit::EmitCx;
+@@ -524,7 +524,7 @@
+         // An object threadgroup's memory length has no place in a render command's record yet:
+         // the record, its replay and the runtime's execution hold none of it.
+         IndirectCommand::SetObjectThreadgroupMemoryLength => {
+-            return Err(Unsupported::not_implemented(Feature::GpuEncodedIndirectCommands).into())
++            return Err(Unsupported::not_implemented(Feature::GpuEncodedIndirectCommands).into());
+         }
+         IndirectCommand::SetThreadgroupMemoryLength => (
+             Op::ThreadgroupMemory,
+@@ -565,7 +565,7 @@
+         // replay and the runtime's execution hold none of it. Metal's Apple10 family alone runs
+         // these setters; its compiler refuses them on an M4.
+         IndirectCommand::SetRenderState(_) => {
+-            return Err(Unsupported::not_implemented(Feature::IndirectRenderState).into())
++            return Err(Unsupported::not_implemented(Feature::IndirectRenderState).into());
+         }
+         IndirectCommand::DrawPatches { .. } => (
+             Op::DrawPatches,
+@@ -739,14 +739,12 @@
+ 
+ /// What a copy reads: the source's record buffer, its record's displacement in it (a `u64`),
+ /// whether the copy is one into a buffer that inherits (a `bool`), which keeps the destination's
+-/// pipeline and buffer bindings, and whether the destination keeps its pipeline and its state
+-/// word (a `bool`: into a buffer that inherits, or from a source that reports no pipeline).
++/// pipeline and buffer bindings.
+ #[derive(Clone, Copy)]
+ struct CopyFrom {
+     base: dynamic::WideBase,
+     record: SValue,
+     into_inheriting: SValue,
+-    keeps_pipeline: SValue,
+ }
+ 
+ fn emit_command<'c>(cx: &mut EmitCx<'c>, fb: &mut FunctionBuilder<'_>, c: &Command) -> BResult<()> {
+@@ -789,11 +787,29 @@
+         }
+         valid = fb.binary(BinOp::LogicalAnd, valid, holds)?;
+     }
+-    let record = indexed(fb, layout::RECORDS, index, layout::RECORD)?;
++    let compact_bit = k32(fb, COMPACT_DRAW)?;
++    let compact = fb.binary(BinOp::BitwiseAnd, policy, compact_bit)?;
++    let zero = k32(fb, 0)?;
++    let compact = fb.binary(BinOp::INotEqual, compact, zero)?;
++    let full_stride = k32(fb, layout::RECORD as u32)?;
++    let compact_stride = k32(fb, CompactDrawRecord::BYTES as u32)?;
++    let stride = fb.select(compact, compact_stride, full_stride)?;
++    let stride64 = wide(fb, stride)?;
++    let index64 = wide(fb, index)?;
++    let displacement = fb.binary(BinOp::IMul, index64, stride64)?;
++    let header_bytes = k64(fb, layout::RECORDS)?;
++    let record = fb.binary(BinOp::IAdd, header_bytes, displacement)?;
+     let at = |fb: &mut FunctionBuilder<'_>, field: SValue| fb.binary(BinOp::IAdd, record, field);
+     let fixed = |fb: &mut FunctionBuilder<'_>, field: u64| -> BResult<SValue> {
+         let f = k64(fb, field)?;
+         at(fb, f)
++    };
++    // Only ordinary and indexed draws can use their argument offsets in a compact record.
++    let draw_argument = |fb: &mut FunctionBuilder<'_>, relative: u64| -> BResult<SValue> {
++        let full = k64(fb, layout::ARGUMENTS + relative)?;
++        let packed = k64(fb, CompactDrawRecord::SEGMENTS[0].1 as u64 + relative)?;
++        let field = fb.select(compact, packed, full)?;
++        at(fb, field)
+     };
+     let mut writes: Vec<Write> = Vec::new();
+     let mut reset = None;
+@@ -888,7 +904,7 @@
+                     0 => encoded_primitive_type(cx, fb, *a)?,
+                     _ => cx.operand(fb, *a)?,
+                 };
+-                let to = fixed(fb, layout::ARGUMENTS + 4 * i as u64)?;
++                let to = draw_argument(fb, 4 * i as u64)?;
+                 writes.push((to, x, WORD));
+             }
+             let to = fixed(fb, layout::ACTION)?;
+@@ -986,28 +1002,10 @@
+             // A source that reports no pipeline (none set, or one its reset retained) leaves the
+             // destination's pipeline and its state word as they are.
+             let source_record = indexed(fb, layout::RECORDS, source_index, layout::RECORD)?;
+-            let field = k64(fb, layout::PIPELINE)?;
+-            let at = fb.binary(BinOp::IAdd, source_record, field)?;
+-            let Some(token) = dynamic::wide_at(fb, base, Some(at), &DOUBLE, None)? else {
+-                return Err(cx.fail("a copied pipeline load without a value"));
+-            };
+-            let field = k64(fb, layout::STATE)?;
+-            let at = fb.binary(BinOp::IAdd, source_record, field)?;
+-            let Some(state) = dynamic::wide_at(fb, base, Some(at), &WORD, None)? else {
+-                return Err(cx.fail("a copied state load without a value"));
+-            };
+-            let none = k64(fb, 0)?;
+-            let named = fb.binary(BinOp::INotEqual, token, none)?;
+-            let unreported = fb.binary(BinOp::INotEqual, state, zero)?;
+-            let unreported = fb.unary(UnOp::LogicalNot, unreported)?;
+-            let reports = fb.binary(BinOp::LogicalAnd, named, unreported)?;
+-            let reports = fb.unary(UnOp::LogicalNot, reports)?;
+-            let keeps_pipeline = fb.binary(BinOp::LogicalOr, into_inheriting, reports)?;
+             copy = Some(CopyFrom {
+                 base,
+                 record: source_record,
+                 into_inheriting,
+-                keeps_pipeline,
+             });
+         }
+         Fields::IndexedDraw {
+@@ -1029,14 +1027,14 @@
+                     0 => encoded_primitive_type(cx, fb, operand)?,
+                     _ => cx.operand(fb, operand)?,
+                 };
+-                let to = fixed(fb, layout::ARGUMENTS + 4 * word)?;
++                let to = draw_argument(fb, 4 * word)?;
+                 writes.push((to, x, WORD));
+             }
+             let index_type = k32(fb, *index_type)?;
+-            let to = fixed(fb, layout::ARGUMENTS + 8)?;
++            let to = draw_argument(fb, 8)?;
+             writes.push((to, index_type, WORD));
+             let address = dynamic::address_of(cx, fb, *address)?;
+-            let to = fixed(fb, layout::ARGUMENTS + 16)?;
++            let to = draw_argument(fb, 16)?;
+             writes.push((to, address, DOUBLE));
+             let to = fixed(fb, layout::ACTION)?;
+             let tag = k32(fb, 4)?;
+@@ -1105,7 +1103,7 @@
+             dynamic::wide_at(fb, b, Some(to), &leaf, Some(v))?;
+         }
+         if let Some((record, retain)) = reset {
+-            default_record(cx, fb, b, record, retain)?;
++            default_record(cx, fb, b, record, stride, retain)?;
+         }
+         if let Some(from) = copy {
+             copy_record(cx, fb, b, record, from)?;
+@@ -1140,11 +1138,15 @@
+ const STATE_DOUBLE: u32 = (layout::STATE / 8) as u32;
+ 
+ /// Emit `each` for every `u64` of a record, its index `j` (a `u32`) counted in a loop.
+-fn each_double<'c, F>(cx: &mut EmitCx<'c>, fb: &mut FunctionBuilder<'_>, each: F) -> BResult<()>
++fn each_double<'c, F>(
++    cx: &mut EmitCx<'c>,
++    fb: &mut FunctionBuilder<'_>,
++    doubles: SValue,
++    each: F,
++) -> BResult<()>
+ where
+     F: FnOnce(&mut EmitCx<'c>, &mut FunctionBuilder<'_>, SValue) -> BResult<()>,
+ {
+-    const DOUBLES: u32 = (layout::RECORD / 8) as u32;
+     let u32_ = fb.module().ty(SType::Int {
+         width: 32,
+         signed: false,
+@@ -1161,8 +1163,7 @@
+     fb.store(counter, start, MemAccess::default())?;
+     let body: LoopFn<'_, EmitCx<'c>> = Box::new(move |fb, cx, lc| {
+         let j = fb.load(counter, MemAccess::default())?;
+-        let n = k32(fb, DOUBLES)?;
+-        let done = fb.binary(BinOp::UGreaterThanEqual, j, n)?;
++        let done = fb.binary(BinOp::UGreaterThanEqual, j, doubles)?;
+         let exit: ArmFn<'_, EmitCx<'c>> = Box::new(move |fb, _| {
+             lc.break_(fb)?;
+             Ok(ArmEnd::Exits)
+@@ -1186,6 +1187,7 @@
+     fb: &mut FunctionBuilder<'_>,
+     b: dynamic::WideBase,
+     record: SValue,
++    stride: SValue,
+     retain: bool,
+ ) -> BResult<()> {
+     let retained = if retain {
+@@ -1202,7 +1204,9 @@
+     } else {
+         None
+     };
+-    each_double(cx, fb, move |_, fb, j| {
++    let eight = k32(fb, 8)?;
++    let doubles = fb.binary(BinOp::UDiv, stride, eight)?;
++    each_double(cx, fb, doubles, move |_, fb, j| {
+         let mut v = k64(fb, 0)?;
+         if let Some((token, state)) = retained {
+             let pipeline = k32(fb, PIPELINE_DOUBLE)?;
+@@ -1221,7 +1225,7 @@
+ 
+ /// Copy the source's record `from` onto the record at displacement `record` of the record buffer
+ /// `b`, `u64` by `u64` in a loop: every one but those the destination keeps: its pipeline's and
+-/// its state word's where `from.keeps_pipeline`, and its buffer bindings' for a copy into a buffer
++/// its state word's where `keeps_pipeline`, and its buffer bindings' for a copy into a buffer
+ /// that inherits.
+ fn copy_record<'c>(
+     cx: &mut EmitCx<'c>,
+@@ -1230,13 +1234,32 @@
+     record: SValue,
+     from: CopyFrom,
+ ) -> BResult<()> {
+-    each_double(cx, fb, move |cx, fb, j| {
++    let field = k64(fb, layout::PIPELINE)?;
++    let at = fb.binary(BinOp::IAdd, from.record, field)?;
++    let Some(token) = dynamic::wide_at(fb, from.base, Some(at), &DOUBLE, None)? else {
++        return Err(cx.fail("a copied pipeline load without a value"));
++    };
++    let field = k64(fb, layout::STATE)?;
++    let at = fb.binary(BinOp::IAdd, from.record, field)?;
++    let Some(state) = dynamic::wide_at(fb, from.base, Some(at), &WORD, None)? else {
++        return Err(cx.fail("a copied state load without a value"));
++    };
++    let zero = k32(fb, 0)?;
++    let none = k64(fb, 0)?;
++    let named = fb.binary(BinOp::INotEqual, token, none)?;
++    let unreported = fb.binary(BinOp::INotEqual, state, zero)?;
++    let unreported = fb.unary(UnOp::LogicalNot, unreported)?;
++    let reports = fb.binary(BinOp::LogicalAnd, named, unreported)?;
++    let reports = fb.unary(UnOp::LogicalNot, reports)?;
++    let keeps_pipeline = fb.binary(BinOp::LogicalOr, from.into_inheriting, reports)?;
++    let doubles = k32(fb, (layout::RECORD / 8) as u32)?;
++    each_double(cx, fb, doubles, move |cx, fb, j| {
+         let pipeline = k32(fb, PIPELINE_DOUBLE)?;
+         let pipeline = fb.binary(BinOp::IEqual, j, pipeline)?;
+         let flags = k32(fb, STATE_DOUBLE)?;
+         let flags = fb.binary(BinOp::IEqual, j, flags)?;
+         let pipeline = fb.binary(BinOp::LogicalOr, pipeline, flags)?;
+-        let pipeline = fb.binary(BinOp::LogicalAnd, from.keeps_pipeline, pipeline)?;
++        let pipeline = fb.binary(BinOp::LogicalAnd, keeps_pipeline, pipeline)?;
+         let first = k32(fb, FIRST_BINDING)?;
+         let past = k32(fb, PAST_BINDINGS)?;
+         let after = fb.binary(BinOp::UGreaterThanEqual, j, first)?;
+--- a/crates/metal2vulkan/tests/api_surface.rs
++++ b/crates/metal2vulkan/tests/api_surface.rs
+@@ -795,6 +795,7 @@
+         enum CommandBufferError E;
+         enum CommandDescriptor E;
+         struct CommandRecord E;
++        struct CompactDrawRecord E;
+         enum ComputeDispatch E;
+         struct Inheritance E;
+         enum RecordError E;
+--- a/crates/metal2vulkan-runtime/src/blit_indirect.rs
++++ b/crates/metal2vulkan-runtime/src/blit_indirect.rs
+@@ -7,14 +7,11 @@
+ //!   destination's end corrupts its command 0; validation stops neither. A reset resets the
+ //!   commands as `resetWithRange:` does. An optimize changes nothing a getter or an execution
+ //!   observes.
+-//! - **The runtime.** The commands are records of one format whatever the descriptor, so a copy
+-//!   copies the records' bytes ([`BlitCommandEncoder::copy_from_buffer_to_buffer`], which moves
+-//!   overlapping ranges of one buffer as `memmove` does); a record the destination's descriptor
+-//!   does not allow runs nothing where an execution meets it (`ReplayFaults::RECORD`), the defined
+-//!   answer for Metal's garbled one. A reset writes a reset record (`CommandRecord::default`'s
+-//!   bytes) over each command: one fill of the range's records where those bytes are all zero,
+-//!   as the record format makes them, and otherwise a copy of them from the command buffer's
+-//!   upload arena to each command. Both write the destination's
++//! - **The runtime.** Copies between matching layouts move overlapping ranges as `memmove`
++//!   does. Copies between compact and full records carry the shared fields, with omitted
++//!   fields cleared in a full destination. A record the destination's descriptor does not
++//!   allow runs nothing (`ReplayFaults::RECORD`). A reset fills the range's records with
++//!   zero, the encoding of a fresh command. Both write the destination's
+ //!   records on the GPU as the command buffer runs, so the call marks it written by the GPU
+ //!   (`IndirectCommandBuffer::written_by_gpu`): its executions run the records as they stand once
+ //!   the work before them completed. An optimize records nothing.
+@@ -43,11 +40,11 @@
+ //!   out again while the blit waited. An optimize holds nothing.
+ 
+ use super::blit::{reads, writes, BlitCommandEncoder};
+-use super::error::{internal, Error};
++use super::error::Error;
+ use super::indirect_command_buffer::{IndirectCommandBuffer, Overflow};
+ use super::replay::BlitCall;
+ use ash::vk;
+-use metal2vulkan::bind::indirect_commands::{CommandRecord, COMMAND_BYTES};
++use metal2vulkan::bind::indirect_commands::CompactDrawRecord;
+ use std::ops::Range;
+ 
+ impl BlitCommandEncoder {
+@@ -103,17 +100,7 @@
+                 // The slots past the records', carried as Metal's copy carries every slot below the
+                 // count.
+                 this.copy_overflow(source, from.clone(), destination, to.start)?;
+-                let bytes = IndirectCommandBuffer::record_bytes(from);
+-                let at = IndirectCommandBuffer::record_bytes(to).start;
+-                this.unlogged(|this| {
+-                    this.copy_from_buffer_to_buffer(
+-                        source.storage(),
+-                        bytes.start,
+-                        destination.storage(),
+-                        at,
+-                        bytes.end - bytes.start,
+-                    )
+-                })?;
++                this.copy_indirect_records(source, from, destination, to)?;
+                 this.core().retain(source.storage().clone());
+                 this.core().retain(destination.storage().clone());
+                 Ok(())
+@@ -141,57 +128,19 @@
+                 if range.is_empty() {
+                     return Ok(());
+                 }
+-                let mut reset = [0u8; COMMAND_BYTES];
+-                CommandRecord::default()
+-                    .encode_into(&mut reset)
+-                    .map_err(|_| internal("a reset record does not encode"))?;
+                 buffer.written_by_gpu();
+                 this.core().retain(buffer.gpu_write());
+-                let bytes = IndirectCommandBuffer::record_bytes(range.clone());
++                let bytes = buffer.record_bytes(range.clone());
+                 let overflow = buffer
+                     .overflow()
+                     .map(|overflow| (overflow, overflow.bytes(range.clone())));
+                 let storage = buffer.storage();
+-                if reset.iter().all(|&b| b == 0) {
+-                    // One fill of the records: a copy region per command costs the device a copy
+-                    // each.
+-                    let (raw, at) = storage.at(bytes.start);
+-                    let size = bytes.end - bytes.start;
+-                    this.command(&[writes(storage, bytes)], |device, command_buffer| {
+-                        // SAFETY: the encoder's command buffer is recording; the storage is live
+-                        // and retained until it completes; the range lies inside it, its offset and
+-                        // size multiples of 4 (whole records after the 16-byte header).
+-                        unsafe { device.cmd_fill_buffer(command_buffer, raw, at, size, 0) };
+-                    })?;
+-                    this.core().retain(storage.clone());
+-                    if let Some((overflow, bytes)) = overflow {
+-                        this.clear_overflow(overflow, bytes)?;
+-                    }
+-                    return Ok(());
+-                }
+-                let device = this.core().device().clone();
+-                let upload = this.core().command_buffer().state().uploads.upload(
+-                    &device,
+-                    &reset,
+-                    COMMAND_BYTES as u64,
+-                )?;
+-                let (raw, _) = storage.at(0);
+-                let regions: Vec<vk::BufferCopy> = range
+-                    .map(|index| {
+-                        let at = IndirectCommandBuffer::record_bytes(index..index + 1).start;
+-                        vk::BufferCopy {
+-                            src_offset: upload.offset(),
+-                            dst_offset: storage.at(at).1,
+-                            size: COMMAND_BYTES as u64,
+-                        }
+-                    })
+-                    .collect();
+-                let from = upload.raw();
++                let (raw, at) = storage.at(bytes.start);
++                let size = bytes.end - bytes.start;
+                 this.command(&[writes(storage, bytes)], |device, command_buffer| {
+-                    // SAFETY: the encoder's command buffer is recording; the storage is live and
+-                    // retained until it completes, and the arena's region until the command buffer
+-                    // completes; each region is one record, inside both.
+-                    unsafe { device.cmd_copy_buffer(command_buffer, from, raw, &regions) };
++                    // SAFETY: storage is live until completion and the range lies inside it,
++                    // after the header and aligned to four bytes.
++                    unsafe { device.cmd_fill_buffer(command_buffer, raw, at, size, 0) };
+                 })?;
+                 this.core().retain(storage.clone());
+                 // The slots past the records', cleared as Metal's reset clears every slot.
+@@ -199,6 +148,73 @@
+                     this.clear_overflow(overflow, bytes)?;
+                 }
+                 Ok(())
++            },
++        )
++    }
++
++    fn copy_indirect_records(
++        &mut self,
++        source: &IndirectCommandBuffer,
++        from: Range<u32>,
++        destination: &IndirectCommandBuffer,
++        to: Range<u32>,
++    ) -> Result<(), Error> {
++        let read = source.record_bytes(from.clone());
++        let written = destination.record_bytes(to.clone());
++        let source_storage = source.storage();
++        let storage = destination.storage();
++        if source.record_stride() == destination.record_stride() {
++            return self.unlogged(|this| {
++                this.copy_from_buffer_to_buffer(
++                    source_storage,
++                    read.start,
++                    storage,
++                    written.start,
++                    read.end - read.start,
++                )
++            });
++        }
++        let compact_source = source.record_stride() == CompactDrawRecord::BYTES;
++        let (raw, at) = storage.at(written.start);
++        if compact_source {
++            let bytes = written.end - written.start;
++            self.command(
++                &[writes(storage, written.clone())],
++                |device, command_buffer| {
++                    // SAFETY: the destination is retained by the caller; this aligned range
++                    // covers only the records to be written.
++                    unsafe { device.cmd_fill_buffer(command_buffer, raw, at, bytes, 0) };
++                },
++            )?;
++        }
++        let (source_raw, _) = source_storage.at(0);
++        let mut regions = Vec::new();
++        for (source_index, destination_index) in from.zip(to) {
++            let src = source.record_bytes(source_index..source_index).start;
++            let dst = destination
++                .record_bytes(destination_index..destination_index)
++                .start;
++            let mut packed = 0;
++            for (full, size) in CompactDrawRecord::SEGMENTS {
++                let (src_field, dst_field) = if compact_source {
++                    (packed, full)
++                } else {
++                    (full, packed)
++                };
++                regions.push(vk::BufferCopy {
++                    src_offset: source_storage.at(src + src_field as u64).1,
++                    dst_offset: storage.at(dst + dst_field as u64).1,
++                    size: size as u64,
++                });
++                packed += size;
++            }
++        }
++        self.command(
++            &[reads(source_storage, read), writes(storage, written)],
++            |device, command_buffer| {
++                // SAFETY: the caller retains both buffers; each copy is between distinct buffers
++                // and the aligned regions lie inside their records.
++                unsafe { device.cmd_copy_buffer(command_buffer, source_raw, raw, &regions) };
+             },
+         )
+     }
+--- a/crates/metal2vulkan-runtime/src/indirect_command_buffer.rs
++++ b/crates/metal2vulkan-runtime/src/indirect_command_buffer.rs
+@@ -88,9 +88,9 @@
+     StorageMode,
+ };
+ use metal2vulkan::bind::indirect_commands::{
+-    Action, BufferBinding, BufferStage, CommandBuffer, CommandBufferError, CommandDescriptor,
+-    CommandRecord, ComputeDispatch, Inheritance, RecordError, RecordField, RecordView, RenderDraws,
+-    StateSource, BINDING_COUNT, COMMAND_BUFFER_HEADER_BYTES, COMMAND_BYTES,
++    Action, BufferBinding, BufferStage, CommandBufferError, CommandDescriptor, CommandRecord,
++    CompactDrawRecord, ComputeDispatch, Inheritance, RecordError, RecordField, RecordView,
++    RenderDraws, StateSource, BINDING_COUNT, COMMAND_BUFFER_HEADER_BYTES, COMMAND_BYTES,
+     THREADGROUP_BUFFER_ARGUMENT_COUNT,
+ };
+ use metal2vulkan::bind::ReplayFaults;
+@@ -258,6 +258,35 @@
+     /// A descriptor with Metal's defaults.
+     pub fn new() -> IndirectCommandBufferDescriptor {
+         IndirectCommandBufferDescriptor::default()
++    }
++
++    /// Bytes for the bridge's backing buffers: record stride, records with their header,
++    /// and overflow binding storage. This differs from Metal's reported `allocatedSize`.
++    pub fn storage_requirements(&self, max_count: u64) -> (usize, u128, u128) {
++        let stride = self.record_stride();
++        let records = COMMAND_BUFFER_HEADER_BYTES as u128 + u128::from(max_count) * stride as u128;
++        let overflow = OverflowLayout::of(self).map_or(0, |layout| {
++            (u128::from(max_count) * u128::from(layout.command_bytes())).max(u128::from(SLOT_BYTES))
++        });
++        (stride, records, overflow)
++    }
++
++    fn record_stride(&self) -> usize {
++        // Nonzero render binding counts may be visible to CPU getters even with inheritance.
++        // Keep those descriptors on the full layout.
++        if self.command_types == IndirectCommandType::DRAW_INDEXED
++            && self.inherit_pipeline_state
++            && self.inherit_buffers
++            && self.inherits_render_states()
++            && self.max_vertex_buffer_bind_count == 0
++            && self.max_fragment_buffer_bind_count == 0
++            && self.max_object_buffer_bind_count == 0
++            && self.max_mesh_buffer_bind_count == 0
++        {
++            CompactDrawRecord::BYTES
++        } else {
++            COMMAND_BYTES
++        }
+     }
+ 
+     /// Whether commands inherit every render state macOS 26 lets a buffer leave to them, and
+@@ -554,17 +583,17 @@
+             })
+         };
+         let size = u32::try_from(max_count).map_err(|_| past_length())?;
+-        let length = storage_length(size);
+-        if length > max_buffer_length {
++        let (stride, length, overflow_bytes) = descriptor.storage_requirements(max_count);
++        // Check both backing buffers before taking an ID or allocating storage.
++        if length.max(overflow_bytes) > u128::from(max_buffer_length) {
+             return Err(past_length());
+         }
+-        // The slots past the records, measured before anything is taken: a descriptor may count
+-        // buffers of a stage no buffer of the device can lay out, and the refusal names that
+-        // limit rather than whatever the steps below run out of first.
+         let layout = OverflowLayout::of(descriptor);
+-        let overflow_bytes = layout.map(|layout| layout.bytes(size));
+-        if overflow_bytes.is_some_and(|bytes| bytes > max_buffer_length) {
+-            return Err(past_length());
++        let mut header = records
++            .encode_header(size, inheritance)
++            .map_err(|_| internal("an indirect command buffer's header was refused"))?;
++        if stride == CompactDrawRecord::BYTES {
++            CompactDrawRecord::mark_header(&mut header);
+         }
+         // The records are host-visible whatever the storage mode asked for: the CPU initializes
+         // them, and reads them back.
+@@ -587,18 +616,18 @@
+         )?;
+         let storage = self.zeroed_buffer(
+             CALL,
+-            length,
++            length as u64,
+             backing,
+             MemoryClass::Shared,
+             false,
+             Place::Records(held.id),
+         )?;
+         // The slots past the record's, of their own buffer, as long as Metal's storage grows.
+-        let overflow = match (layout, overflow_bytes) {
+-            (Some(layout), Some(bytes)) => {
++        let overflow = match layout {
++            Some(layout) => {
+                 let storage = self.zeroed_buffer(
+                     CALL,
+-                    bytes.max(SLOT_BYTES),
++                    overflow_bytes as u64,
+                     backing,
+                     MemoryClass::Shared,
+                     false,
+@@ -612,7 +641,7 @@
+                     commands: size,
+                 })
+             }
+-            _ => None,
++            None => None,
+         };
+         let options =
+             ResourceOptions::new(modes.storage, modes.cache, storage.hazard_tracking_mode());
+@@ -623,9 +652,15 @@
+             descriptor: *descriptor,
+             records,
+             inheritance,
++            stride,
++            header,
+             size,
+             options,
+-            pipelines: Mutex::new(vec![None; size as usize]),
++            pipelines: if stride == CompactDrawRecord::BYTES {
++                Mutex::default()
++            } else {
++                Mutex::new(vec![None; size as usize])
++            },
+             gpu_written: AtomicBool::new(false),
+             unforeseen: Mutex::new(Vec::new()),
+             cpu_writes: AtomicU64::new(0),
+@@ -814,11 +849,6 @@
+ /// and the getter reads without announcing.
+ #[derive(Debug, Default)]
+ pub(super) struct Released(Vec<(u32, u64, Unmatched)>);
+-
+-/// The bytes of the records of `size` commands, header included.
+-fn storage_length(size: u32) -> u64 {
+-    COMMAND_BUFFER_HEADER_BYTES as u64 + u64::from(size) * COMMAND_BYTES as u64
+-}
+ 
+ /// Metal's `allocatedSize` of a buffer of `count` commands of `descriptor`, whatever the
+ /// runtime's own records take: the bytes Metal lays them out in, in whole 16-KiB pages, at least
+@@ -976,11 +1006,13 @@
+     /// The record format's descriptor and inheritance of `descriptor`.
+     records: CommandDescriptor,
+     inheritance: Inheritance,
++    stride: usize,
++    header: [u8; COMMAND_BUFFER_HEADER_BYTES],
+     size: u32,
+     /// The options asked for, the hazard tracking mode resolved.
+     options: ResourceOptions,
+     /// The pipeline state the CPU set on each command (`CommandState`). Held while the CPU
+-    /// writes a record, so writes are one at a time.
++    /// writes a record, so writes are one at a time. Empty for compact records.
+     pipelines: Mutex<Vec<Option<CommandState>>>,
+     /// An encoder made the buffer resident for writing: the GPU may write its records from then
+     /// on (`written_by_gpu`). Set, and read where it decides, under `unforeseen`'s lock.
+@@ -1154,14 +1186,6 @@
+     fn command_bytes(&self) -> u64 {
+         self.slot_bytes() + self.lengths_bytes()
+     }
+-
+-    /// The bytes an overflow of `commands` commands holds, saturated: a descriptor may ask for
+-    /// up to 2^32 - 1 slots of a stage of each of up to 2^32 - 1 commands, whose product is past
+-    /// `u64`, and a wrap would walk past the check that refuses what one buffer cannot hold
+-    /// (`new_indirect_command_buffer`).
+-    fn bytes(&self, commands: u32) -> u64 {
+-        u64::from(commands).saturating_mul(self.command_bytes())
+-    }
+ }
+ 
+ impl Overflow {
+@@ -1405,28 +1429,36 @@
+             .ok_or_else(|| internal("an indirect command buffer's records are not mapped"))
+     }
+ 
+-    /// Write the header and reset every command.
++    /// Write the header of the zeroed records.
+     fn initialize(&self) -> Result<(), Error> {
+         let _writing = lock(&self.0.pipelines);
+-        let length = storage_length(self.0.size) as usize;
+-        // SAFETY: the storage is host-visible and mapped for its life, `length` bytes from its
+-        // start; nothing else reaches it before the buffer is returned.
+-        let bytes = unsafe { std::slice::from_raw_parts_mut(self.bytes()?, length) };
+-        CommandBuffer::initialize(bytes, self.0.size, &self.0.records, self.0.inheritance)
+-            .map_err(|_| internal("an indirect command buffer's header was refused"))
++        // SAFETY: the storage is host-visible and mapped for its life. It was zeroed at
++        // allocation, so the commands are already reset; only the header needs writing.
++        unsafe {
++            std::ptr::copy_nonoverlapping(
++                self.0.header.as_ptr(),
++                self.bytes()?,
++                self.0.header.len(),
++            );
++        }
++        Ok(())
+     }
+ 
+     /// The bytes of command `index`'s record (below the size), as they are now.
+     fn record_now(&self, index: u32) -> Result<[u8; COMMAND_BYTES], Error> {
+         let mut bytes = [0; COMMAND_BYTES];
+-        // SAFETY: the record of a command below the size lies inside the mapped storage. A GPU
+-        // write to it meanwhile is the program's race, as on Metal.
+-        unsafe {
+-            std::ptr::copy_nonoverlapping(
+-                self.bytes()?.add(record_offset(index)),
+-                bytes.as_mut_ptr(),
+-                COMMAND_BYTES,
+-            );
++        let base = self.record_offset(index);
++        let storage = self.bytes()?;
++        for (full, packed, size) in self.record_segments() {
++            // SAFETY: these segments lie inside the mapped record. A concurrent GPU write
++            // is the program's race, as on Metal.
++            unsafe {
++                std::ptr::copy_nonoverlapping(
++                    storage.add(base + packed),
++                    bytes.as_mut_ptr().add(full),
++                    size,
++                );
++            }
+         }
+         Ok(bytes)
+     }
+@@ -1456,14 +1488,7 @@
+         record
+             .encode_into(&mut bytes)
+             .map_err(|_| internal("an indirect command's record does not encode"))?;
+-        // SAFETY: as `record`'s; writes are one at a time (`pipelines`).
+-        unsafe {
+-            std::ptr::copy_nonoverlapping(
+-                bytes.as_ptr(),
+-                self.bytes()?.add(record_offset(index)),
+-                COMMAND_BYTES,
+-            );
+-        }
++        self.write_record_bytes(index, &bytes, 0..COMMAND_BYTES)?;
+         self.wrote();
+         Ok(())
+     }
+@@ -1489,7 +1514,9 @@
+         let mut pipelines = lock(&self.0.pipelines);
+         for index in range.clone() {
+             self.write(index, &CommandRecord::default())?;
+-            pipelines[index as usize] = None;
++            if let Some(pipeline) = pipelines.get_mut(index as usize) {
++                *pipeline = None;
++            }
+         }
+         self.clear_overflow(range)
+     }
+@@ -1687,21 +1714,20 @@
+                 | RecordError::PipelineState => undecodable(),
+                 _ => internal("an indirect command's record does not take a setter's field"),
+             })?;
+-        // SAFETY: as `record_now`'s; `written` lies inside the record, and writes are one at a
+-        // time (`pipelines`).
+-        unsafe {
+-            std::ptr::copy_nonoverlapping(
+-                bytes[written.clone()].as_ptr(),
+-                self.bytes()?.add(record_offset(index) + written.start),
+-                written.len(),
+-            );
+-        }
++        let pipeline = pipelines.get_mut(index as usize);
++        let named = match (set, pipeline) {
++            (Some(set), Some(pipeline)) => {
++                let named = set.named();
++                *pipeline = Some(set);
++                Some(named)
++            }
++            (None, pipeline) => pipeline.and_then(|state| state.as_ref().map(CommandState::named)),
++            (Some(_), None) => {
++                return Err(internal("a compact indirect command cannot set a pipeline"))
++            }
++        };
++        self.write_record_bytes(index, &bytes, written)?;
+         self.wrote();
+-        let pipeline = &mut pipelines[index as usize];
+-        if let Some(set) = set {
+-            *pipeline = Some(set);
+-        }
+-        let named = pipeline.as_ref().map(CommandState::named);
+         let writes = RecordView::new(&bytes).map_err(|_| undecodable())?.writes();
+         self.0.written.add_record(writes, named);
+         Ok(())
+@@ -1717,7 +1743,13 @@
+     ) -> Result<(), Error> {
+         let mut pipelines = lock(&self.0.pipelines);
+         let mut record = self.record(index)?;
+-        reset(&mut record, &mut pipelines[index as usize]);
++        let mut inherited_pipeline = None;
++        reset(
++            &mut record,
++            pipelines
++                .get_mut(index as usize)
++                .unwrap_or(&mut inherited_pipeline),
++        );
+         self.write(index, &record)?;
+         self.clear_overflow(index..index + 1)
+     }
+@@ -2222,7 +2254,11 @@
+                 view.pipeline().or(view.retained_pipeline()),
+             )
+         })?;
+-        Ok((reported, runs, pipelines[index as usize].clone()))
++        Ok((
++            reported,
++            runs,
++            pipelines.get(index as usize).cloned().flatten(),
++        ))
+     }
+ 
+     /// What [`commands`](Self::commands) reads of compute command `index`'s pipeline state
+@@ -2687,7 +2723,7 @@
+     }
+ 
+     /// The records of commands `range` (inside the size) as the GPU and the CPU left them, read
+-    /// once the work before an execution completed, checked as `CommandBuffer::decode` checks a
++    /// once the work before an execution completed, checked as the translator checks a
+     /// producer's storage but command by command: a header that holds the producers' sticky
+     /// encoding fault (`ReplayFaults::ENCODING`), or that a write overran, runs none of them; a
+     /// record that does not decode, or that sets what its descriptor does not allow, is `None`
+@@ -2703,10 +2739,7 @@
+                 COMMAND_BUFFER_HEADER_BYTES,
+             );
+         }
+-        let checked = self
+-            .0
+-            .records
+-            .validate_header(&header, self.0.size, self.0.inheritance);
++        let checked = CompactDrawRecord::validate_header(&header, &self.0.header);
+         let header_fault = match checked {
+             Ok(()) => None,
+             Err(CommandBufferError::EncodingFault(_)) => Some(ReplayFaults::ENCODING),
+@@ -2725,15 +2758,7 @@
+         let mut faults = ReplayFaults::default();
+         let mut records = Vec::with_capacity(range.len());
+         for index in range {
+-            let mut bytes = [0; COMMAND_BYTES];
+-            // SAFETY: as `record`'s.
+-            unsafe {
+-                std::ptr::copy_nonoverlapping(
+-                    self.bytes()?.add(record_offset(index)),
+-                    bytes.as_mut_ptr(),
+-                    COMMAND_BYTES,
+-                );
+-            }
++            let bytes = self.record_now(index)?;
+             let record = CommandRecord::decode(&bytes)
+                 .ok()
+                 .filter(|record| self.allows(record));
+@@ -2833,7 +2858,12 @@
+             .indirect_records_read(range.len() as u64);
+         let pipelines = lock(&self.0.pipelines);
+         range
+-            .map(|index| Ok((self.record(index)?, pipelines[index as usize].clone())))
++            .map(|index| {
++                Ok((
++                    self.record(index)?,
++                    pipelines.get(index as usize).cloned().flatten(),
++                ))
++            })
+             .collect()
+     }
+ 
+@@ -3093,8 +3123,57 @@
+     }
+ 
+     /// The bytes of commands `range`'s records in the storage.
+-    pub(super) fn record_bytes(range: Range<u32>) -> Range<u64> {
+-        record_offset(range.start) as u64..record_offset(range.end) as u64
++    pub(super) fn record_bytes(&self, range: Range<u32>) -> Range<u64> {
++        self.record_offset(range.start) as u64..self.record_offset(range.end) as u64
++    }
++
++    fn record_offset(&self, index: u32) -> usize {
++        COMMAND_BUFFER_HEADER_BYTES + index as usize * self.0.stride
++    }
++
++    pub(super) fn record_stride(&self) -> usize {
++        self.0.stride
++    }
++
++    /// The full-record offset, backing offset and byte length of each retained segment.
++    fn record_segments(&self) -> impl Iterator<Item = (usize, usize, usize)> {
++        let compact = self.0.stride == CompactDrawRecord::BYTES;
++        let segments: &[_] = if compact {
++            &CompactDrawRecord::SEGMENTS
++        } else {
++            &[(0, COMMAND_BYTES)]
++        };
++        segments.iter().scan(0, |packed, &(full, size)| {
++            let segment = (full, *packed, size);
++            *packed += size;
++            Some(segment)
++        })
++    }
++
++    fn write_record_bytes(
++        &self,
++        index: u32,
++        bytes: &[u8; COMMAND_BYTES],
++        written: Range<usize>,
++    ) -> Result<(), Error> {
++        let base = self.record_offset(index);
++        let storage = self.bytes()?;
++        for (full, packed, size) in self.record_segments() {
++            let start = written.start.max(full);
++            let end = written.end.min(full + size);
++            if start < end {
++                // SAFETY: both offsets are inside their records and writes are serialized by
++                // the pipelines lock.
++                unsafe {
++                    std::ptr::copy_nonoverlapping(
++                        bytes.as_ptr().add(start),
++                        storage.add(base + packed + (start - full)),
++                        end - start,
++                    );
++                }
++            }
++        }
++        Ok(())
+     }
+ 
+     /// The typed command of `record`, its pipeline state `pipeline`.
+@@ -3474,10 +3553,6 @@
+ }
+ 
+ /// The byte offset of command `index`'s record in the storage.
+-fn record_offset(index: u32) -> usize {
+-    COMMAND_BUFFER_HEADER_BYTES + index as usize * COMMAND_BYTES
+-}
+-
+ /// The runtime's error for a record that does not decode (a GPU write, the program's race).
+ fn undecodable() -> Error {
+     internal("an indirect command's record does not decode")

@@ -1,0 +1,41 @@
+--- a/frontend.mm
++++ b/frontend.mm
+@@ -6545,7 +6545,7 @@
+  return [NSString stringWithUTF8String:text.c_str()];
+ }
+ static BOOL (*gFamilyAnswer)(id,SEL,NSInteger);
+-enum FamilyCaller {FamilyCallerOther,FamilyCallerRenderBox,FamilyCallerWebGPU,FamilyCallerBrowserGPU,FamilyCallerGLD,FamilyCallerApp,FamilyCallerML};
++enum FamilyCaller {FamilyCallerOther,FamilyCallerRenderBox,FamilyCallerWebGPU,FamilyCallerBrowserGPU,FamilyCallerGLD,FamilyCallerMetal,FamilyCallerApp,FamilyCallerML};
+ // UniXNU-piano (0016): the runtime's row for [[barycentric_coord]] ("Barycentric coordinates", in Apple's tables from Apple7) among the
+ // rows it finds unmet for that family. The list is this device's own (nmb_device_family_blockers); it is trusted only when it holds a
+ // row this device is known to refuse ("Tile shaders": no Vulkan device has them), so an empty or failed list answers NO.
+@@ -6635,6 +6635,7 @@
+   else if(strstr(caller.dli_fname,"/WebGPU.framework/"))kind=FamilyCallerWebGPU;
+   else if(browserGpuImage(caller.dli_fname))kind=FamilyCallerBrowserGPU;
+   else if(gldRendererImage(caller.dli_fname))kind=FamilyCallerGLD;
++  else if(strstr(caller.dli_fname,"/System/Library/Frameworks/Metal.framework/"))kind=FamilyCallerMetal;
+   else if(mlImage(caller.dli_fname))kind=FamilyCallerML;
+   else if(appImage(caller))kind=FamilyCallerApp;
+  }
+@@ -6672,12 +6673,15 @@
+   }
+   if(kind==FamilyCallerRenderBox)return NO;
+   if(kind==FamilyCallerWebGPU && family==1004)return YES;   // MTLGPUFamilyApple4
+-  // UniXNU-piano (0015): the renderer's gate (vendorName scan, then supportsFamily 0x3ef, else 0x3ed, else assert) - Apple7 YES, with
+-  // Apple5 and Apple4 answered YES so the ladder below the claimed family holds (Apple1-3 are already the device's YES); this caller's
+-  // other families keep the device's answers. Every caller but this one is untouched.
+-  if(kind==FamilyCallerGLD){
+-   if(family==1007){static std::once_flag told;std::call_once(told,[](){NBLOG(@"metal: family Apple7 answered for AppleMetalOpenGLRenderer");});return YES;}
+-   if(family==1004||family==1005)return YES;   // MTLGPUFamilyApple4 / MTLGPUFamilyApple5
++  // GLD accepts Apple5 and uses its 16x anisotropy table. Metal's format queries must see
++  // the same Apple4/5 ladder when GLD asks Metal to size textures for that device.
++  if((kind==FamilyCallerGLD || kind==FamilyCallerMetal) &&
++     (family==MTLGPUFamilyApple4 || family==MTLGPUFamilyApple5)) {
++   if(kind==FamilyCallerGLD && family==MTLGPUFamilyApple5) {
++    static std::once_flag told;
++    std::call_once(told,[](){NBLOG(@"metal: family Apple5 answered for AppleMetalOpenGLRenderer");});
++   }
++   return YES;
+   }
+   // UniXNU-piano (0022): the machine-learning clients (mlImage above) run on the families this device draws: Apple1-3 are already
+   // the device's YES, Apple4 and Apple5 are told YES so the ladder below the claimed family holds - MPSGraph gates its bfloat16

@@ -1,0 +1,108 @@
+--- a/crates/metal2vulkan-air/src/intrinsics/mod.rs
++++ b/crates/metal2vulkan-air/src/intrinsics/mod.rs
+@@ -1,8 +1,8 @@
+-//! Typed decode of `air.*` / `llvm.*` / AGX calls.
++//! Typed decode of `air.*` / `gld_air.*` / `llvm.*` / AGX calls.
+ //!
+-//! Every call whose callee is a declaration named `air.*` or `llvm.*` is decoded once, at module
+-//! decode, into [`AirIntrinsic`] / [`LlvmIntrinsic`]; afterwards no code inspects intrinsic
+-//! names. Decoding has two halves:
++//! Calls to intrinsic declarations are decoded once at module decode into [`AirIntrinsic`] or
++//! [`LlvmIntrinsic`]. GL-on-Metal uses the `gld_air.*` spelling for AIR intrinsics.
++//! Decoding has two halves:
+ //!
+ //! 1. **Declaration** ([`classify`]): the name grammar of the family its prefix selects gives a
+ //!    variant, the variant derives its typed [`Signature`], and the declaration's function type
+@@ -142,11 +142,13 @@
+ }
+ 
+ impl AirIntrinsic {
+-    /// Parse a full `air.*` name. `None`: not in the decoded families. A name may also be declared
+-    /// with another operand form ([`classify`] tries each against the declaration's type); this is
+-    /// the first. Validation reads a texture call's operand roles from it.
++    /// Parse a full `air.*` or `gld_air.*` name. `None`: not in the decoded families. A name may
++    /// also be declared with another operand form ([`classify`] tries each against the declaration's
++    /// type); this is the first. Validation reads a texture call's operand roles from it.
+     pub fn parse(name: &str) -> Option<AirIntrinsic> {
+-        let rest = name.strip_prefix("air.")?;
++        let rest = name
++            .strip_prefix("air.")
++            .or_else(|| name.strip_prefix("gld_air."))?;
+         if let Some(r) = rest.strip_prefix("convert.") {
+             return Convert::parse(r).map(AirIntrinsic::Convert);
+         }
+@@ -369,7 +371,7 @@
+     head.ends_with(b"_intersection_query")
+ }
+ 
+-/// What a declaration named `air.*` / `llvm.*` decodes to. The `Air` / `Llvm` variants hold the
++/// What an intrinsic declaration decodes to. The `Air` / `Llvm` variants hold the
+ /// declaration's template: its immediate fields are placeholders until [`bind`] reads a call.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+ pub enum DeclClass {
+@@ -393,16 +395,17 @@
+     Math::parse_routine(std::str::from_utf8(rest).ok()?)
+ }
+ 
+-/// Whether a declaration named `name` is an intrinsic: its name has the `air.` or the `llvm.`
+-/// prefix of the stable ABI, or it is a Metal runtime routine the math family models (`frexp`,
+-/// `ilogb`). Any other declaration is an ordinary function.
++/// Whether a declaration named `name` uses an intrinsic prefix (`air.`, `gld_air.` or `llvm.`)
++/// or is a Metal runtime routine the math family models (`frexp`, `ilogb`).
+ pub fn is_intrinsic_name(name: &[u8]) -> bool {
+-    name.starts_with(b"air.") || name.starts_with(b"llvm.") || routine(name).is_some()
++    name.starts_with(b"air.")
++        || name.starts_with(b"gld_air.")
++        || name.starts_with(b"llvm.")
++        || routine(name).is_some()
+ }
+ 
+ /// Classify the declaration `name` (symbol `sym`) of function type `fn_ty`. `None`: the name
+-/// has neither the `air.` nor the `llvm.` prefix and is no modeled runtime routine, so it is an
+-/// ordinary function.
++/// is an ordinary function (see [`is_intrinsic_name`]).
+ pub fn classify(name: &[u8], sym: Sym, fn_ty: TypeId, types: &TypeTable) -> Option<DeclClass> {
+     if let Some(op) = routine(name) {
+         let op = AirIntrinsic::Math(op);
+--- a/crates/metal2vulkan-air/src/intrinsics/tests.rs
++++ b/crates/metal2vulkan-air/src/intrinsics/tests.rs
+@@ -557,6 +557,28 @@
+         let got = bind(template, &args, &c.table).expect("bind");
+         assert_eq!(matches!(got, Bound::Air(_)), bound, "mode {mode}");
+     }
++}
++
++#[test]
++fn gld_air_declarations_use_air_signatures() {
++    let mut types = TypeTable::new();
++    let op = air("air.get_width_texture_2d");
++    let ty = fn_ty(&mut types, &op.signature());
++    let mismatched = fn_ty(&mut types, &air("air.sin.f32").signature());
++    let name = "gld_air.get_width_texture_2d";
++    assert_eq!(AirIntrinsic::parse(name), Some(op));
++    assert_eq!(
++        classify(name.as_bytes(), sym(), ty, &types),
++        Some(DeclClass::Air(op))
++    );
++    assert_eq!(
++        classify(name.as_bytes(), sym(), mismatched, &types),
++        Some(DeclClass::Mismatch)
++    );
++    assert_eq!(
++        classify(b"gld_air.unmodeled", sym(), ty, &types),
++        Some(DeclClass::Unknown)
++    );
+ }
+ 
+ #[test]
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -60,7 +60,7 @@
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 1925;
++pub const SEMANTICS_VERSION: u32 = 1926;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another

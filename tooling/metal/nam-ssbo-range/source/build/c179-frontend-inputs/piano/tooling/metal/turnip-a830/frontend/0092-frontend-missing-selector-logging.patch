@@ -1,0 +1,97 @@
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -1337,27 +1337,50 @@
+  if(FILE *f=fopen(gJournalPath.c_str(),"a")){fwrite(line.data(),1,line.size(),f);fputc('\n',f);fclose(f);}
+ }
+ 
+-// A selector this file lacks (iPadOS 27's QuartzCore sends setResponsibleTaskIDs:count: to every command buffer, which 17 never did): answered
+-// once as a no-op returning nil/0, and noted once, instead of the NSInvalidArgumentException that ended the render server. respondsToSelector:
+-// still answers NO, so a caller that asks first keeps its own fallback.
++// Use the Metal protocol's actual ABI for missing sends, including those that return
++// floating-point or aggregate values. Some private sends have no signature in the runtime.
++static const char *protocolMethodTypes(Protocol *protocol,SEL selector) {
++ for(BOOL required : {YES,NO}) {
++  auto method=protocol_getMethodDescription(protocol,selector,required,YES);
++  if(method.types)return method.types;
++ }
++ unsigned count=0;
++ Protocol *__unsafe_unretained *parents=protocol_copyProtocolList(protocol,&count);
++ const char *types=nullptr;
++ for(unsigned i=0;i<count && !types;i++)types=protocolMethodTypes(parents[i],selector);
++ free(parents);
++ return types;
++}
+ static NSMethodSignature *missingSignature(id self,SEL selector) {
+- static std::mutex lock;static std::unordered_set<std::string> seen;
+- std::string key=std::string(class_getName(object_getClass(self)))+" "+sel_getName(selector);
+- {std::lock_guard<std::mutex> hold(lock);if(!seen.insert(key).second)return [NSMethodSignature signatureWithObjCTypes:"@@:"];}
+- if(gMissing)gMissing(class_getName(object_getClass(self)),sel_getName(selector));
+- // In the unified log too: a client's row keeps only its latest problem, and a later refusal hid which selector a framework sent.
+- os_log(OS_LOG_DEFAULT,"native-metal: missing %{public}s (answered nil)",key.c_str());
+- noteProblem([NSString stringWithFormat:@"missing %s (answered nil)",key.c_str()]);
++ for(Class cls=object_getClass(self);cls;cls=class_getSuperclass(cls)) {
++  unsigned count=0;
++  Protocol *__unsafe_unretained *protocols=class_copyProtocolList(cls,&count);
++  const char *types=nullptr;
++  for(unsigned i=0;i<count && !types;i++)types=protocolMethodTypes(protocols[i],selector);
++  free(protocols);
++  if(types)return [NSMethodSignature signatureWithObjCTypes:types];
++ }
+  return [NSMethodSignature signatureWithObjCTypes:"@@:"];
+ }
+-// The objects declare their Metal protocols, so a selector they lack can come with the protocol's own signature: a void method takes
+-// no return value (setting one traps in NSInvocation, SpringBoard crashed at launch) and a struct or double is answered with zeroes
+-// of its own size.
+-static void answerMissing(NSInvocation *invocation) {
++static void logMissing(id self,SEL selector) {
++ const char *receiver=object_getClassName(self),*name=sel_getName(selector);
++ const std::string key=std::string(receiver)+" "+name;
++ static std::mutex lock;
++ static std::unordered_set<std::string> seen;
++ {std::lock_guard<std::mutex> hold(lock);if(!seen.insert(key).second)return;}
++ if(gMissing)gMissing(receiver,name);
++ NSString *line=[NSString stringWithFormat:@"native-metal: missing %s",key.c_str()];
++ os_log(OS_LOG_DEFAULT,"%{public}s",line.UTF8String);
++ noteProblem(line);
++ if(logToStderr() && !gMissing)fprintf(stderr,"%s\n",line.UTF8String);
++}
++static void answerMissing(id self,NSInvocation *invocation) {
++ logMissing(self,invocation.selector);
+  const NSUInteger length=invocation.methodSignature.methodReturnLength;
+- if(!length)return;
+- alignas(16) unsigned char zero[256]={};
+- if(length<=sizeof zero)[invocation setReturnValue:zero];
++ if(length) {
++  std::vector<unsigned char> zero(length);
++  [invocation setReturnValue:zero.data()];
++ }
+ }
+ 
+ @interface NBObject : NSObject
+@@ -1369,7 +1392,7 @@
+  NSMethodSignature *signature=[super methodSignatureForSelector:selector];
+  return signature?signature:missingSignature(self,selector);
+ }
+-- (void)forwardInvocation:(NSInvocation *)invocation {answerMissing(invocation);}
++- (void)forwardInvocation:(NSInvocation *)invocation {answerMissing(self,invocation);}
+ // SPI that attributes a resource's memory to another process (iPadOS 27 QuartzCore sends it for every buffer and texture). Nothing to attribute.
+ - (void)setResponsibleProcess:(int)pid {(void)pid;}
+ @end
+@@ -2215,7 +2238,7 @@
+  - (NSMethodSignature *)methodSignatureForSelector:(SEL)selector { \
+   NSMethodSignature *signature=[super methodSignatureForSelector:selector];return signature?signature:missingSignature(self,selector); \
+  } \
+- - (void)forwardInvocation:(NSInvocation *)invocation {answerMissing(invocation);}
++ - (void)forwardInvocation:(NSInvocation *)invocation {answerMissing(self,invocation);}
+ @interface NBFunctionType : MTLType
+ @property(nonatomic) MTLDataType nbDataType;
+ @end
+@@ -6045,7 +6068,7 @@
+  NSMethodSignature *signature=[super methodSignatureForSelector:selector];
+  return signature?signature:missingSignature(self,selector);
+ }
+-- (void)forwardInvocation:(NSInvocation *)invocation {answerMissing(invocation);}
++- (void)forwardInvocation:(NSInvocation *)invocation {answerMissing(self,invocation);}
+ - (id<MTLEvent>)newEvent {
+  NmbEvent *handle=nmb_event_new(gDevice,false);if(!handle)return nil;
+  NBEvent *event=[NBEvent new];event.handle=handle;return (id<MTLEvent>)event;

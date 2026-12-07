@@ -1,0 +1,161 @@
+--- a/crates/metal2vulkan/src/lower/fragment/mod.rs
++++ b/crates/metal2vulkan/src/lower/fragment/mod.rs
+@@ -344,12 +344,16 @@
+     // raster order group.
+     let shadow = cx.families.fragment.stencil.is_some();
+     let storage = !cx.families.fragment.fetch.is_empty() || shadow;
+-    let interlock =
+-        if rog::declared(cx.entry) || cx.families.fragment.imageblock.is_some() || storage {
+-            Some(rog::mode(cx)?)
+-        } else {
+-            None
+-        };
++    let ordered_attachments =
++        !cx.profile.fields().fragment.pixel_interlock && fetch::inputs_order(cx.profile);
++    let interlock = if rog::declared(cx.entry, ordered_attachments)
++        || cx.families.fragment.imageblock.is_some()
++        || storage
++    {
++        Some(rog::mode(cx)?)
++    } else {
++        None
++    };
+     let snapshot = snapshot::finish(cx, interlock.is_some(), looped)?;
+     let sites: Vec<InstId> = cx.families.fragment.discards.keys().copied().collect();
+     let discard::DiscardPlan {
+--- a/crates/metal2vulkan/src/lower/fragment/rog.rs
++++ b/crates/metal2vulkan/src/lower/fragment/rog.rs
+@@ -27,6 +27,11 @@
+ //! output alone does not interlock the function, so a function whose groups hold nothing else
+ //! compiles on every device, the ones without an interlock included.
+ //!
++//! **Ordered color input attachments**. Where the device has rasterization-order color
++//! attachment access but lacks pixel interlock, fragment groups limited to color attachments
++//! use the pipeline's ordered input attachments and color outputs. Storage resources and
++//! imageblocks still need an interlock.
++//!
+ //! **Mode** ([`mode`]). `PixelInterlockOrderedEXT` where the profile has
+ //! `fragmentShaderPixelInterlock`: it orders every invocation covering the pixel, which covers
+ //! Metal's pixel- and sample-rate ordering. `SampleInterlockOrderedEXT` orders only invocations
+@@ -78,8 +83,11 @@
+ /// an argument-buffer or imageblock member of a layout its parameters and outputs reach.
+ /// `e.structs` holds every layout of the module, so a layout only another function names does not
+ /// count. A group's color output the function does not read needs none ([module docs](self)).
+-pub(super) fn declared(e: &Entry) -> bool {
+-    let params = e.ep.params.iter().any(|b| role_group(&b.role).is_some());
++pub(super) fn declared(e: &Entry, ordered_attachments: bool) -> bool {
++    let params = e.ep.params.iter().any(|b| {
++        role_group(&b.role).is_some()
++            && !(ordered_attachments && matches!(b.role, ParamRole::ColorInput { .. }))
++    });
+     let read = |attachment| {
+         e.ep.params
+             .iter()
+@@ -93,7 +101,7 @@
+         } => read(attachment),
+         _ => false,
+     });
+-    if params || outputs {
++    if params || (outputs && !ordered_attachments) {
+         return true;
+     }
+     let mut stack: Vec<StructRef> =
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -60,7 +60,7 @@
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 1930;
++pub const SEMANTICS_VERSION: u32 = 1931;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
+--- a/crates/metal2vulkan/src/tests/engine_fragment.rs
++++ b/crates/metal2vulkan/src/tests/engine_fragment.rs
+@@ -500,20 +500,6 @@
+     for (stem, strict) in committed_profiles().expect("profiles") {
+         let frag = strict.fields().fragment;
+         for (entry, colors, formats) in entries {
+-            // A color input in a raster order group needs the interlock, where rasterization-order
+-            // access orders the read; with neither ordered form the read is refused first, naming
+-            // both (below).
+-            if entry == "fetch_ordered"
+-                && !frag.pixel_interlock
+-                && frag.rasterization_order_color_access
+-            {
+-                assert_eq!(
+-                    refusal(&bc, entry, &strict),
+-                    (Feature::RasterOrderGroups, pixel_interlock()),
+-                    "{stem}"
+-                );
+-                continue;
+-            }
+             let clean = fetch_state(colors, formats, false);
+             if frag.rasterization_order_color_access {
+                 forms[0] += 1;
+@@ -523,6 +509,12 @@
+                     link_and_validate(&a, &strict)
+                         .unwrap_or_else(|e| panic!("{entry} on {stem}: L3: {e}"));
+                     assert_eq!(attachments(&a), colors, "{entry} on {stem}");
++                    if !frag.pixel_interlock {
++                        assert!(!a
++                            .requirements
++                            .features
++                            .contains(&VkFeature::FragmentShaderPixelInterlock));
++                    }
+                     for &color in colors {
+                         assert!(
+                             a.facts.contains(&RuntimeFact::FramebufferFetch { color }),
+@@ -4395,9 +4387,9 @@
+ /// A raster order group that holds only a color output the function does not read (`rog_output`)
+ /// needs no interlock: Vulkan already orders a fragment's color writes and blending per sample in
+ /// rasterization order, as Metal does. It compiles without an interlock mode or instruction on
+-/// every committed profile, and on a device with neither interlock, and passes L3. (A group on a
+-/// color input still needs the interlock:
+-/// `framebuffer_fetch_reads_in_an_ordered_form_where_the_device_has_one`.)
++/// every committed profile, and on a device with neither interlock, and passes L3. A group on a
++/// color input needs the interlock or ordered input attachments, as covered by the framebuffer
++/// fetch test.
+ #[test]
+ fn a_group_of_color_outputs_alone_needs_no_interlock() {
+     let Some(bc) = fixture("fragment_rog") else {
+--- a/docs/API.md
++++ b/docs/API.md
+@@ -574,6 +574,10 @@
+   view, or, where the device declares a BGRA-order format neither typed nor without a format, its
+   RGBA-order twin (the shader exchanges red and blue). A `[[stencil]]` output uses
+   `VK_EXT_shader_stencil_export`.
++- A raster order group on a framebuffer color attachment uses ordered fragment interlock where
++  enabled. Without it, `VK_EXT_rasterization_order_attachment_access` provides ordering for
++  framebuffer-only groups through input attachments. Groups on buffers, storage textures or
++  imageblocks still require a fragment interlock.
+ - `[[barycentric_coord]]` reads `BaryCoordKHR` or `BaryCoordNoPerspKHR`, whose vertex order is
+   Vulkan's first-vertex order and Metal's for every primitive type. A `float3` read takes the
+   first two weights and computes the third as `1 - (x + y)` in `float`, as Metal does, not the
+--- a/crates/metal2vulkan/src/lower/fragment/coverage.rs
++++ b/crates/metal2vulkan/src/lower/fragment/coverage.rs
+@@ -219,7 +219,7 @@
+         && p.workarounds
+             .contains(&DriverWorkaround::MemoryWritingFragmentsRunPerSample)
+         && !((sample_id || sample_varying) && position);
+-    let attachments = super::rog::declared(e)
++    let attachments = super::rog::declared(e, false)
+         || used(&|r| matches!(r, ParamRole::ColorInput { .. } | ParamRole::Imageblock(_)));
+     let refusal = if matches!(
+         e.ep.stage,
+--- a/crates/metal2vulkan/tests/public_fixture_expectations_engine.tsv
++++ b/crates/metal2vulkan/tests/public_fixture_expectations_engine.tsv
+@@ -999,10 +999,10 @@
+ engine/fragment_discard_msl22.ll	discard_simd	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Lowering(Fragment); AnyOf[[Feature(ShaderDemoteToHelperInvocation)]]}	ok	Unsupported{SubgroupOperations; AnyOf[[Feature(ShaderQuadControl)]]}	ok	ok	Unsupported{SubgroupOperations; AnyOf[[Feature(ShaderQuadControl)]]}	Unsupported{SubgroupOperations; AnyOf[[Feature(ShaderQuadControl)]]}	Unsupported{Lowering(Fragment); AnyOf[[Feature(ShaderDemoteToHelperInvocation)]]}
+ engine/fragment_fetch.air.ll	fetch_blend	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	ok	ok	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	ok	Unsupported{FramebufferFetch; AnyOf[[Feature(RasterizationOrderColorAttachmentAccess)], [Feature(FragmentShaderPixelInterlock)]]}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	Unsupported{FramebufferFetch; AnyOf[[Feature(RasterizationOrderColorAttachmentAccess)], [Feature(FragmentShaderPixelInterlock)]]}	ok	Unsupported{FramebufferFetch; AnyOf[[Feature(RasterizationOrderColorAttachmentAccess)], [Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
+ engine/fragment_fetch.air.ll	fetch_scalar	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	ok	ok	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	ok	Unsupported{FramebufferFetch; AnyOf[[Feature(RasterizationOrderColorAttachmentAccess)], [Feature(FragmentShaderPixelInterlock)]]}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	Unsupported{FramebufferFetch; AnyOf[[Feature(RasterizationOrderColorAttachmentAccess)], [Feature(FragmentShaderPixelInterlock)]]}	ok	Unsupported{FramebufferFetch; AnyOf[[Feature(RasterizationOrderColorAttachmentAccess)], [Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
+-engine/fragment_fetch.air.ll	fetch_ordered	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	ok	ok	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	ok	Unsupported{FramebufferFetch; AnyOf[[Feature(RasterizationOrderColorAttachmentAccess)], [Feature(FragmentShaderPixelInterlock)]]}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	Unsupported{FramebufferFetch; AnyOf[[Feature(RasterizationOrderColorAttachmentAccess)], [Feature(FragmentShaderPixelInterlock)]]}	Unsupported{RasterOrderGroups; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{FramebufferFetch; AnyOf[[Feature(RasterizationOrderColorAttachmentAccess)], [Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
++engine/fragment_fetch.air.ll	fetch_ordered	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	ok	ok	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	ok	Unsupported{FramebufferFetch; AnyOf[[Feature(RasterizationOrderColorAttachmentAccess)], [Feature(FragmentShaderPixelInterlock)]]}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	Unsupported{FramebufferFetch; AnyOf[[Feature(RasterizationOrderColorAttachmentAccess)], [Feature(FragmentShaderPixelInterlock)]]}	ok	Unsupported{FramebufferFetch; AnyOf[[Feature(RasterizationOrderColorAttachmentAccess)], [Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
+ engine/fragment_fetch.ll	fetch_blend	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	ok	ok	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	ok	Unsupported{FramebufferFetch; AnyOf[[Feature(RasterizationOrderColorAttachmentAccess)], [Feature(FragmentShaderPixelInterlock)]]}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	Unsupported{FramebufferFetch; AnyOf[[Feature(RasterizationOrderColorAttachmentAccess)], [Feature(FragmentShaderPixelInterlock)]]}	ok	Unsupported{FramebufferFetch; AnyOf[[Feature(RasterizationOrderColorAttachmentAccess)], [Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
+ engine/fragment_fetch.ll	fetch_scalar	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	ok	ok	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	ok	Unsupported{FramebufferFetch; AnyOf[[Feature(RasterizationOrderColorAttachmentAccess)], [Feature(FragmentShaderPixelInterlock)]]}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	Unsupported{FramebufferFetch; AnyOf[[Feature(RasterizationOrderColorAttachmentAccess)], [Feature(FragmentShaderPixelInterlock)]]}	ok	Unsupported{FramebufferFetch; AnyOf[[Feature(RasterizationOrderColorAttachmentAccess)], [Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
+-engine/fragment_fetch.ll	fetch_ordered	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	ok	ok	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	ok	Unsupported{FramebufferFetch; AnyOf[[Feature(RasterizationOrderColorAttachmentAccess)], [Feature(FragmentShaderPixelInterlock)]]}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	Unsupported{FramebufferFetch; AnyOf[[Feature(RasterizationOrderColorAttachmentAccess)], [Feature(FragmentShaderPixelInterlock)]]}	Unsupported{RasterOrderGroups; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{FramebufferFetch; AnyOf[[Feature(RasterizationOrderColorAttachmentAccess)], [Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
++engine/fragment_fetch.ll	fetch_ordered	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	ok	ok	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	ok	Unsupported{FramebufferFetch; AnyOf[[Feature(RasterizationOrderColorAttachmentAccess)], [Feature(FragmentShaderPixelInterlock)]]}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	Unsupported{FramebufferFetch; AnyOf[[Feature(RasterizationOrderColorAttachmentAccess)], [Feature(FragmentShaderPixelInterlock)]]}	ok	Unsupported{FramebufferFetch; AnyOf[[Feature(RasterizationOrderColorAttachmentAccess)], [Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
+ engine/fragment_imageblock_views.air.ll	imageblock_vertex	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+ engine/fragment_imageblock_views.air.ll	imageblock_transition	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
+ engine/fragment_imageblock_views.air.ll	imageblock_accumulate	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}

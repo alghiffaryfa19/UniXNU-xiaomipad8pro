@@ -1,0 +1,21 @@
+--- a/crates/metal2vulkan-runtime/src/pipeline/render.rs
++++ b/crates/metal2vulkan-runtime/src/pipeline/render.rs
+@@ -655,11 +655,13 @@
+     /// compile the mesh render pipeline `descriptor` (an object function where it has one, a
+     /// mesh function, and a fragment function where it rasterizes) into a pipeline state under
+     /// `options`, as the compile layer's `Device::compile_mesh_pipeline` compiles it. Its draws
+-    /// are the encoder's mesh draws ([`RenderCommandEncoder::draw_mesh_threadgroups`]). A device
+-    /// without `VK_EXT_mesh_shader`, or without its stage's feature (`meshShader`, `taskShader`
+-    /// for an object function), is `Unsupported{MeshShading}` naming them: no emulation draws a
+-    /// mesh function's primitives in Metal's order on it. What the compile refuses otherwise is
+-    /// `Compile` or `Unsupported`, as [`Device::new_render_pipeline_state`] says, and so is an
++    /// are the encoder's mesh draws ([`RenderCommandEncoder::draw_mesh_threadgroups`]).
++    /// Where the profile enables `VK_EXT_mesh_shader` and `meshShader`, the pipeline uses Vulkan
++    /// mesh shaders. An object stage on that path requires `taskShader`. Without mesh shader
++    /// support, the object and mesh stages run in compute and a synthesized vertex shader draws
++    /// geometry records.
++    /// What the compile refuses is `Compile` or `Unsupported`, as
++    /// [`Device::new_render_pipeline_state`] says, and so is an
+     /// archive of another device; no binary archive holds a mesh render pipeline, so
+     /// `FAIL_ON_BINARY_ARCHIVE_MISS` with archives listed is `BinaryArchiveMiss`. Each stage's
+     /// imports come from its own dynamic libraries, as a render state's do.

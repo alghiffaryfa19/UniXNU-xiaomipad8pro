@@ -1,0 +1,159 @@
+--- a/crates/metal2vulkan-air/src/abi/mod.rs
++++ b/crates/metal2vulkan-air/src/abi/mod.rs
+@@ -24,8 +24,9 @@
+ //! output exactly when it returns a value, and each `!air.ci` Core Image kernel also binds every
+ //! parameter once, with a role that agrees with the parameter's type, and has a scalar or vector
+ //! output exactly when it returns a value. For typed-pointer bitcode, a buffer's (or Core Image
+-//! pointer's) `air.arg_type_size` equals the allocation size of its pointee under the DataLayout, a
+-//! buffer's `air.buffer_size` is a multiple of it (a reference to an array), and every
++//! pointer's) `air.arg_type_size` equals the allocation size of its pointee under the DataLayout.
++//! For reference-to-array buffers Metal describes one element, including its struct members.
++//! A buffer's `air.buffer_size` is a multiple of the full pointee's allocation size, and every
+ //! `air.struct_type_info` member starts inside its container, with arrays and nested structs wholly
+ //! inside. `air.arg_type_align_size` is Metal's alignment, which the LLVM type does not carry
+ //! (clang lowers many structs packed), so it is only required to be a power of two. A metallib
+@@ -67,6 +68,11 @@
+ use crate::ir::{AddrSpace, FuncId, GlobalId, Module, TypeId, TypeLayouts};
+ 
+ use super::bitcode::PointeeTable;
++
++/// Process-wide ABI mode, fixed before opening a device or decoding AIR. By default MSL
++/// reference-to-array buffer metadata describes one element. A frontend can select the legacy
++/// whole-pointee check at startup. The device profile fingerprints the same immutable value.
++pub static ARRAY_BUFFER_ELEMENT_LAYOUT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+ 
+ /// Decode the AIR metadata ABI of `module` and cross-check it against the IR. `pointees` are
+ /// the decode-only typed-pointer pointees; for opaque-pointer bitcode it is empty and the pointee
+--- a/crates/metal2vulkan-air/src/abi/check.rs
++++ b/crates/metal2vulkan-air/src/abi/check.rs
+@@ -13,7 +13,7 @@
+ use crate::container::{FunctionStage, LibraryFunction};
+ use crate::error::{AbiError, InputError, InputErrorKind, Location};
+ use crate::error::{Error, Feature};
+-use crate::ir::{AddrSpace, Const, FuncId, Module, Section, Type, TypeId, TypeLayouts};
++use crate::ir::{AddrSpace, Const, FuncId, Module, Section, Type, TypeId, TypeLayouts, TypeTable};
+ use crate::metal::DataType;
+ 
+ /// Check `abi` against `m` (and, for typed-pointer bitcode, the pointees). `layouts` are the
+@@ -173,7 +173,7 @@
+         }
+         if let (Some(layouts), Some(pointee)) = (layouts, pointees.param(e.func, p.param as usize))
+         {
+-            pointee_check(abi, layouts, p, pointee, &arg_site, meter)?;
++            pointee_check(abi, layouts, m.types(), p, pointee, &arg_site, meter)?;
+         }
+     }
+     outputs(m, e, *ret, site)?;
+@@ -433,6 +433,7 @@
+ pub(super) fn pointee_check(
+     abi: &AirAbi,
+     layouts: &TypeLayouts,
++    types: &TypeTable,
+     p: &ParamBinding,
+     pointee: TypeId,
+     site: &Site,
+@@ -445,9 +446,20 @@
+     let Some(layout) = layouts.get(pointee) else {
+         return Ok(());
+     };
+-    size_and_align(p.ty.size, p.ty.align, layout.alloc_size, site)?;
+-    // `air.buffer_size` is the size of the referenced object, which is an array of the pointee
+-    // for a reference to an array (`constant T (&)[n]`).
++    // Clang keeps [0 x T] or [n x T] in the pointer type, but describes T in the metadata.
++    let metadata_layout = match types.get(pointee) {
++        Some(Type::Array { elem, .. })
++            if *super::ARRAY_BUFFER_ELEMENT_LAYOUT.get_or_init(|| true) =>
++        {
++            // A sized array always has a sized element under the same DataLayout.
++            layouts
++                .get(*elem)
++                .ok_or_else(|| site.err(AbiError::TypeSizeMismatch, Some("air.arg_type_size")))?
++        }
++        _ => layout,
++    };
++    size_and_align(p.ty.size, p.ty.align, metadata_layout.alloc_size, site)?;
++    // The buffer extent still describes the entire referenced object.
+     if buffer
+         .buffer_size
+         .is_some_and(|s| layout.alloc_size == 0 || u64::from(s) % layout.alloc_size != 0)
+@@ -456,7 +468,7 @@
+     }
+     if let Some(r) = buffer.layout {
+         let mut done = BTreeSet::new();
+-        fits(abi, r, layout.alloc_size, site, &mut done, meter)?;
++        fits(abi, r, metadata_layout.alloc_size, site, &mut done, meter)?;
+         meter.release(DONE_ENTRY.saturating_mul(done.len()));
+     }
+     Ok(())
+--- a/crates/metal2vulkan-air/src/abi/tests.rs
++++ b/crates/metal2vulkan-air/src/abi/tests.rs
+@@ -2268,7 +2268,7 @@
+         name: None,
+     };
+     let check = |abi: &AirAbi, p: &ParamBinding, pointee| {
+-        pointee_check(abi, &layouts, p, pointee, &site, &mut meter()).map_err(abi_kind)
++        pointee_check(abi, &layouts, m.types(), p, pointee, &site, &mut meter()).map_err(abi_kind)
+     };
+     let fields = abi(vec![member(0, 4, 0, None), member(4, 4, 0, None)]);
+     let s0 = Some(StructRef(0));
+@@ -2313,9 +2313,25 @@
+         check(&bitfield, &param(Some(8), None, None, s0), st),
+         Ok(())
+     );
+-    // An array pointee.
++    // Array metadata names one element; its extent must cover whole referenced arrays.
++    let element = abi(vec![member(0, 4, 0, None)]);
++    assert_eq!(
++        check(&element, &param(Some(4), Some(4), Some(16), s0), arr),
++        Ok(())
++    );
++    assert_eq!(
++        check(&element, &param(Some(4), None, Some(8), s0), arr),
++        Err(AbiError::TypeSizeMismatch)
++    );
++    assert_eq!(
++        check(&element, &param(Some(16), None, None, s0), arr),
++        Err(AbiError::TypeSizeMismatch)
++    );
+     let whole = abi(vec![member(0, 4, 4, None)]);
+-    assert_eq!(check(&whole, &param(Some(16), None, None, s0), arr), Ok(()));
++    assert_eq!(
++        check(&whole, &param(Some(4), None, None, s0), arr),
++        Err(AbiError::StructInfoMismatch)
++    );
+ 
+     // The member walk follows nested layouts with an explicit stack: a chain far past the
+     // nesting cap (decode refuses one, but the walk does not rely on that) is checked on a
+--- a/crates/metal2vulkan/src/device/mod.rs
++++ b/crates/metal2vulkan/src/device/mod.rs
+@@ -55,6 +55,7 @@
+ pub(crate) mod requirements;
+ pub(crate) mod subgroup;
+ 
++pub use crate::air::abi::ARRAY_BUFFER_ELEMENT_LAYOUT;
+ pub use derive::{vk_stage, Device};
+ pub use description::{
+     AllocationLimits, DeviceDescription, FormatProperties, FormatSupport,
+--- a/crates/metal2vulkan/src/device/profile.rs
++++ b/crates/metal2vulkan/src/device/profile.rs
+@@ -450,6 +450,9 @@
+     if shader_perf != 0 {
+         h.0.update(b"\0shader-perf/v1\0");
+         h.0.update([shader_perf]);
++    }
++    if !*super::ARRAY_BUFFER_ELEMENT_LAYOUT.get_or_init(|| true) {
++        h.0.update(b"\0legacy-array-buffer-layout\0");
+     }
+     h.0.finalize().into()
+ }
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -60,7 +60,7 @@
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 1933;
++pub const SEMANTICS_VERSION: u32 = 1934;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another

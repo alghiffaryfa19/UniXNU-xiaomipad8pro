@@ -124,10 +124,16 @@ _kc = json.loads(KC_PROOF.read_text())
 KC_SHA = _kc["sha256"] if VARIANT == "daily" else R5_KC
 KC_COMMIT = _kc["touch_commit"] if VARIANT == "daily" else R5_KC_COMMIT
 OLD_NAM = "cc2791d80c5ec1ccb408b3fde8d0fb2deaea8d11"   # final18-sd2, round 5's NAM
-NAMS = {
-    "a0274dcf1730886048942c9fa9a2fd8efdbcb414": ("nam-r6c-f1", Path("<local path>") / PAD / "userland-r6c-f1"),
-    "bac0381fcd47d3657cc78990afb715f531e99aac": ("nam-ssbo-range", Path("<local path>") / PAD / "userland-ssbo-range"),
+# A NAM kit directory holds trust-cache.tsv (the rows repack.py checks) and root/<tablet path> (the binaries). The ssbo-range
+# kit is staged from the v0.2.0-dp2 release assets by tooling/metal/fetch-dp2-gpu-assets.sh (checked against GPU_ASSETS
+# below); a relative R5U_NAM_KIT is taken from the repository root. The predecessor kit (nam-r6c-f1) has no public staging:
+# R5U_NAM_KIT_PREVIOUS must name its directory.
+REPO = Path(__file__).resolve().parents[2]
+NAM_KITS = {
+    "a0274dcf1730886048942c9fa9a2fd8efdbcb414": ("nam-r6c-f1", Path(os.environ.get("R5U_NAM_KIT_PREVIOUS", "out/nam-r6c-f1/kit"))),
+    "bac0381fcd47d3657cc78990afb715f531e99aac": ("nam-ssbo-range", Path(os.environ.get("R5U_NAM_KIT", "out/nam-ssbo-range/kit"))),
 }
+NAMS = {cdhash: (name, REPO / path) for cdhash, (name, path) in NAM_KITS.items()}
 NEW_NAM = os.environ.get("R5U7_NAM", "bac0381fcd47d3657cc78990afb715f531e99aac")
 NAM_COMMIT, NAM_KIT = NAMS[NEW_NAM]
 # r5u's additive trust set beyond round 5 (a0274dcf, final20-sd2 9193c6ed, four Piano Monitor CDHashes) stays trusted,
@@ -157,9 +163,22 @@ EXTRA_TRUST = {row[2] for row in OSKS.values()} - {OSK_CDHASH}
 # of code); requalified on pad1. t22 b54a3215 stays trusted (additive). The earlier local rebuild 761031f4 is NOT shipped.
 TURNIP_DEST = "/private/var/ngpu/app-library/Frameworks/NativeAdrenoMetal.bundle/Contents/MacOS/libvulkan_freedreno.dylib"
 TURNIP_FILE = W / "turnip/repro/libvulkan_freedreno.dylib"
+if not TURNIP_FILE.is_file():   # a clean checkout: the release asset the fetch script staged in the ssbo-range kit
+    TURNIP_FILE = NAMS["bac0381fcd47d3657cc78990afb715f531e99aac"][1] / "root" / TURNIP_DEST[1:]
 TURNIP_SHA = "8a49a71d514ef88d8c118b482e5ac092a39489e592858fee63cb31e614ceccd8"
 TURNIP_CDHASH = "de15736cefb76879f858627b2bcaefe77336ba85"
 TURNIP_OLD_CDHASH = "b54a32150b3653d5e2eeed590c955873effd9811"
+TURNIP_OLD_SHA = "48f8939fe1ac9fb8d76e814af991c8f7081c0786ab9b10ad1465f33a99977083"   # that t22 ICD, the Round 5 package's row
+# The three v0.2.0-dp2 release assets, all ad hoc signed so the CDHashes the trust cache carries stay valid:
+# name -> (SHA-256, CDHash). tooling/metal/fetch-dp2-gpu-assets.sh downloads them, checks them against these rows and
+# stages the ssbo-range kit (the NAM, the GL compiler, the new ICD under root/, and trust-cache.tsv whose ICD row is
+# the t22 one the base package satisfies). Their source: tooling/metal/nam-ssbo-range (NAM, GL compiler) and
+# tooling/metal/build-turnip-a830.sh (the ICD).
+GPU_ASSETS = {
+    "NativeAdrenoMetal": ("09a67a76559999b6d66a1cf4c49d0dfbdf7ff62b300599bbec5dad630524a28a", "bac0381fcd47d3657cc78990afb715f531e99aac"),
+    "nam-gl-compiler": ("4d83ebe23bb74713e206ac13ef87a118e9e0207fe4fb1dde14bc1a2de27aa05d", "b6d37a0d0547a0a339dbef56c0b162c686fa8627"),
+    "libvulkan_freedreno.dylib": (TURNIP_SHA, TURNIP_CDHASH),
+}
 # r5u7: piano-osk-setup's set_key passed 1/0 to `defaults write -bool`, which defaults rejects (usage, exit 255); under set -e
 # the --watch-session agent died before exec'ing the watcher. The fix maps 1/0 to true/false for the write only.
 OSK_SETUP_DEST = "/usr/local/libexec/piano-osk-setup"

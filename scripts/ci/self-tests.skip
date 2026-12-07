@@ -90,3 +90,71 @@ tooling/k27/test-arm64-nojop-unwind.py                 # INPUT: takes a local re
 package/PianoA830/adreno830/tests/test_tier_boalloc.cpp # SUITE: package/PianoA830/adreno830/tests/run-host-tests.py
 tooling/metal/turnip-a830/test-cache-fallback-host.sh   # ARGS: needs a built NativeAdrenoMetal.bundle argument (run by hand after tooling/metal/build-turnip-a830.sh)
 tooling/metal/turnip-a830/test-family-host.sh           # ARGS: needs a built NativeAdrenoMetal.bundle argument (run by hand after tooling/metal/build-turnip-a830.sh)
+# The nam-ssbo-range source tree (tooling/metal/nam-ssbo-range) carries its turnip-a830 snapshot verbatim; its copies of the
+# host checks are not standalone tests there: the shell checks take a built bundle and hostsim shim, and the contracts check
+# reads package/PianoA830/adreno830 relative to a repository root the snapshot does not have. The originals under
+# tooling/metal/turnip-a830/ stay in the suites.
+tooling/metal/nam-ssbo-range/source/build/c179-frontend-inputs/piano/tooling/metal/turnip-a830/test-cache-fallback-host.sh      # ARGS: snapshot copy of tooling/metal/turnip-a830/test-cache-fallback-host.sh (needs a built NativeAdrenoMetal.bundle and the hostsim shim as arguments)
+tooling/metal/nam-ssbo-range/source/build/c179-frontend-inputs/piano/tooling/metal/turnip-a830/test-cmdq-host.sh      # ARGS: snapshot copy of tooling/metal/turnip-a830/test-cmdq-host.sh (needs a built NativeAdrenoMetal.bundle and the hostsim shim as arguments)
+tooling/metal/nam-ssbo-range/source/build/c179-frontend-inputs/piano/tooling/metal/turnip-a830/test-family-host.sh      # ARGS: snapshot copy of tooling/metal/turnip-a830/test-family-host.sh (needs a built NativeAdrenoMetal.bundle and the hostsim shim as arguments)
+tooling/metal/nam-ssbo-range/source/build/c179-frontend-inputs/piano/tooling/metal/turnip-a830/test-oop-compiler-host.sh      # ARGS: snapshot copy of tooling/metal/turnip-a830/test-oop-compiler-host.sh (needs a built NativeAdrenoMetal.bundle and the hostsim shim as arguments)
+tooling/metal/nam-ssbo-range/source/build/c179-frontend-inputs/piano/tooling/metal/turnip-a830/test-targetarch-host.sh      # ARGS: snapshot copy of tooling/metal/turnip-a830/test-targetarch-host.sh (needs a built NativeAdrenoMetal.bundle and the hostsim shim as arguments)
+tooling/metal/nam-ssbo-range/source/build/c179-frontend-inputs/piano/tooling/metal/turnip-a830/test-xr10-host.sh      # ARGS: snapshot copy of tooling/metal/turnip-a830/test-xr10-host.sh (needs a built NativeAdrenoMetal.bundle and the hostsim shim as arguments)
+tooling/metal/nam-ssbo-range/source/build/c179-frontend-inputs/piano/tooling/metal/turnip-a830/test-turnip-abi-contracts.py                 # INPUT: snapshot copy of tooling/metal/turnip-a830/test-turnip-abi-contracts.py; it reads package/PianoA830/adreno830 relative to a repository root the snapshot does not have
+
+# 2026-12-07 CI-host-test fixes: entries below were added while making scripts/ci/self-tests.py green on main.
+package/PianoDpu/tests/dpu_idle_host.cpp                # HEADER: DpuDsc.h includes the generated PanelTables.h (tooling/panel/panel-tables.py over data/panel); a standalone host build does not run the generator
+package/PianoDpu/tests/dpu_mode_switch_host.cpp         # HEADER: DpuDsc.h includes the generated PanelTables.h (see dpu_idle_host.cpp)
+package/PianoDpu/tests/dpu_panel_host.cpp               # HEADER: DpuDsc.h includes the generated PanelTables.h (see dpu_idle_host.cpp)
+package/PianoDpu/tests/dpu_slice_interactions_host.cpp  # HEADER: DpuDsc.h includes the generated PanelTables.h (see dpu_idle_host.cpp)
+package/PianoDpu/tests/dpu_snapshot_host.cpp            # HEADER: DpuDsc.h includes the generated PanelTables.h (see dpu_idle_host.cpp)
+package/NativeGopDisplay/tests/gop_power_shot_model_host.cpp  # HEADER: DpuDsc.h (via DpuPanel.h) includes the generated PanelTables.h (see package/PianoDpu/tests/dpu_idle_host.cpp)
+package/NativeGopDisplay/tests/gop_vbl_nightshift_stress_host.cpp # HEADER: DpuDsc.h (via DpuPanel.h) includes the generated PanelTables.h (see package/PianoDpu/tests/dpu_idle_host.cpp)
+tooling/k27/test-armcpu-idle.py                         # INPUT: needs ARMCPU_SOURCE, a local ArmCpu checkout a runner does not have
+tooling/k27/test-k27-data-systemdata.py                 # INPUT: takes a local read-only XNU tree argument (run by the kernel build, patches applied on top)
+tooling/k27/test-k27-no-global-lv.py                    # INPUT: takes a local read-only XNU tree argument
+tooling/k27/test-k27-root-volgroups.py                  # INPUT: takes a local read-only XNU tree argument
+tooling/k27/test-k27-ui-critical-groups.py              # INPUT: takes a local read-only XNU tree argument
+tooling/k27/test-k27-volfs.py                           # INPUT: takes a local read-only XNU tree argument
+tooling/k27/test-k27-volgrp-ids.py                      # INPUT: takes a local read-only XNU tree argument
+tooling/k27/test-piano-rpmh-sleep.py                    # INPUT: takes a local read-only XNU tree argument
+tooling/k27/test-piano-sleep-next.py                    # INPUT: takes a local read-only XNU tree argument
+tooling/k27/test-piano-sleep-sched.py                   # INPUT: takes a local read-only XNU tree argument
+tooling/k27/test-vm-core.py                             # INPUT: takes a local read-only XNU tree (--xnu)
+tooling/ir/test-build-irlib.py                          # INPUT: the mini build reads the local irext fixture backups the public repo does not carry
+tooling/native/piano-remote/tests/run-engine-host.sh    # INPUT: the mini IR build reads the local irext fixture backups the public repo does not carry
+tooling/native/piano-remote/tests/run-app-host.sh       # INPUT: needs a built IR library (out/ir/irlib.bin or irlib-mini.bin)
+tooling/metal/turnip-a830/test-cmdq-host.sh             # ARGS: needs a built NativeAdrenoMetal.bundle and the hostsim shim argument (run after tooling/metal/build-turnip-a830.sh)
+tooling/metal/turnip-a830/test-oop-compiler-host.sh     # ARGS: needs a built NativeAdrenoMetal.bundle and the hostsim shim argument (run after tooling/metal/build-turnip-a830.sh)
+tooling/metal/turnip-a830/test-targetarch-host.sh       # ARGS: needs a built NativeAdrenoMetal.bundle and the hostsim shim argument (run after tooling/metal/build-turnip-a830.sh)
+tooling/metal/turnip-a830/test-xr10-host.sh             # ARGS: needs a built NativeAdrenoMetal.bundle and the hostsim shim argument (run after tooling/metal/build-turnip-a830.sh)
+tooling/native/piano-micmode/test-micmode.sh            # ARGS: takes the built piano-micmode app path as its argument
+tooling/userland/login-items/test-migration.py          # ARGS: takes the before and prepared login-items trees
+tooling/w49-ultimate-r5u/test_stage_transition.py       # INPUT: runs inside the release workspace (needs ROOT/installer/pad_userland and the ROOT/pad2 round-5 userland trees)
+tooling/w49-ultimate-r5u5/test_legacy_agents.py         # ARGS: takes the old and new stage trees and a log path (run from the release workspace)
+tooling/w49-ultimate-r5u5/test_stage_transition.py      # INPUT: runs inside the release workspace (see w49-ultimate-r5u/test_stage_transition.py)
+tooling/w49-ultimate-r5u7/test_legacy_agents.py         # ARGS: takes the old and new stage trees and a log path (run from the release workspace)
+tooling/w49-ultimate-r5u7/test_osk_setup.py             # ARGS: takes the old and new stage trees and a log path (run from the release workspace)
+tooling/w49-ultimate-r5u7/test_stage_transition.py      # INPUT: runs inside the release workspace (see w49-ultimate-r5u/test_stage_transition.py)
+tooling/w49-ultimate-r5u7b/test_legacy_agents.py        # ARGS: takes the old and new stage trees and a log path (run from the release workspace)
+tooling/w49-ultimate-r5u7b/test_osk_setup.py            # ARGS: takes the old and new stage trees and a log path (run from the release workspace)
+tooling/w49-ultimate-r5u7b/test_stage_transition.py     # INPUT: runs inside the release workspace (see w49-ultimate-r5u/test_stage_transition.py)
+tooling/w49-ultimate-r5u8/test_legacy_agents.py         # ARGS: takes the old and new stage trees and a log path (run from the release workspace)
+tooling/w49-ultimate-r5u8/test_osk_setup.py             # ARGS: takes the old and new stage trees and a log path (run from the release workspace)
+tooling/w49-ultimate-r5u8/test_stage_transition.py      # INPUT: runs inside the release workspace (see w49-ultimate-r5u/test_stage_transition.py)
+tooling/w49-ultimate-r5u9/test_legacy_agents.py         # ARGS: takes the old and new stage trees and a log path (run from the release workspace)
+tooling/w49-ultimate-r5u9/test_osk_setup.py             # ARGS: takes the old and new stage trees and a log path (run from the release workspace)
+tooling/w49-ultimate-r5u9/test_stage_transition.py      # INPUT: runs inside the release workspace (see w49-ultimate-r5u/test_stage_transition.py)
+tooling/w49-ultimate-r5u9/test_stage_transition_r5u9.py # INPUT: runs inside the release workspace (see w49-ultimate-r5u/test_stage_transition.py)
+tooling/w49-ultimate-r5u9b/test_legacy_agents.py        # ARGS: takes the old and new stage trees and a log path (run from the release workspace)
+tooling/w49-ultimate-r5u9b/test_osk_setup.py            # ARGS: takes the old and new stage trees and a log path (run from the release workspace)
+tooling/w49-ultimate-r5u9b/test_stage_transition.py     # INPUT: runs inside the release workspace (see w49-ultimate-r5u/test_stage_transition.py)
+tooling/w49-ultimate-r5u9b/test_stage_transition_r5u9b.py # INPUT: runs inside the release workspace (see w49-ultimate-r5u/test_stage_transition.py)
+tooling/w49-ultimate-r5u9c/test_legacy_agents.py        # ARGS: takes the old and new stage trees and a log path (run from the release workspace)
+tooling/w49-ultimate-r5u9c/test_osk_setup.py            # ARGS: takes the old and new stage trees and a log path (run from the release workspace)
+tooling/w49-ultimate-r5u9c/test_stage_transition.py     # INPUT: runs inside the release workspace (see w49-ultimate-r5u/test_stage_transition.py)
+tooling/w49-ultimate-r5u9c/test_stage_transition_r5u9c.py # INPUT: runs inside the release workspace (see w49-ultimate-r5u/test_stage_transition.py)
+tooling/w49-ultimate-r5u9d/test_legacy_agents.py        # ARGS: takes the old and new stage trees and a log path (run from the release workspace)
+tooling/w49-ultimate-r5u9d/test_osk_setup.py            # ARGS: takes the old and new stage trees and a log path (run from the release workspace)
+tooling/w49-ultimate-r5u9d/test_stage_transition.py     # INPUT: runs inside the release workspace (see w49-ultimate-r5u/test_stage_transition.py)
+tooling/w49-ultimate-r5u9d/test_stage_transition_r5u9d.py # INPUT: runs inside the release workspace (see w49-ultimate-r5u/test_stage_transition.py)

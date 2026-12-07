@@ -1,0 +1,21 @@
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -27,6 +27,7 @@
+ #include <pthread.h>
+ #include <functional>
+ #include <string>
++#include "BrowserGpuImage.h"
+ #include <unordered_map>
+ #include <unordered_set>
+ #include <vector>
+@@ -8832,6 +8833,10 @@
+ static BOOL (*gFamilyAnswer)(id,SEL,NSInteger);
+ static BOOL familyForCaller(id self,SEL cmd,NSInteger family) {
+  if(gFamilyAnswer(self,cmd,family))return YES;
++ if(family==MTLGPUFamilyMac2) {
++  Dl_info image={};
++  return dladdr(__builtin_return_address(0),&image) && browserGpuImage(image.dli_fname);
++ }
+  if(family!=MTLGPUFamilyApple4 && family!=MTLGPUFamilyApple5)return NO;
+  // AppleMetalOpenGLRenderer selects one of its existing format tables through
+  // this private loader path. Its Apple5 rendering path is covered by the GL host checks.

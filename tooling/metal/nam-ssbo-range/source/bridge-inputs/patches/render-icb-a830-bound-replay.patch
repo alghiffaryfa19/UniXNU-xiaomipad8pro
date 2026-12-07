@@ -1,0 +1,40 @@
+--- a/crates/metal2vulkan-runtime/src/render/executions.rs
++++ b/crates/metal2vulkan-runtime/src/render/executions.rs
+@@ -1381,6 +1381,25 @@
+     /// earlier draw's stages before its fragments touched (`RenderCommandEncoder::draw_resident`).
+     /// A command's barrier begins every run that has them.
+     before: Vec<Before>,
++}
++
++/// Whether a host step's replayed draws take their bound form (`BufferForms::Bound`) instead of
++/// the large-buffer form: on Turnip's Adreno 830 under macOS. Measured on Pad1 (2026-12-04,
++/// GravityMark 1.89, 50,000 asteroids, metal-final5b): every host-replayed indexed draw in the
++/// large-buffer form, the first one already (`M2V_REPLAY_MAX_DRAWS=1`), made the GPU fault at an
++/// address in no client's window (FAR 0x1fbe900000000 / 0x1cede43bf3100, the replay's IB2 in
++/// GravityMark's IB1) and hang, the kernel's recovery then losing the GPU; with no draw recorded
++/// (`M2V_REPLAY_SKIP=1`), and with the same draws in their bound form, the benchmark ran to the
++/// end with no fault (Score 1071, the asteroid scene in its `-image`). The bound form needs the
++/// draw's own variant, which the step makes where `commit` did not settle it (as for a state made
++/// after the commit). The large-buffer form's root-table and device-address slots in a replay's
++/// secondary command buffers are the open question on this driver.
++fn bound_replay_forms(device: &Device) -> bool {
++    let gpu = &device.properties().description;
++    cfg!(target_os = "macos")
++        && gpu.driver_id == Some(DriverId::MESA_TURNIP)
++        && matches!(gpu.device_id, 0x4405_0000 | 0x4405_0001)
++        && std::env::var("M2V_REPLAY_LARGE").map_or(true, |text| text.trim() != "1")
+ }
+ 
+ /// Limit the indexed work between attachment store/load boundaries in a native A830 replay.
+@@ -2090,8 +2109,9 @@
+             draws,
+         );
+         // The host step's draws take the large-buffer form, whose variants `commit` settled
+-        // (`RenderExecution::settle`).
+-        let forms = match step {
++        // (`RenderExecution::settle`), but on Turnip's Adreno 830 (`bound_replay_forms`), where
++        // they take each draw's bound form as the encoder's own draws do.
++        let forms = match step && !bound_replay_forms(&device) {
+             true => BufferForms::Large,
+             false => BufferForms::Bound,
+         };

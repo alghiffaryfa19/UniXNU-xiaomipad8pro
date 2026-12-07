@@ -1,0 +1,299 @@
+--- a/frontend.mm
++++ b/frontend.mm
+@@ -1250,10 +1250,12 @@
+  NSString *escaped=[[text stringByReplacingOccurrencesOfString:@"\\" withString:@"\\\\"] stringByReplacingOccurrencesOfString:@"\"" withString:@"\\\""];
+  return [NSString stringWithFormat:@"\"%@\"",escaped];
+ }
+-static NSString *compileArguments(MTLCompileOptions *options) {
+- SEL sourceLanguage=sel_registerName("sourceLanguage");
+- const bool openCL=[options respondsToSelector:sourceLanguage] &&
+-  ((unsigned char (*)(id,SEL))objc_msgSend)(options,sourceLanguage)!=0;
++static bool openCLSourceLanguage(MTLCompileOptions *options) {
++ SEL selector=sel_registerName("sourceLanguage");
++ return [options respondsToSelector:selector] &&
++  ((unsigned char (*)(id,SEL))objc_msgSend)(options,selector)!=0;
++}
++static NSString *compileArguments(MTLCompileOptions *options,bool openCL) {
+  NSMutableArray<NSString *> *arguments=[NSMutableArray arrayWithObjects:
+   openCL?@"--driver-mode=openclc":@"--driver-mode=metal",@"-x",openCL?@"cl":@"metal",nil];
+  // languageVersion is an MSL version. OpenCL's standard comes from the driver's additional arguments or the compiler default.
+@@ -2435,6 +2437,7 @@
+ extern "C" bool nmb_function_set_options(NmbFunction *,uint64_t);
+ @interface NBLibrary : NBObject
+ @property(nonatomic) NmbLibrary *handle;
++@property(nonatomic) BOOL openCLSource;
+ @property(nonatomic,strong) id storage;          // what keeps the metallib's bytes mapped: its functions' bitcode, for stitching
+ @property(nonatomic) const uint8_t *bytes;
+ @property(nonatomic) size_t length;
+@@ -2453,7 +2456,13 @@
+ @property(nonatomic,strong) id nbReturnType;          // its reflection (frontend 0010): made once, the same objects after
+ @property(nonatomic,strong) NSArray *nbArguments;
+ @property(nonatomic) BOOL nbReflected;
+-@end
++@property(nonatomic) BOOL openCLDirect;
++- (id)reflectionWithOptions:(NSUInteger)options;
++- (id)newFunctionWithPluginData:(NSData *)data bitcodeType:(uint8_t)kind;
++@end
++// GLD binds global offsets, printf storage and image-type storage before the OpenCL buffers.
++static constexpr NSUInteger kOpenCLReservedBuffers=3;
++static id functionReflection(NBFunction *function,NSUInteger options);
+ #include "GLCoreIRProtocol.h"
+ #include <mach/mach_vm.h>
+ #include <spawn.h>
+@@ -2531,7 +2540,7 @@
+  return fn;
+ }
+ @implementation NBGLFunction
+-- (id)newFunctionWithPluginData:(NSData *)data bitcodeType:(NSUInteger)kind {
++- (id)newFunctionWithPluginData:(NSData *)data bitcodeType:(uint8_t)kind {
+  if((kind!=1 && kind!=2) || ![data isKindOfClass:NSData.class] || !data.length || data.length>nbGLLimit)
+   return nbGLRefuse(@"invalid renderer variant");
+  // GLDPlugin32023 reads a stage-specific prefix and accepts odd lengths above it.
+@@ -2906,6 +2915,19 @@
+ }
+ 
+ @implementation NBFunction
++- (id)reflectionWithOptions:(NSUInteger)options {return functionReflection(self,options);}
++- (id)newFunctionWithPluginData:(NSData *)data bitcodeType:(uint8_t)kind {
++ // cl2Metal kind 2 carries eight little-endian words of linker options, with two capability flags in word 0.
++ // This backend selects direct bindings for either capability choice; the library already contains the kernel AIR.
++ uint32_t config[8]={};
++ if(kind!=2 || !_library.openCLSource || _functionType!=MTLFunctionTypeKernel ||
++    ![data isKindOfClass:NSData.class] || data.length!=sizeof config)return nil;
++ [data getBytes:config length:sizeof config];
++ if((config[0]&~3u) || std::any_of(config+1,config+8,[](uint32_t word){return word!=0;}))return nil;
++ NBFunction *variant=(NBFunction *)[(id<MTLLibrary>)_library newFunctionWithName:_name];
++ variant.openCLDirect=YES;
++ return variant;
++}
+ - (NSDictionary<NSString *,MTLFunctionConstant *> *)functionConstantsDictionary {
+  if(!_handle)return @{};
+  NSMutableDictionary<NSString *,MTLFunctionConstant *> *constants=[NSMutableDictionary dictionary];
+@@ -3366,8 +3388,11 @@
+  return nmb_visible_tables_bind(encoder,arguments,stage,handles.data(),(uint32_t)range.location,handles.size());
+ }
+ 
++extern "C" uint64_t nmb_compute_pipeline_static_threadgroup_memory(const NmbComputePipeline *);
++extern "C" uint64_t nmb_device_max_compute_threads(const NmbDevice *);
+ @interface NBComputePipeline : NBObject
+ @property(nonatomic) NmbComputePipeline *handle;
++@property(nonatomic) BOOL openCLDirect;
+ @end
+ @implementation NBComputePipeline
+ - (id<MTLVisibleFunctionTable>)newVisibleFunctionTableWithDescriptor:(MTLVisibleFunctionTableDescriptor *)descriptor {
+@@ -3377,6 +3402,7 @@
+ - (MTLResourceID)gpuResourceID {MTLResourceID id_;id_._impl=nmb_compute_pipeline_resource_id(_handle);return id_;}
+ - (NSUInteger)maxTotalThreadsPerThreadgroup {return nmb_compute_pipeline_max_threads(_handle);}
+ - (NSUInteger)threadExecutionWidth {return nmb_compute_pipeline_execution_width(_handle);}
++- (NSUInteger)staticThreadgroupMemoryLength {return nmb_compute_pipeline_static_threadgroup_memory(_handle);}
+ - (id<MTLFunctionHandle>)functionHandleWithFunction:(id<MTLFunction>)function {
+  return pipelineFunctionHandle(_handle,nullptr,(MTLRenderStages)0,function);
+ }
+@@ -3388,7 +3414,7 @@
+  if(!binaryFunctionHandles(functions,handles,error))return nil;
+  NmbComputePipeline *handle=nmb_compute_pipeline_add_binary(_handle,handles.data(),handles.size());
+  if(!handle){if(error)*error=nbError(lastError());return nil;}
+- NBComputePipeline *state=[NBComputePipeline new];state.handle=handle;state.label=self.label;
++ NBComputePipeline *state=[NBComputePipeline new];state.handle=handle;state.label=self.label;state.openCLDirect=_openCLDirect;
+  if(error)*error=nil;return (id<MTLComputePipelineState>)state;
+ }
+ - (id<MTLComputePipelineState>)newComputePipelineStateWithAdditionalBinaryFunctions:(NSArray *)functions error:(NSError **)error {
+@@ -3401,7 +3427,7 @@
+  }
+  NmbComputePipeline *handle=nmb_compute_pipeline_add_binary(_handle,handles.data(),handles.size());
+  if(!handle){if(error)*error=nbError(lastError());return nil;}
+- NBComputePipeline *state=[NBComputePipeline new];state.handle=handle;state.label=self.label;
++ NBComputePipeline *state=[NBComputePipeline new];state.handle=handle;state.label=self.label;state.openCLDirect=_openCLDirect;
+  if(error)*error=nil;return (id<MTLComputePipelineState>)state;
+ }
+ @end
+@@ -4960,6 +4986,7 @@
+ 
+ @interface NBComputeEncoder : NBEncoder
+ @property(nonatomic) MTLDispatchType dispatchType;
++@property(nonatomic) NSUInteger bufferIndexBias;
+ @end
+ @implementation NBComputeEncoder
+ - (void)setVisibleFunctionTable:(id<MTLVisibleFunctionTable>)table atBufferIndex:(NSUInteger)index {
+@@ -4972,14 +4999,28 @@
+ }
+ - (void)setComputePipelineState:(id<MTLComputePipelineState>)state {
+  if(![(id)state isKindOfClass:[NBComputePipeline class]]){[self.commandBuffer refuse:@"foreign compute pipeline"];return;}
+- ENCODE([self check:nmb_compute_set_pipeline(self.handle,[(NBComputePipeline *)state handle]) what:"setComputePipelineState"]);
+-}
+-- (void)setBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i {[self buffer:b offset:o index:i stage:0];}
+-- (void)setBufferOffset:(NSUInteger)o atIndex:(NSUInteger)i {[self offset:o index:i stage:0];}
++ NBComputePipeline *pipeline=(NBComputePipeline *)state;
++ _bufferIndexBias=pipeline.openCLDirect?kOpenCLReservedBuffers:0;
++ ENCODE([self check:nmb_compute_set_pipeline(self.handle,pipeline.handle) what:"setComputePipelineState"]);
++}
++- (void)setBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i {
++ if(i>=_bufferIndexBias)[self buffer:b offset:o index:i-_bufferIndexBias stage:0];
++}
++- (void)setBufferOffset:(NSUInteger)o atIndex:(NSUInteger)i {
++ if(i>=_bufferIndexBias)[self offset:o index:i-_bufferIndexBias stage:0];
++}
+ - (void)setBuffers:(const id<MTLBuffer> __unsafe_unretained [])b offsets:(const NSUInteger [])o withRange:(NSRange)r {
+- for(NSUInteger k=0;k<r.length;k++)[self buffer:b[k] offset:o[k] index:r.location+k stage:0];
+-}
+-- (void)setBytes:(const void *)p length:(NSUInteger)n atIndex:(NSUInteger)i {[self bytes:p length:n index:i stage:0];}
++ for(NSUInteger k=0;k<r.length;k++)[self setBuffer:b[k] offset:o[k] atIndex:r.location+k];
++}
++- (void)setBytes:(const void *)p length:(NSUInteger)n atIndex:(NSUInteger)i {
++ if(i>=_bufferIndexBias){[self bytes:p length:n index:i-_bufferIndexBias stage:0];return;}
++ if(i==0) {
++  uint32_t launch[4];
++  if(!p || n!=sizeof launch){[self.commandBuffer refuse:@"invalid OpenCL dispatch parameters"];return;}
++  memcpy(launch,p,sizeof launch);
++  if(launch[0] || launch[1] || launch[2])[self.commandBuffer refuse:@"OpenCL global offsets are unsupported"];
++ }
++}
+ - (void)setTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {[self texture:t index:i stage:0];}
+ - (void)setTextures:(const id<MTLTexture> __unsafe_unretained [])t withRange:(NSRange)r {
+  for(NSUInteger k=0;k<r.length;k++)[self texture:t[k] index:r.location+k stage:0];
+@@ -7028,6 +7069,7 @@
+ - (NSUInteger)alignment {return reflectionValue(_json,@"alignment");}
+ - (NSUInteger)dataSize {return reflectionValue(_json,@"size");}
+ - (BOOL)elementIsArgumentBuffer {return [_json[@"argumentBuffer"] boolValue];}
++- (BOOL)isConstantBuffer {return NO;}
+ - (MTLStructType *)elementStructType {return (MTLStructType *)reflectionStruct(_json[@"struct"]);}
+ - (MTLArrayType *)elementArrayType {return (MTLArrayType *)reflectionArray(_json[@"array"]);}
+ @end
+@@ -7110,6 +7152,7 @@
+ - (MTLDataType)bufferDataType {return (MTLDataType)reflectionValue(_json[@"buffer"],@"dataType");}
+ - (MTLStructType *)bufferStructType {return _madeStruct;}
+ - (MTLPointerType *)bufferPointerType {return (MTLPointerType *)reflectionPointer(_json[@"buffer"][@"pointer"]);}
++- (id)dataTypeDescription {return self.bufferPointerType;}
+ - (NSUInteger)threadgroupMemoryAlignment {return reflectionValue(_json[@"threadgroup"],@"alignment");}
+ - (NSUInteger)threadgroupMemoryDataSize {return reflectionValue(_json[@"threadgroup"],@"size");}
+ - (MTLTextureType)textureType {return (MTLTextureType)reflectionValue(_json[@"texture"],@"textureType");}
+@@ -7206,6 +7249,75 @@
+   [arguments addObject:argument];
+  }
+  return arguments;
++}
++__attribute__((visibility("hidden")))
++@interface NBFunctionReflection : NSObject
++@property(nonatomic,copy) NSArray *arguments,*bindings;
++@property(nonatomic,strong) id returnType;
++@end
++@implementation NBFunctionReflection
++NB_REFLECTION_ANSWERS_MISSING
++@end
++
++static id functionReflection(NBFunction *function,NSUInteger options) {
++ NBFunctionReflection *reflection=[NBFunctionReflection new];
++ if(function.functionType==MTLFunctionTypeKernel && function.handle) {
++  NmbComputePipelineDescriptor descriptor={};descriptor.function=function.handle;descriptor.max_call_stack_depth=1;
++  NSDictionary *json=reflectionJSON(nmb_compute_pipeline_reflection_with_binaries(&descriptor,nullptr),"function");
++  if(!json)return nil;
++  if(options&MTLPipelineOptionBufferTypeInfo)reflection.bindings=reflectionArguments(json[@"bindings"]);
++  else {
++   NSMutableArray *bindings=[NSMutableArray array];
++   for(NSDictionary *binding in json[@"bindings"]) {
++    NSMutableDictionary *entry=[binding mutableCopy];
++    if(NSDictionary *buffer=entry[@"buffer"]) {
++     NSMutableDictionary *fields=[buffer mutableCopy];
++     [fields removeObjectsForKeys:@[@"struct",@"pointer"]];
++     entry[@"buffer"]=fields;
++    }
++    [bindings addObject:entry];
++   }
++   reflection.bindings=reflectionArguments(bindings);
++  }
++  reflection.arguments=legacyArguments(reflection.bindings);
++ }else{
++  reflection.returnType=[function returnType];
++  reflection.arguments=[function arguments];
++  if(!reflection.returnType && !reflection.arguments)return nil;
++ }
++ return reflection;
++}
++
++// Present the direct-link GLD ABI while the Vulkan program keeps its original AIR slots.
++static NBComputePipelineReflection *openCLPipelineReflection(NSArray *bindings,NSString *name) {
++ NSMutableArray *arguments=[NSMutableArray array];
++ for(NSString *builtin in @[@"__global_offset_and_num_dims",@"__printf_buffer",@"__image_order_data_type_table"]) {
++  [arguments addObject:@{@"name":builtin,@"type":@(MTLArgumentTypeBuffer),@"access":@(MTLBindingAccessReadOnly),
++                         @"index":@(arguments.count),@"argument":@YES,@"used":@NO}];
++ }
++ NSMutableArray *buffers=[NSMutableArray array],*textures=[NSMutableArray array],*samplers=[NSMutableArray array];
++ for(NSDictionary *binding in bindings) {
++  NSMutableDictionary *argument=[binding mutableCopy];
++  NSNumber *index=argument[@"index"];
++  switch(reflectionValue(argument,@"type")) {
++   case MTLArgumentTypeBuffer:
++    index=@(index.unsignedIntegerValue+kOpenCLReservedBuffers);
++    argument[@"index"]=index;[buffers addObject:index];break;
++   case MTLArgumentTypeTexture:[textures addObject:index];break;
++   case MTLArgumentTypeSampler:[samplers addObject:index];break;
++  }
++  [arguments addObject:argument];
++ }
++ NSMutableDictionary *layout=[@{@"LinkerScript_function_name":name} mutableCopy];
++ if(buffers.count)layout[@"LinkerScript_buffer_bindings"]=buffers;
++ if(textures.count)layout[@"LinkerScript_texture_bindings"]=textures;
++ if(samplers.count)layout[@"LinkerScript_sampler_bindings"]=samplers;
++ NSData *serialized=[NSPropertyListSerialization dataWithPropertyList:layout format:NSPropertyListBinaryFormat_v1_0 options:0 error:nil];
++ if(!serialized)return nil;
++ NBGLComputeReflection *reflection=[NBGLComputeReflection new];
++ reflection.pluginReturnData=serialized;
++ reflection.argumentList=reflectionArguments(arguments);
++ return reflection;
+ }
+ // Metal answers a reflection where the options ask for argument or buffer type information.
+ static bool wantsReflection(MTLPipelineOption options) {return options&(MTLPipelineOptionBindingInfo|MTLPipelineOptionBufferTypeInfo);}
+@@ -7231,6 +7343,7 @@
+ static id computeReflection(const NmbComputePipelineDescriptor *p,id function,const NmbFunctionArray *binaries=nullptr) {
+  NSDictionary *json=reflectionJSON(nmb_compute_pipeline_reflection_with_binaries(p,binaries),"compute pipeline");
+  if(!json)return nil;
++ if([(NBFunction *)function openCLDirect])return openCLPipelineReflection(json[@"bindings"],[(NBFunction *)function name]);
+  NBComputePipelineReflection *reflection;
+  if([function isKindOfClass:NBGLFunction.class]){
+   NBGLComputeReflection *gl=[NBGLComputeReflection new];gl.pluginReturnData=((NBGLFunction *)function).glPluginReturn;reflection=gl;
+@@ -8477,6 +8590,7 @@
+ - (void)initWorkarounds {}
+ - (NSString *)productName {return gName;}
+ - (NSString *)vendorName {char name[64]={};nmb_device_vendor_name(gDevice,name,sizeof name);return [NSString stringWithUTF8String:name];}
++- (NSUInteger)maxTotalComputeThreadsPerThreadgroup {return nmb_device_max_compute_threads(gDevice);}
+ - (MTLSize)maxThreadsPerThreadgroup {
+  uint64_t s[3]={};if(!nmb_device_max_threads_per_threadgroup(gDevice,s))NBLOG(@"native-metal: maxThreadsPerThreadgroup: %@",lastError());
+  return MTLSizeMake(s[0],s[1],s[2]);
+@@ -8978,7 +9092,8 @@
+   compilerLibraries.push_back({handle,nil});
+  }
+  NSString *warnings=nil,*failure=nil;
+- NSData *metallib=compileMetalSource(source,compileArguments(options),dynamic,compilerLibraries,&warnings,&failure);
++ const bool openCL=openCLSourceLanguage(options);
++ NSData *metallib=compileMetalSource(source,compileArguments(options,openCL),dynamic,compilerLibraries,&warnings,&failure);
+  if(!metallib) {
+   NBLOG(@"native-metal: newLibraryWithSource: %@ | compiler %s",[failure substringToIndex:MIN(failure.length,(NSUInteger)300)],gCompilerLoaded);
+   if(error)*error=[NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorCompileFailure userInfo:@{NSLocalizedDescriptionKey:failure}];
+@@ -8986,6 +9101,7 @@
+  }
+  dispatch_data_t data=dispatch_data_create(metallib.bytes,metallib.length,nullptr,^{(void)metallib;});
+  id<MTLLibrary> library=[(id<MTLDevice>)self newLibraryWithData:data error:error];
++ if(library)((NBLibrary *)library).openCLSource=openCL;
+  if(library && !handles.empty() && !nmb_library_set_dependencies([(NBLibrary *)library handle],handles.data(),handles.size())) {
+   if(error)*error=nbError(lastError());return nil;
+  }
+@@ -9116,7 +9232,8 @@
+   *reflection=(MTLComputePipelineReflection *)computeReflection(&p,function);
+  }
+  nbNotePipeline(true,true,nowUs()-pipelineBegan,0,0,0,((NBFunction *)function).name.UTF8String,"-","");
+- NBComputePipeline *state=[NBComputePipeline new];state.handle=handle;gPipelines++;if(error)*error=nil;return (id<MTLComputePipelineState>)state;
++ NBComputePipeline *state=[NBComputePipeline new];state.handle=handle;state.openCLDirect=((NBFunction *)function).openCLDirect;
++ gPipelines++;if(error)*error=nil;return (id<MTLComputePipelineState>)state;
+ }
+ - (id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)d options:(MTLPipelineOption)options
+                                                        reflection:(MTLAutoreleasedComputePipelineReflection *)reflection error:(NSError **)error {
+@@ -9140,7 +9257,8 @@
+   return failWith<id<MTLComputePipelineState>>(error,@"compute pipeline",nil);
+  }
+  if(reflection && wantsReflection(options))*reflection=(MTLComputePipelineReflection *)computeReflection(&p,d.computeFunction,&binaries);
+- NBComputePipeline *state=[NBComputePipeline new];state.handle=handle;state.label=d.label;gPipelines++;
++ NBComputePipeline *state=[NBComputePipeline new];state.handle=handle;state.label=d.label;
++ state.openCLDirect=((NBFunction *)d.computeFunction).openCLDirect;gPipelines++;
+  if(error)*error=nil;return (id<MTLComputePipelineState>)state;
+ }
+ // iPadOS 27's QuartzCore builds its backdrop compute pipelines (Liquid Glass luma, backdrop capture) with this short form: unanswered, the

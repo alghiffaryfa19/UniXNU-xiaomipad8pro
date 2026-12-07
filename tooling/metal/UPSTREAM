@@ -61,6 +61,17 @@ Mesa (MIT): https://github.com/Droid-VM/mesa cecc0e96d7193c72356a31abb0cc589e4fc
   4 bytes a pixel, 26 MiB) times 6 for the render server (window 2 GiB or more, or a VM's virtio GPU), 3 for a large client,
   2 for a small one, where the fixed 96/32/16 MiB kept the render server about three surfaces and a small client none; the
   small-BO tiers stay 16/8/4 and TU_DARWIN_BO_CACHE_MB / TU_DARWIN_BO_CACHE_SMALL_MB remain the overrides.
+  0019-turnip-darwin-bomap-notready-transient.patch (2026-12-03, MIT as the file): a BoMap refused with
+  kIOReturnNotReady (GravityMark 0xe00002d8, the GPU VM not up yet) joins the transient set the capacity
+  retry already serves, next to NoMemory and NoResources.
+  0021-turnip-device-generated-commands.patch (folded into the series 2026-12-05; upstream MIT): Connor Abbott's
+  device-generated commands work from Mesa MR !31388, head a60a98b0438f8c27a269c50705d1ab3d8ecacae2 (base
+  3effa3d53bbee7898091761fc21714a50dc5f467), opt-in on Darwin A830 (TU_DARWIN_DGC defaults to false), on Mesa source
+  digest 72651a5e60ee3c5451b725c30b661cbfd24fe86dd16cbb478ace837262ea304d; Mesa's own meta device and A830 register
+  definitions, 32-bit patchpoint fields, per-draw sysmem feedback ordering preserved. 0020 (the CB continuation) stays out.
+  0022-turnip-darwin-teardown-hole-walk.patch (folded into the series 2026-12-05, MIT as the file): the device teardown
+  frees the GPU VA holes with their tree links gone; vkDestroyDevice stops faulting in rb_node_next (the retire walk's
+  own update clause read the node its body had just freed; heap-use-after-free under ASan on the A830 host simulator).
   0023-turnip-darwin-null-cs-device.patch (source patch bffac679d25de6b13a29ac7e49b2c61da67deb29, MIT as the file):
   a pipeline command stream whose device is NULL returns VK_ERROR_OUT_OF_HOST_MEMORY instead of dereferencing it while
   growing. The reproducible t22 staged tree has SHA-256 f3ddcead47a1c3837215c7a342872e3ac9b4538d9a6e1ad2200c4f63835d45ff,
@@ -122,6 +133,29 @@ Frontend (MIT): UniXNU-turnip drivers/AdrenoMetal (NativeMetal fb063de per the V
   0011-frontend-browser-gpu-mac2.patch (ours, MIT): Mac2 for caller images with an allowlisted ANGLE or Dawn library basename
   or Chromium framework directory.
   0012-frontend-drawable-completion.patch: schedule presentation only after the command buffer completes successfully.
+  0013-frontend-apps-answers.patch (2026-11-30, MIT as the file): the six SPI device properties answered truthfully for
+  this device, targetDeviceArchitecture for MTLAssetUpgraderD, and every nil buffer or texture on the log.
+  0014-frontend-memoryless-fallback.patch (2026-11-30, MIT as the file): every Memoryless texture request succeeds,
+  backed as private, reported Memoryless (SkyLight's AddMemorylessTarget assert on the refused backing).
+  0015-frontend-gld-apple7.patch (2026-11-30, MIT as the file): supportsFamily MTLGPUFamilyApple7 for the
+  AppleMetalOpenGLRenderer caller alone; sampler maxAnisotropy clamped to 16.
+  0016-frontend-app-mac2-barycentrics.patch (2026-11-30, MIT as the file): MTLGPUFamilyMac2 for an app's own image;
+  barycentric coordinates answered from the runtime's rows (Blender's storage-buffer SIGSEGV; ANGLE and Dawn's gate).
+  0017-frontend-xr10-clients.patch (2026-12-01, MIT as the file): extended-range 10-bit formats are withheld from the
+  render server only (Weather's CAMetalLayerInvalid on the astronomy view).
+  0018-frontend-iosurface-buffer.patch (2026-12-01, MIT as the file): MTLDeviceSPI newBufferWithIOSurface:, the
+  IOSurface-backed buffers Espresso's VCP models take (mediaanalysisd's crash on every Photos analysis).
+  0019-frontend-device-slice-container.patch (2026-12-02, MIT as the file): MTLTargetDeviceArchitecture as the device's
+  own answer, and the 0xCAFEBABE device-slice containers walked in the library path (the 2026-12-02 REA).
+  0020-frontend-gld-command-queue.patch (2026-12-02, MIT as the file): newCommandQueueWithDescriptor:, the command queue
+  the OpenGL-on-Metal renderer asks with a descriptor, the queue every CGL context is made with (kCGLBadAlloc 10016).
+  0021-frontend-oop-compiler-xpc.patch (2026-12-02, MIT as the file): the codegen request goes over
+  com.apple.MTLCompilerService XPC, out of process (dlopen(MTLCompiler) had dragged Apple's LLVM into the client and
+  dyld coalesced its weak definitions); lock-free XPC event handler, generation-checked retirement, opt-in-only
+  in-process compiler. Host check: tooling/metal/turnip-a830/oop_compiler_host.mm (test-oop-compiler-host.sh).
+  0022-frontend-ml-apple5.patch (2026-12-02, MIT as the file): MTLGPUFamilyApple4/Apple5 for the machine-learning
+  clients' images alone (MPS, MPSGraph, CoreML/Espresso, MetalFX, Vision, matched by framework directory), with the
+  six SPI answers in family_host (test-family-host.sh).
 Abort reporter (ours, BSD-2-Clause-Patent): tooling/metal/turnip-a830/abort_reporter.mm, linked into the plugin as a third object; it is
   this repository's package/NativeSoftMetal/NativeSoftMetalPlugin.mm reporter (2026-11-11) with chaining to the process's own handlers.
 Bridge (GPL-2.0-or-later OR LGPL-3.0-or-later): external

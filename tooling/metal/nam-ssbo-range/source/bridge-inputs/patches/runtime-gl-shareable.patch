@@ -1,0 +1,58 @@
+--- a/crates/metal2vulkan-runtime/src/values.rs
++++ b/crates/metal2vulkan-runtime/src/values.rs
+@@ -112,8 +112,8 @@
+ }
+ 
+ /// `MTLResourceOptions`: the CPU cache mode in bits 0-3, the storage mode in bits 4-7, and the
+-/// hazard tracking mode in bits 8-9, as Metal packs them, and Metal's private bit 24
+-/// ([`ResourceOptions::PRIVATE_BIT`]).
++/// hazard tracking mode in bits 8-9, as Metal packs them, plus the private shareable hint
++/// in bit 20 and Metal's private bit 24 ([`ResourceOptions::PRIVATE_BIT`]).
+ #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+ pub struct ResourceOptions(u64);
+ 
+@@ -122,6 +122,8 @@
+     const STORAGE_SHIFT: u32 = 4;
+     const HAZARD_SHIFT: u32 = 8;
+     const DEFINED: u64 = 0xf | (0xf << 4) | (0x3 << 8);
++    // Apple's GL renderer adds this hint when it imports client buffer storage without copying.
++    const SHAREABLE_BIT: u64 = 1 << 20;
+ 
+     /// Bit 24 (0x100_0000), a private option (a consumer's read-only detached buffers and heaps
+     /// pass it). [`from_raw`](Self::from_raw) takes it. What Metal does with it (the M3 Max under
+@@ -173,10 +175,10 @@
+     }
+ 
+     /// The options of Metal's raw value `raw`: refused when it sets a bit outside the three
+-    /// fields and [`PRIVATE_BIT`](Self::PRIVATE_BIT), or a field to a value its type does not
+-    /// define.
++    /// fields, the shareable hint, and [`PRIVATE_BIT`](Self::PRIVATE_BIT), or a field to a
++    /// value its type does not define. The shareable hint is carried through as metadata.
+     pub fn from_raw(raw: u64) -> Result<ResourceOptions, Error> {
+-        if raw & !(Self::DEFINED | Self::PRIVATE_BIT) != 0 {
++        if raw & !(Self::DEFINED | Self::SHAREABLE_BIT | Self::PRIVATE_BIT) != 0 {
+             return Err(undefined("MTLResourceOptions", raw));
+         }
+         let options = ResourceOptions(raw);
+--- a/crates/metal2vulkan-runtime/src/tests/values.rs
++++ b/crates/metal2vulkan-runtime/src/tests/values.rs
+@@ -25,6 +25,19 @@
+     }
+ }
+ 
++#[test]
++fn resource_options_accept_gl_shareable_buffers() {
++    for mode in [StorageMode::Shared, StorageMode::Managed] {
++        let raw = 0x100000 | (mode.raw() << 4);
++        let options = ResourceOptions::from_raw(raw).unwrap();
++        assert_eq!(options.raw(), raw);
++        assert_eq!(options.storage_mode(), Ok(mode));
++        assert_eq!(options.without_private_bit(), (options, false));
++    }
++    assert!(ResourceOptions::from_raw(0x100040).is_err());
++    assert!(ResourceOptions::from_raw(0x300010).is_err());
++}
++
+ /// A resolved hazard tracking mode replaces the field and nothing else: the storage mode, the
+ /// cache mode and Metal's private bit 24 all survive it, which is what lets a resource report the
+ /// mode it resolved (`Texture::resource_options`) rather than its descriptor's `Default`.

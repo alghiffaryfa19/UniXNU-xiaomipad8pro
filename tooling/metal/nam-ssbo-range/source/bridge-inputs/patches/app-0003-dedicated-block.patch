@@ -1,0 +1,407 @@
+From 4b05218d7bb1f4deeefb38040ce40382cecf6ecc Mon Sep 17 00:00:00 2001
+From: lenzhang <zwj8727@gmail.com>
+Date: Wed, 2 Dec 2026 15:31:24 +0800
+Subject: [PATCH] memory: a pooled block that cannot be made leaves the request
+ a dedicated one
+
+A pooled request (smaller than half a block) was placed in a block of
+BLOCK_BYTES or not at all: place() made the 64 MiB block for a fresh
+process's first 64 KiB Shared buffer, and a driver capped by a connection
+window or a heap - turnip's darwin IOVA carve and tu_add_to_heap on a
+320 MiB client slot (BLENDER-MEMORY-REA, rank 1) - refuses the 64 MiB it
+would grant the 64 KiB of: the buffer refused, the app dead at its first
+GPU allocation. Now the failed block make (an out-of-memory, after the
+type's kept empty blocks went) leaves the request a dedicated block of
+just its size: 64 KiB of the window, not 64 MiB, freed whole as its last
+placement goes (FreeCause::Dedicated). Requests that already take a
+dedicated block made their try above; pooled placement is unchanged
+wherever the pooled block is made; no app-specific path anywhere.
+
+The dedicated retry's own failure is carried on, never swallowed: the
+retry of the block of just `size` is an explicit match whose non-OOM
+errors (a device lost at the ask, any other refusal) return at once - no
+further candidate is asked and the placement reports them, not the
+pooled refusal that led to the retry - and whose out-of-memory is the
+failure the next candidates and the final return carry. The suite grew
+a fake-driver test for it: a driver refusing the pooled 64 MiB with an
+out-of-memory and the dedicated 64 KiB retry with a device lost answers
+Error::DeviceLost, the asks being exactly 64 MiB then 64 KiB (two memory
+types listed, the second never reached).
+
+The runtime's memory suite also grows a fake-driver test for the
+fallback itself: a driver whose vkAllocateMemory refuses 64 MiB and up
+still places the 64 KiB request, the asks were exactly 64 MiB then
+64 KiB, and the placement frees as FreeCause::Dedicated.
+
+The runtime guard follows: runtime-sources.sha256 repinned and
+cache::RUNTIME_VERSION kept at 1695 (a run of an unchanged artifact and
+plan now answers where it refused before).
+
+Verified: cargo +1.98.1 (the tree's rust-toolchain.toml pin) - runtime
+lib 1146 passed 0 failed 1 ignored incl. both new tests, clippy
+--workspace --all-targets --all-features -D warnings clean, cargo fmt
+--all clean.
+
+Co-Authored-By: glm-5.3-flash <noreply@zcode.local>
+---
+ crates/metal2vulkan-runtime/src/memory.rs     |  33 ++-
+ .../metal2vulkan-runtime/src/tests/memory.rs  | 252 ++++++++++++++++++
+ .../runtime-sources.sha256                    |   2 +-
+ crates/metal2vulkan/src/cache/mod.rs          |   2 +-
+ 4 files changed, 284 insertions(+), 5 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index 93b2ca9..f3a6111 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -11,7 +11,9 @@
+ //!   a working set that dips by a block and comes back a frame later (a frame's buffers, returned
+ //!   as its command buffer completes) makes and frees no block for it. Every kept empty block but
+ //!   one goes once it stayed empty for [`KEPT_EMPTY_FOR`] ([`Pool::stale`]), and every one of a
+-//!   memory type goes before a block of that type fails to be made ([`place`]).
++//!   memory type goes before a block of that type fails to be made ([`place`]). A pooled request
++//!   whose block of [`BLOCK_BYTES`] is still refused takes a dedicated block of just its size
++//!   ([`place`]), so a small first buffer does not die with a driver capped by a window or a heap.
+ //! - **Entry point.** [`allocate`] with the resource's memory requirements and its
+ //!   [`MemoryClass`]; [`Memory::free`] with the placement it gave. Buffers use it in step 1;
+ //!   textures and heaps add their classes and callers in their own steps. Imported host memory
+@@ -2047,7 +2049,9 @@ pub(super) fn allocate_addressed(
+ /// buffers of addresses made, of the blocks that hold `holds`, pooled or in a block of its own
+ /// as `fit` says. A new block is made with `memory`'s lock released: the device's other threads'
+ /// placements, which the lock orders, wait for no `vkAllocateMemory`, which on NVIDIA's driver
+-/// waited 2.37 s for other processes' GPU work.
++/// waited 2.37 s for other processes' GPU work. A pooled request whose block of `block_bytes`
++/// fails with an out-of-memory (a driver capped by a window or a heap) takes a dedicated block
++/// of just `size` where that fits, and the failure only where even that is refused.
+ fn place(
+     memory: &Mutex<Memory>,
+     device: &ash::Device,
+@@ -2083,12 +2087,35 @@ fn place(
+             }
+         }
+         // The type's kept empty blocks go before a block of it fails to be made.
+-        let made = match maker.make(device, type_index, block_size, addressed) {
++        let mut made = match maker.make(device, type_index, block_size, addressed) {
+             Err(Error::OutOfMemory(_)) if lock(memory).release_kept(device, type_index) > 0 => {
+                 maker.make(device, type_index, block_size, addressed)
+             }
+             made => made,
+         };
++        // A pooled request still fits a block of its own when the block of `block_bytes` cannot
++        // be made: a driver capped by a connection window or a heap refuses the `block_bytes` it
++        // would grant a small request of (`place`'s first buffers are small, and their app dies
++        // where a 64 MiB block is refused and a 64 KiB one is not). One block of just `size`,
++        // freed whole as its last placement goes (`FreeCause::Dedicated`), takes the placement the
++        // pooled block would have; a request that already takes a block of its own (`dedicated`)
++        // had that try above. The retry's own failure is the one carried on: a device lost at the
++        // ask of it is returned at once (no further candidate is asked), and where even the block
++        // of just `size` is refused its out-of-memory is the failure the next candidates and the
++        // return carry, the pooled block's refusal having been only the reason for the retry.
++        if matches!(made, Err(Error::OutOfMemory(_))) && !dedicated && size < block_size {
++            match maker.make(device, type_index, size, addressed) {
++                Ok(block) => {
++                    let mut memory = lock(memory);
++                    let index = memory.add_block(pool, block, size, true, size);
++                    let placement = memory.placement(pool, index, 0, size, addressed.is_some());
++                    memory.say_placement("placed", &placement, Some(class));
++                    return Ok(placement);
++                }
++                Err(error @ Error::OutOfMemory(_)) => made = Err(error),
++                Err(error) => return Err(error),
++            }
++        }
+         match made {
+             Ok(block) => {
+                 let mut memory = lock(memory);
+diff --git a/crates/metal2vulkan-runtime/src/tests/memory.rs b/crates/metal2vulkan-runtime/src/tests/memory.rs
+index 49d3620..3cc4c24 100644
+--- a/crates/metal2vulkan-runtime/src/tests/memory.rs
++++ b/crates/metal2vulkan-runtime/src/tests/memory.rs
+@@ -1,8 +1,13 @@
++use crate::error::Error;
+ use crate::memory::{
+     candidates, host_cached, host_cached_placement, host_incoherent, MemoryClass, Pool,
+     KEPT_EMPTY_BLOCKS, KEPT_EMPTY_FOR,
+ };
+ use ash::vk;
++use ash::vk::Handle;
++use std::ffi::c_void;
++use std::sync::atomic::{AtomicU64, Ordering};
++use std::sync::{Arc, Mutex, OnceLock};
+ use std::time::Instant;
+ 
+ fn ty(flags: vk::MemoryPropertyFlags) -> vk::MemoryType {
+@@ -429,3 +434,250 @@ fn short_buffers_are_placed_without_gaps() {
+         end = offset + requirements.size;
+     }
+ }
++
++/// Every `vkAllocateMemory` the fake driver was asked for, in bytes.
++fn allocation_requests() -> &'static Mutex<Vec<u64>> {
++    static REQUESTS: OnceLock<Mutex<Vec<u64>>> = OnceLock::new();
++    REQUESTS.get_or_init(|| Mutex::new(Vec::new()))
++}
++
++/// A page for the fake driver's `vkMapMemory` to hand out.
++fn mapped_page() -> *mut c_void {
++    static PAGE: OnceLock<usize> = OnceLock::new();
++    *PAGE.get_or_init(|| {
++        Box::leak(vec![0u8; 4096].into_boxed_slice()) as *mut [u8] as *mut c_void as usize
++    }) as *mut c_void
++}
++
++/// The fake driver's `vkAllocateMemory`: a block of a pooled 64 MiB is refused (the driver's
++/// window or heap is up), any smaller allocation is granted.
++unsafe extern "system" fn allocate_memory(
++    _: vk::Device,
++    info: *const vk::MemoryAllocateInfo,
++    _: *const vk::AllocationCallbacks<'_>,
++    memory: *mut vk::DeviceMemory,
++) -> vk::Result {
++    static NEXT: AtomicU64 = AtomicU64::new(0xabc0);
++    let size = unsafe { (*info).allocation_size };
++    allocation_requests().lock().unwrap().push(size);
++    if size >= 64 << 20 {
++        return vk::Result::ERROR_OUT_OF_DEVICE_MEMORY;
++    }
++    // SAFETY: the caller's out parameter.
++    unsafe { *memory = vk::DeviceMemory::from_raw(NEXT.fetch_add(0x10, Ordering::Relaxed)) };
++    vk::Result::SUCCESS
++}
++
++/// The fake driver's `vkMapMemory`: a static page, whatever was asked.
++unsafe extern "system" fn map_memory(
++    _: vk::Device,
++    _: vk::DeviceMemory,
++    _: u64,
++    _: u64,
++    _: vk::MemoryMapFlags,
++    data: *mut *mut c_void,
++) -> vk::Result {
++    // SAFETY: the caller's out parameter.
++    unsafe { *data = mapped_page() };
++    vk::Result::SUCCESS
++}
++
++/// The fake driver's `vkFreeMemory`.
++unsafe extern "system" fn free_memory(
++    _: vk::Device,
++    _: vk::DeviceMemory,
++    _: *const vk::AllocationCallbacks<'_>,
++) {
++}
++
++/// A device whose driver grants no block of a pooled 64 MiB and any smaller allocation
++/// ([`allocation_requests`] records each ask).
++fn capped_driver() -> ash::Device {
++    // SAFETY: a table of the fakes above and ash's stubs; no other entry point is called.
++    unsafe {
++        ash::Device::load_with(
++            |name| match name.to_bytes() {
++                b"vkAllocateMemory" => allocate_memory as vk::PFN_vkAllocateMemory as *const c_void,
++                b"vkMapMemory" => map_memory as vk::PFN_vkMapMemory as *const c_void,
++                b"vkFreeMemory" => free_memory as vk::PFN_vkFreeMemory as *const c_void,
++                _ => std::ptr::null(),
++            },
++            vk::Device::from_raw(1),
++        )
++    }
++}
++
++/// A pooled request is placed even where no block of the pooled 64 MiB can be made: the block
++/// first fails with an out-of-memory (its type's keeps are empty), and a dedicated block of just
++/// the request's bytes is made instead — 64 KiB of the window, not 64 MiB — freed as
++/// `FreeCause::Dedicated` once its placement goes.
++#[test]
++fn a_pooled_block_that_cannot_be_made_leaves_the_request_a_dedicated_one() {
++    use crate::device::lock;
++    use crate::memory::{allocate, FreeCause, Memory};
++
++    let heaps = {
++        let mut heaps = [vk::MemoryHeap::default(); vk::MAX_MEMORY_HEAPS];
++        heaps[0] = vk::MemoryHeap {
++            size: 1 << 30,
++            flags: vk::MemoryHeapFlags::DEVICE_LOCAL,
++        };
++        heaps
++    };
++    let types = {
++        let mut types = [vk::MemoryType::default(); vk::MAX_MEMORY_TYPES];
++        types[0] = ty(vk::MemoryPropertyFlags::DEVICE_LOCAL
++            | vk::MemoryPropertyFlags::HOST_VISIBLE
++            | vk::MemoryPropertyFlags::HOST_COHERENT);
++        types
++    };
++    let properties = vk::PhysicalDeviceMemoryProperties {
++        memory_type_count: 1,
++        memory_types: types,
++        memory_heap_count: 1,
++        memory_heaps: heaps,
++    };
++    let memory = Arc::new(Mutex::new(Memory::new(
++        &properties,
++        64 << 20,
++        false,
++        true,
++        vec![0],
++        None,
++        None,
++    )));
++    let device = capped_driver();
++    allocation_requests().lock().unwrap().clear();
++    let placement = allocate(
++        &memory,
++        &device,
++        &vk::MemoryRequirements {
++            size: 64 << 10,
++            alignment: 1,
++            memory_type_bits: 1,
++        },
++        MemoryClass::Shared,
++    )
++    .expect("the 64 KiB request is placed where the 64 MiB block is refused");
++    assert_eq!(
++        allocation_requests().lock().unwrap().as_slice(),
++        &[64 << 20, 64 << 10],
++        "the pooled block was asked for and refused, the dedicated one of just the request's \
++         bytes made"
++    );
++    assert_eq!(placement.size(), 64 << 10);
++    // Freed, the block goes as dedicated: the one resource placed in it freed it whole.
++    lock(&memory).free(&device, &placement);
++    let mut frees = [0; FreeCause::COUNT];
++    frees.copy_from_slice(&lock(&memory).frees());
++    assert_eq!(
++        frees[FreeCause::Dedicated as usize],
++        1,
++        "FreeCause::Dedicated"
++    );
++}
++
++/// Every `vkAllocateMemory` the lost driver was asked for, in bytes — a log of this test's own,
++/// [`allocation_requests`] being the capped driver's and the suites running theirs together.
++fn lost_allocation_requests() -> &'static Mutex<Vec<u64>> {
++    static REQUESTS: OnceLock<Mutex<Vec<u64>>> = OnceLock::new();
++    REQUESTS.get_or_init(|| Mutex::new(Vec::new()))
++}
++
++/// The fake driver's `vkAllocateMemory`: a block of a pooled 64 MiB is refused with an
++/// out-of-device-memory (as [`allocate_memory`] refuses it), and any smaller allocation is
++/// refused with a device lost — a driver whose device dies at the dedicated retry's ask.
++unsafe extern "system" fn allocate_memory_lost_at_the_retry(
++    _: vk::Device,
++    info: *const vk::MemoryAllocateInfo,
++    _: *const vk::AllocationCallbacks<'_>,
++    _: *mut vk::DeviceMemory,
++) -> vk::Result {
++    let size = unsafe { (*info).allocation_size };
++    lost_allocation_requests().lock().unwrap().push(size);
++    if size >= 64 << 20 {
++        return vk::Result::ERROR_OUT_OF_DEVICE_MEMORY;
++    }
++    // SAFETY: never granted, the caller's out parameter is left alone.
++    vk::Result::ERROR_DEVICE_LOST
++}
++
++/// A device whose driver refuses a pooled block of 64 MiB with an out-of-memory and a smaller
++/// allocation with a device lost ([`lost_allocation_requests`] records each ask).
++fn lost_driver() -> ash::Device {
++    // SAFETY: a table of the fakes above and ash's stubs; no other entry point is called.
++    unsafe {
++        ash::Device::load_with(
++            |name| match name.to_bytes() {
++                b"vkAllocateMemory" => {
++                    allocate_memory_lost_at_the_retry as vk::PFN_vkAllocateMemory as *const c_void
++                }
++                b"vkMapMemory" => map_memory as vk::PFN_vkMapMemory as *const c_void,
++                b"vkFreeMemory" => free_memory as vk::PFN_vkFreeMemory as *const c_void,
++                _ => std::ptr::null(),
++            },
++            vk::Device::from_raw(1),
++        )
++    }
++}
++
++/// A device lost at the dedicated retry is the placement's failure: a pooled request refused
++/// with an out-of-memory whose block of just its size is then refused with
++/// `Error::DeviceLost` returns that device lost at once — not the pooled refusal, and no
++/// further candidate's memory type is asked for (the second type below is never reached).
++#[test]
++fn a_device_lost_at_the_dedicated_retry_is_the_failure_returned() {
++    use crate::memory::{allocate, Memory};
++
++    let heaps = {
++        let mut heaps = [vk::MemoryHeap::default(); vk::MAX_MEMORY_HEAPS];
++        heaps[0] = vk::MemoryHeap {
++            size: 1 << 30,
++            flags: vk::MemoryHeapFlags::DEVICE_LOCAL,
++        };
++        heaps
++    };
++    let flags = vk::MemoryPropertyFlags::DEVICE_LOCAL
++        | vk::MemoryPropertyFlags::HOST_VISIBLE
++        | vk::MemoryPropertyFlags::HOST_COHERENT;
++    let types = {
++        let mut types = [vk::MemoryType::default(); vk::MAX_MEMORY_TYPES];
++        types[0] = ty(flags);
++        types[1] = ty(flags);
++        types
++    };
++    let properties = vk::PhysicalDeviceMemoryProperties {
++        memory_type_count: 2,
++        memory_types: types,
++        memory_heap_count: 1,
++        memory_heaps: heaps,
++    };
++    let memory = Arc::new(Mutex::new(Memory::new(
++        &properties,
++        64 << 20,
++        false,
++        true,
++        vec![0],
++        None,
++        None,
++    )));
++    let device = lost_driver();
++    lost_allocation_requests().lock().unwrap().clear();
++    let error = allocate(
++        &memory,
++        &device,
++        &vk::MemoryRequirements {
++            size: 64 << 10,
++            alignment: 1,
++            memory_type_bits: 0b11,
++        },
++        MemoryClass::Shared,
++    )
++    .expect_err("the device is lost at the dedicated retry");
++    assert_eq!(error, Error::DeviceLost, "the retry's loss, not the OOM");
++    assert_eq!(
++        lost_allocation_requests().lock().unwrap().as_slice(),
++        &[64 << 20, 64 << 10],
++        "one candidate's pooled ask and its dedicated retry, the second type never asked"
++    );
++}
+diff --git a/crates/metal2vulkan-validation/runtime-sources.sha256 b/crates/metal2vulkan-validation/runtime-sources.sha256
+index 2e440f8..06bac55 100644
+--- a/crates/metal2vulkan-validation/runtime-sources.sha256
++++ b/crates/metal2vulkan-validation/runtime-sources.sha256
+@@ -1 +1 @@
+-18235b8ce7d39f533f8b67215ac555d4624d49d7a8d6c9d2f73cb72e7f3cfcaa
++434cba6d7fa417f971eabada17f547b77e593afadf9c81c2fc2ee25a7b0e2d19
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index 521db0f..be6c3e7 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -93,7 +93,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 478;
+ /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
+ /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
+ /// keeps no history.
+-pub const RUNTIME_VERSION: u32 = 1694;
++pub const RUNTIME_VERSION: u32 = 1695;
+ 
+ /// The digest of the sources this build of the crate was compiled from: SHA-256, as lowercase hex,
+ /// of the manifest, the build script, and exactly the files the crate roots' module tree compiles
+-- 
+2.56.1
+

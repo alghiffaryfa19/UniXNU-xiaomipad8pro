@@ -1,0 +1,615 @@
+diff --git a/crates/metal2vulkan-runtime/src/binary_archive/apple.rs b/crates/metal2vulkan-runtime/src/binary_archive/apple.rs
+--- a/crates/metal2vulkan-runtime/src/binary_archive/apple.rs
++++ b/crates/metal2vulkan-runtime/src/binary_archive/apple.rs
+@@ -1,20 +1,114 @@
+-//! Recognition of Apple binary archives. Compiled Apple GPU code stays opaque.
++//! Apple archive containers and their function identities. Apple GPU
++//! instructions are opaque. The identities qualify translation using the
++//! matching functions supplied by a caller.
++
++use metal2vulkan::cache::Hash256;
++use sha2::{Digest, Sha256};
++use std::collections::{BTreeMap, BTreeSet};
++
++#[derive(Debug, PartialEq, Eq)]
++pub(crate) struct Archive {
++    pub(super) bytes: Vec<u8>,
++    pub(super) digest: Hash256,
++    functions: Functions,
++}
++
++impl Archive {
++    pub(super) fn contains(&self, function: &metal2vulkan::library::Function) -> bool {
++        let info = function.info();
++        self.functions
++            .0
++            .get(info.name)
++            .is_some_and(|hashes| hashes.contains(&info.air_hash))
++    }
++}
++
++#[derive(Debug, Default, PartialEq, Eq)]
++struct Functions(BTreeMap<String, BTreeSet<Hash256>>);
++
++impl Functions {
++    /// A native slice can hold several consecutive metallibs, including
++    /// metadata-only libraries. Read NAME and HASH from their function tables.
++    fn index(&mut self, mut section: &[u8]) {
++        while let Some(len) = metallib(section) {
++            let Some(file) = section.get(..len) else {
++                return;
++            };
++            self.index_one(file);
++            let mut next = len;
++            while section.get(next) == Some(&0) {
++                next += 1;
++            }
++            section = &section[next..];
++        }
++    }
++
++    fn index_one(&mut self, file: &[u8]) {
++        let Some(mut records) = function_records(file) else {
++            return;
++        };
++        while !records.is_empty() {
++            let Some(size) = le32(records, 0).map(|v| v as usize).filter(|&v| v >= 8) else {
++                return;
++            };
++            let Some(record) = records.get(4..size) else {
++                return;
++            };
++            if let Some((name, hash)) = identity(record) {
++                self.0.entry(name.to_owned()).or_default().insert(hash);
++            }
++            records = &records[size..];
++        }
++    }
++}
++
++fn function_records(file: &[u8]) -> Option<&[u8]> {
++    let start = usize::try_from(le64(file, 24)?).ok()?.checked_add(4)?;
++    let size = usize::try_from(le64(file, 32)?).ok()?;
++    file.get(start..start.checked_add(size)?)
++}
++
++fn identity(mut tags: &[u8]) -> Option<(&str, Hash256)> {
++    let (mut name, mut hash) = (None, None);
++    loop {
++        let kind = tags.get(..4)?;
++        if kind == b"ENDT" {
++            return Some((name?, hash?));
++        }
++        let len = u16::from_le_bytes(tags.get(4..6)?.try_into().ok()?) as usize;
++        let payload = tags.get(6..6 + len)?;
++        match kind {
++            b"NAME" if name.is_none() => {
++                name = Some(std::str::from_utf8(payload.strip_suffix(&[0])?).ok()?);
++            }
++            b"HASH" if hash.is_none() => hash = Some(payload.try_into().ok()?),
++            b"NAME" | b"HASH" => return None,
++            _ => {}
++        }
++        tags = &tags[6 + len..];
++    }
++}
+ 
+ const AIR: u32 = 0x0100_0017;
+ const APPLE_GPU: u32 = 0x0100_0013;
+ const MH_GPU_ARCHIVE: u32 = 13;
+ const LC_SEGMENT_64: u32 = 0x19;
+ 
+-pub(super) fn valid(bytes: &[u8]) -> bool {
++pub(super) fn read(bytes: Vec<u8>) -> Option<Archive> {
+     let universal = match bytes.get(..4) {
+         Some([0xca, 0xfe, 0xba, 0xbe]) => false,
+         Some([0xcb, 0xfe, 0xba, 0xbe]) => true,
+-        _ => return false,
++        _ => return None,
+     };
+-    slices(bytes, universal).unwrap_or(false)
+-}
+-
+-fn slices(bytes: &[u8], universal: bool) -> Option<bool> {
++    let mut functions = Functions::default();
++    slices(&bytes, universal, &mut functions)?.then(|| Archive {
++        digest: Sha256::digest(&bytes).into(),
++        bytes,
++        functions,
++    })
++}
++
++fn slices(bytes: &[u8], universal: bool, functions: &mut Functions) -> Option<bool> {
+     let count = be32(bytes, 4)? as usize;
+     let table_end = 8usize.checked_add(count.checked_mul(20)?)?;
+     let table = bytes.get(8..table_end)?;
+@@ -31,11 +125,12 @@
+         }
+         match cpu {
+             APPLE_GPU => {
+-                native_slice(slice)?;
++                native_slice(slice, functions)?;
+                 has_native = true;
+             }
+             AIR if universal => {
+                 metallib(slice)?;
++                functions.index(slice);
+             }
+             _ => return Some(false),
+         }
+@@ -45,7 +140,7 @@
+     Some(has_native && ranges.windows(2).all(|pair| pair[0].1 <= pair[1].0))
+ }
+ 
+-fn native_slice(bytes: &[u8]) -> Option<()> {
++fn native_slice(bytes: &[u8], functions: &mut Functions) -> Option<()> {
+     if bytes.get(..4)? != b"\xcf\xfa\xed\xfe"
+         || le32(bytes, 4)? != APPLE_GPU
+         || le32(bytes, 12)? != MH_GPU_ARCHIVE
+@@ -75,7 +170,9 @@
+                     if start < end || found {
+                         return None;
+                     }
+-                    metallib(bytes.get(start..start.checked_add(len)?)?)?;
++                    let section = bytes.get(start..start.checked_add(len)?)?;
++                    metallib(section)?;
++                    functions.index(section);
+                     found = true;
+                 }
+             }
+@@ -85,7 +182,7 @@
+     (commands.is_empty() && found).then_some(())
+ }
+ 
+-fn metallib(bytes: &[u8]) -> Option<()> {
++fn metallib(bytes: &[u8]) -> Option<usize> {
+     let header = bytes.get(..88)?;
+     if &header[..4] != b"MTLB" {
+         return None;
+@@ -101,7 +198,7 @@
+             return None;
+         }
+     }
+-    Some(())
++    Some(size)
+ }
+ 
+ fn be32(bytes: &[u8], at: usize) -> Option<u32> {
+diff --git a/crates/metal2vulkan-runtime/src/binary_archive/mod.rs b/crates/metal2vulkan-runtime/src/binary_archive/mod.rs
+--- a/crates/metal2vulkan-runtime/src/binary_archive/mod.rs
++++ b/crates/metal2vulkan-runtime/src/binary_archive/mod.rs
+@@ -21,8 +21,10 @@
+ //! - **Files.** An archive is read whole from its descriptor's file (`container.rs`) and written
+ //!   through a temporary file and a rename. An archive of another profile or build loads, and
+ //!   its entries miss, as Metal's archive of another device or OS does. Apple device archives
+-//!   also load as foreign caches. A cache miss follows the normal compilation path, and a
+-//!   strict lookup still misses. Serialization preserves an unmodified Apple archive. After a
++//!   also load as foreign caches. For matching function identities, a successful
++//!   ordinary creation can cache translated artifacts for that archive and the exact
++//!   descriptor in the shader cache. A strict lookup requires a prior translation or
++//!   an explicit add. Serialization preserves the original Apple archive. After a
+ //!   pipeline is added it writes the translated artifacts in the runtime's own format.
+ //!   Labels are not written,
+ //!   as Metal's are not.
+@@ -51,6 +53,8 @@
+     ComputePipeline, ComputePipelineDescriptor, RenderPipeline, RenderPipelineDescriptor,
+     StageSource, TileRenderPipelineDescriptor,
+ };
++use sha2::{Digest, Sha256};
++use std::borrow::Cow;
+ use std::cell::RefCell;
+ use std::path::{Path, PathBuf};
+ use std::sync::{Arc, Mutex};
+@@ -78,7 +82,7 @@
+     device: Device,
+     label: Mutex<Option<String>>,
+     contents: Mutex<Contents>,
+-    apple_archive: Option<Vec<u8>>,
++    apple_archive: Option<apple::Archive>,
+ }
+ 
+ impl std::fmt::Debug for BinaryArchive {
+@@ -231,9 +235,9 @@
+             let original = self
+                 .0
+                 .apple_archive
+-                .as_deref()
++                .as_ref()
+                 .ok_or(Error::BinaryArchive(BinaryArchiveError::NothingToSerialize))?;
+-            return container::write(original, url);
++            return container::write(&original.bytes, url);
+         }
+         let bytes = container::encode(&contents);
+         drop(contents);
+@@ -304,26 +308,123 @@
+         profile: &Hash256,
+         keys: impl IntoIterator<Item = Hash256>,
+     ) {
+-        let mut contents = lock(&self.0.contents);
+-        for artifact in used {
+-            let (kind, artifact_key) = match &artifact {
+-                Artifact::Function(function) => (EntryKind::Function, *function.key().digest()),
+-                Artifact::Compute(pipeline) => {
+-                    (EntryKind::ComputePipeline, *pipeline.key().digest())
+-                }
+-                Artifact::Render(pipeline) => (EntryKind::RenderPipeline, *pipeline.key().digest()),
+-            };
+-            let place = Place::new(kind, artifact_key, *profile);
+-            contents.entries.entry(place).or_insert_with(|| {
+-                Arc::from(match &artifact {
+-                    Artifact::Function(function) => function.to_bytes(),
+-                    Artifact::Compute(pipeline) => pipeline.to_bytes(),
+-                    Artifact::Render(pipeline) => pipeline.to_bytes(),
+-                })
++        keep_artifacts(&mut lock(&self.0.contents), used, profile, keys);
++    }
++}
++
++fn keep_artifacts(
++    contents: &mut Contents,
++    used: Vec<Artifact>,
++    profile: &Hash256,
++    keys: impl IntoIterator<Item = Hash256>,
++) {
++    for artifact in used {
++        let (kind, artifact_key) = match &artifact {
++            Artifact::Function(function) => (EntryKind::Function, *function.key().digest()),
++            Artifact::Compute(pipeline) => (EntryKind::ComputePipeline, *pipeline.key().digest()),
++            Artifact::Render(pipeline) => (EntryKind::RenderPipeline, *pipeline.key().digest()),
++        };
++        let place = Place::new(kind, artifact_key, *profile);
++        contents.entries.entry(place).or_insert_with(|| {
++            Arc::from(match &artifact {
++                Artifact::Function(function) => function.to_bytes(),
++                Artifact::Compute(pipeline) => pipeline.to_bytes(),
++                Artifact::Render(pipeline) => pipeline.to_bytes(),
++            })
++        });
++    }
++    contents.keys.extend(keys);
++}
++
++pub(crate) struct AppleLearning {
++    pub(crate) used: Used,
++    name: String,
++}
++
++impl AppleLearning {
++    pub(crate) fn save(self, device: &Device, keys: impl IntoIterator<Item = Hash256>) {
++        let mut contents = Contents::default();
++        if self.used.borrow().is_empty() {
++            return;
++        }
++        keep_artifacts(
++            &mut contents,
++            self.used.into_inner(),
++            &device.compile_device().profile_fingerprint(),
++            keys,
++        );
++        let store = device.shared().shader_cache.content_store();
++        if store
++            .write_soon(&self.name, container::encode(&contents))
++            .is_err()
++        {
++            store.write_failed();
++        }
++    }
++}
++
++pub(crate) fn apple_options<'a>(
++    device: &Device,
++    options: &'a PipelineOptions,
++    stages: &[&StageSource],
++    keys: impl FnOnce() -> Vec<Hash256>,
++) -> (Cow<'a, PipelineOptions>, Option<AppleLearning>) {
++    use crate::shader_cache::store::{Lookup, hex};
++    let mut resolved = Cow::Borrowed(options);
++    let mut learning = None;
++    let mut keys = std::iter::once_with(keys);
++    let mut descriptor_keys = None;
++    for (index, original) in options.binary_archives.iter().enumerate() {
++        let Some(apple) = &original.0.apple_archive else {
++            continue;
++        };
++        if !original.device().same(device)
++            || !stages.iter().all(|stage| {
++                let StageSource::Function(descriptor) = stage else {
++                    return false;
++                };
++                apple.contains(&descriptor.function)
++            })
++        {
++            continue;
++        }
++        let descriptor_keys =
++            descriptor_keys.get_or_insert_with(|| keys.next().expect("one descriptor"));
++        let mut digest = Sha256::new();
++        digest.update(b"metal2vulkan Apple archive translation v1");
++        digest.update(apple.digest);
++        for key in descriptor_keys.iter() {
++            digest.update(key);
++        }
++        let name = hex(&digest.finalize().into());
++        let store = device.shared().shader_cache.content_store();
++        if let Lookup::Hit(mut saved) =
++            store.load(&name, |bytes| container::decode(bytes).ok_or(()))
++        {
++            // An explicit add to this instance of the archive takes precedence.
++            let explicit = lock(&original.0.contents);
++            saved.keys.extend(explicit.keys.iter().copied());
++            saved
++                .entries
++                .extend(explicit.entries.iter().map(|(k, v)| (*k, Arc::clone(v))));
++            resolved.to_mut().binary_archives[index] = BinaryArchive(Arc::new(Shared {
++                device: device.clone(),
++                label: Mutex::new(None),
++                contents: Mutex::new(saved),
++                apple_archive: None,
++            }));
++        } else if learning.is_none()
++            && !options
++                .options
++                .contains(PipelineOption::FAIL_ON_BINARY_ARCHIVE_MISS)
++        {
++            learning = Some(AppleLearning {
++                used: Used::default(),
++                name,
+             });
+         }
+-        contents.keys.extend(keys);
+-    }
++    }
++    (resolved, learning)
+ }
+ 
+ /// Refuse a creation under `options` that lists another device's archive
+diff --git a/crates/metal2vulkan-runtime/src/binary_archive/container.rs b/crates/metal2vulkan-runtime/src/binary_archive/container.rs
+--- a/crates/metal2vulkan-runtime/src/binary_archive/container.rs
++++ b/crates/metal2vulkan-runtime/src/binary_archive/container.rs
+@@ -179,19 +179,16 @@
+     }
+ }
+ 
+-/// The archive in the file `path`. A foreign archive retains its original bytes, but cannot
+-/// supply translated artifacts or satisfy a Metal archive key on this device.
+-pub(crate) fn read(path: &Path) -> Result<(Contents, Option<Vec<u8>>), Error> {
++/// The archive in the file `path`, with Apple archive bytes and identities where present.
++pub(crate) fn read(path: &Path) -> Result<(Contents, Option<super::apple::Archive>), Error> {
+     let bytes = std::fs::read(path).map_err(|_| invalid_file(path))?;
+     if bytes.starts_with(MAGIC) {
+         return decode(&bytes)
+             .map(|contents| (contents, None))
+             .ok_or_else(|| invalid_file(path));
+     }
+-    if super::apple::valid(&bytes) {
+-        return Ok((Contents::default(), Some(bytes)));
+-    }
+-    Err(invalid_file(path))
++    let archive = super::apple::read(bytes).ok_or_else(|| invalid_file(path))?;
++    Ok((Contents::default(), Some(archive)))
+ }
+ 
+ /// Write `bytes`, an archive's encoding, to the file `url`, replacing what is there.
+diff --git a/crates/metal2vulkan-runtime/src/pipeline/mod.rs b/crates/metal2vulkan-runtime/src/pipeline/mod.rs
+--- a/crates/metal2vulkan-runtime/src/pipeline/mod.rs
++++ b/crates/metal2vulkan-runtime/src/pipeline/mod.rs
+@@ -78,16 +78,12 @@
+ pub(super) use creation_log::enabled as creation_log_enabled;
+ pub(super) use dispatch_making::RegionPipeline;
+ pub(super) use graphics::{
+-    color_write_masks, keyed_assembly, DepthRange, DrawKey, FixedState, GraphicsKey,
++    DepthRange, DrawKey, FixedState, GraphicsKey, color_write_masks, keyed_assembly,
+ };
+ pub(super) use making::Pending;
+ pub(super) use objects::ShaderModules;
+-pub(super) use objects::{create_set_layout, set_needs, RawPipeline, VariantObjects};
++pub(super) use objects::{RawPipeline, VariantObjects, create_set_layout, set_needs};
+ pub use options::{PipelineOption, PipelineOptions};
+-/// The form a driver's facts choose, for the test that holds every committed profile to it
+-/// (`tests::pipeline::every_committed_driver_reads_its_uniform_views_at_their_residuals`).
+-#[cfg(test)]
+-pub(super) use render::views_read_at_bind;
+ pub(super) use render::DrawDynamic;
+ pub(super) use render::DrawPipeline;
+ pub use render::RenderPipelineState;
+@@ -95,25 +91,29 @@
+ pub(super) use render::RenderVariant;
+ pub(super) use render::Settled;
+ pub(super) use render::WeakRenderPipelineState;
++/// The form a driver's facts choose, for the test that holds every committed profile to it
++/// (`tests::pipeline::every_committed_driver_reads_its_uniform_views_at_their_residuals`).
++#[cfg(test)]
++pub(super) use render::views_read_at_bind;
++pub(super) use render::{GraphicsState, Kind as RenderStateKind, StateShared as RenderShared};
+ pub(super) use render::{reads_views_at_bind, residual_form};
+-pub(super) use render::{GraphicsState, Kind as RenderStateKind, StateShared as RenderShared};
+ pub(super) use tile::TileState;
+ 
++use super::Device;
+ use super::binary_archive;
+ use super::device::{device_error, lock};
+-use super::error::{internal, invalid, ArchivedPipeline, Error, Problem, RuntimeGap};
++use super::error::{ArchivedPipeline, Error, Problem, RuntimeGap, internal, invalid};
+ use super::families::GpuFamily;
+ use super::library::Function;
+ use super::values::Size;
+-use super::Device;
+ use crate::argument_table::AtBindViews;
+ use crate::binary_archive::Used;
+ use crate::degradation::{CompiledPipeline, Occurrence};
+ use crate::released_programs::KeptProgram;
+ use crate::residency::handle_stages;
+ use crate::resource_ids::{
+-    function_name, number, pipeline_placement, Holder, IdHold, IdPlacement, IdSpace, Numbered,
+-    NumberedStage, ResourceId, StateKind,
++    Holder, IdHold, IdPlacement, IdSpace, Numbered, NumberedStage, ResourceId, StateKind,
++    function_name, number, pipeline_placement,
+ };
+ use crate::unique_identifier::UniqueIdentifier;
+ use memo::{Lru, Remembered};
+@@ -563,7 +563,29 @@
+         descriptor: &ComputePipelineDescriptor,
+         options: &PipelineOptions,
+     ) -> Result<ComputePipelineState, Error> {
+-        ComputePipelineState::create(self, descriptor, options, None)
++        let (options, learning) =
++            binary_archive::apple_options(self, options, &[&descriptor.kernel], || {
++                vec![binary_archive::metal_key::compute(
++                    &self.compile_device().profile_fingerprint(),
++                    descriptor,
++                )]
++            });
++        let state = ComputePipelineState::create(
++            self,
++            descriptor,
++            &options,
++            learning.as_ref().map(|entry| &entry.used),
++        )?;
++        if let Some(learning) = learning {
++            learning.save(
++                self,
++                [binary_archive::metal_key::compute(
++                    &self.compile_device().profile_fingerprint(),
++                    descriptor,
++                )],
++            );
++        }
++        Ok(state)
+     }
+ 
+     /// `newComputePipelineStateWithDescriptor:options:reflection:error:` with reflection:
+@@ -1256,7 +1278,7 @@
+                 .map_err(Error::Bind)?
+                 .large_buffer_form(&self.0.base.pipeline().dependencies, shape),
+             BufferForms::Replay | BufferForms::Merged => {
+-                return Err(internal("a dispatch in a draw replay's forms"))
++                return Err(internal("a dispatch in a draw replay's forms"));
+             }
+         };
+         // A stand-in compile is never dispatched: a plan whose bound formats are the stand-ins'
+@@ -1300,7 +1322,7 @@
+                 .variant
+                 .large_buffer_form(&self.0.base.pipeline().dependencies, shape),
+             BufferForms::Replay | BufferForms::Merged => {
+-                return Err(internal("a dispatch in a draw replay's forms"))
++                return Err(internal("a dispatch in a draw replay's forms"));
+             }
+         };
+         let mut keys = vec![key.clone()];
+diff --git a/crates/metal2vulkan-runtime/src/pipeline/render.rs b/crates/metal2vulkan-runtime/src/pipeline/render.rs
+--- a/crates/metal2vulkan-runtime/src/pipeline/render.rs
++++ b/crates/metal2vulkan-runtime/src/pipeline/render.rs
+@@ -35,39 +35,39 @@
+ //!
+ //! [`Function::function_descriptor`]: crate::Function::function_descriptor
+ 
++use super::BufferForms;
++use super::NoteEntries;
+ use super::creation_log::{self, StateLog};
+ use super::graphics::{DrawKey, GraphicsKey, Notices};
+ use super::kept::{Compiled, Place};
+ use super::libraries::Linked;
+ use super::making::{Begun, Making, Pending, Ticket};
+ use super::memo::{At, Lru, Remembered};
+-use super::objects::{words_digest, RawPipeline, VariantObjects};
++use super::objects::{RawPipeline, VariantObjects, words_digest};
+ use super::piece_holds::PieceHolds;
+ use super::pool::Joined;
+ use super::sources::Sources;
+ use super::texture_access::{TextureAccessMemo, TextureAccesses};
+ use super::tile::TileState;
+-use super::BufferForms;
+-use super::NoteEntries;
+-use super::{compile_error, stand_in, PipelineOptions, PIPELINES, PLANS, VARIANTS};
++use super::{PIPELINES, PLANS, PipelineOptions, VARIANTS, compile_error, stand_in};
++use crate::Device;
+ use crate::argument_table::AtBindViews;
+ use crate::binary_archive::{self, Used};
+ use crate::color_reformat::Routing;
+ use crate::degradation::{BoundFormats, CompiledPipeline, Degradation, Occurrence};
+ use crate::device::{device_error, lock};
+-use crate::error::{internal, invalid, ArchivedPipeline, Error, Problem, RuntimeGap};
++use crate::error::{ArchivedPipeline, Error, Problem, RuntimeGap, internal, invalid};
+ use crate::released_programs::KeptProgram;
+ use crate::render_pass::MAX_COLOR_ATTACHMENTS;
+ use crate::render_target::RenderPassObject;
+ use crate::residency::{every_render_stage, handle_stages};
+ use crate::resource_ids::{
+-    function_name, number, pipeline_placement, Holder, IdHold, IdPlacement, IdSpace, Numbered,
+-    NumberedStage, ResourceId, StateKind,
++    Holder, IdHold, IdPlacement, IdSpace, Numbered, NumberedStage, ResourceId, StateKind,
++    function_name, number, pipeline_placement,
+ };
+ use crate::shader_cache::VariantStages;
+ use crate::unique_identifier::UniqueIdentifier;
+ use crate::values::Size;
+-use crate::Device;
+ use metal2vulkan::bind::{BindShape, BindState, BindingPlan, FragmentTests};
+ use metal2vulkan::cache::{Hash256, PipelineKey, SpecializationKey, VariantKey};
+ use metal2vulkan::device::PipelineWaitPolicy;
+@@ -570,8 +570,45 @@
+         descriptor: &RenderPipelineDescriptor,
+         options: &PipelineOptions,
+     ) -> Result<RenderPipelineState, Error> {
+-        GraphicsState::create(self, descriptor, options, None)
+-            .map(|state| RenderPipelineState(Kind::Graphics(state)))
++        let stages = [&descriptor.vertex];
++        let mut all_stages = stages.to_vec();
++        all_stages.extend(descriptor.fragment.iter());
++        let keys = || {
++            binary_archive::metal_key::render(
++                &self.compile_device().profile_fingerprint(),
++                descriptor,
++            )
++        };
++        let (options, learning) = binary_archive::apple_options(self, options, &all_stages, || {
++            let keys = keys();
++            keys.pair(binary_archive::metal_key::VertexKind::Plain)
++                .into_iter()
++                .chain([keys.vertex.plain])
++                .collect()
++        });
++        let state = GraphicsState::create(
++            self,
++            descriptor,
++            &options,
++            learning.as_ref().map(|entry| &entry.used),
++        )?;
++        if let Some(learning) = learning {
++            let keys = keys();
++            let kind = if crate::tessellation::patches(&state.base().graphics).is_some() {
++                binary_archive::metal_key::VertexKind::Patch
++            } else {
++                binary_archive::metal_key::VertexKind::Plain
++            };
++            learning.save(
++                self,
++                keys.fragment
++                    .map(|fragment| fragment.of(kind))
++                    .into_iter()
++                    .chain([keys.vertex.of(kind)])
++                    .chain(keys.pair(kind)),
++            );
++        }
++        Ok(RenderPipelineState(Kind::Graphics(state)))
+     }
+ 
+     /// `newRenderPipelineStateWithDescriptor:options:reflection:error:` with reflection:
+@@ -669,7 +706,7 @@
+                 )
+             }
+             (true, StateDescriptor::Vertex(_)) => {
+-                return Err(internal("a mesh state made of a render descriptor"))
++                return Err(internal("a mesh state made of a render descriptor"));
+             }
+             (false, _) => None,
+         };
+@@ -3212,7 +3249,7 @@
+             _ => {
+                 return Err(internal(
+                     "an emulated mesh pipeline of other compute stages",
+-                ))
++                ));
+             }
+         };
+         Ok(made)

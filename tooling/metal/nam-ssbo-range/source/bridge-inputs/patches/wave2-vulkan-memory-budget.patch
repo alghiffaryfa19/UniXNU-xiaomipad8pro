@@ -1,0 +1,43 @@
+--- a/crates/metal2vulkan-runtime/src/device/mod.rs
++++ b/crates/metal2vulkan-runtime/src/device/mod.rs
+@@ -1026,6 +1026,40 @@
+     }
+ 
+ 
++    /// The largest device-local budget available to this process. Without Vulkan's
++    /// memory-budget query, use the device-local heap capacity.
++    pub fn device_local_heap_budget(&self) -> u64 {
++        let shared = self.shared();
++        let Some(_guard) = exit_guard::enter() else {
++            return 0;
++        };
++        if shared.instance.api_version.packed() < vk::API_VERSION_1_1 {
++            return self.device_local_heap_size();
++        }
++        let instance = &shared.instance.raw;
++        // SAFETY: the live instance owns this physical device.
++        let supported = unsafe { instance.enumerate_device_extension_properties(shared.physical) }
++            .is_ok_and(|extensions| extensions.iter().any(|ext| {
++                ext.extension_name_as_c_str() == Ok(ash::ext::memory_budget::NAME)
++            }));
++        if !supported {
++            return self.device_local_heap_size();
++        }
++        let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
++        let mut memory = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
++        // SAFETY: the device advertises the memory-budget property extension.
++        unsafe { instance.get_physical_device_memory_properties2(shared.physical, &mut memory) };
++        let heaps = memory.memory_properties;
++        heaps.memory_heaps[..heaps.memory_heap_count as usize]
++            .iter()
++            .zip(budget.heap_budget)
++            .filter(|(heap, _)| heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
++            .map(|(heap, budget)| if budget == 0 { heap.size } else { heap.size.min(budget) })
++            .max()
++            .unwrap_or(0)
++    }
++
++
+     /// A handle on the device that does not keep it.
+     pub(crate) fn downgrade(&self) -> WeakDevice {
+         WeakDevice(Arc::downgrade(&self.0))

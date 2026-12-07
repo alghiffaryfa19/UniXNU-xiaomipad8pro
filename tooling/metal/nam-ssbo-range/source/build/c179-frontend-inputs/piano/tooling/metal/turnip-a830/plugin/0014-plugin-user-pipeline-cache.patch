@@ -1,0 +1,197 @@
+--- a/plugin.mm
++++ b/plugin.mm
+@@ -9,6 +9,8 @@
+ #include <IOKit/IOKitLib.h>
+ #include <atomic>
+ #include <dlfcn.h>
++#include <fcntl.h>
++#include <limits.h>
+ #include <mach/mach_time.h>
+ #include <objc/runtime.h>
+ #include <objc/message.h>
+@@ -301,6 +303,68 @@
+         class_addMethod(object_getClass(object), @selector(resolveInstanceMethod:), (IMP)resolveStub, "B24@0:8:16");
+ }
+ 
++// Resolve Darwin's per-user directories without accepting a truncated or relative path.
++static NSString *userDirectory(int key)
++{
++    char path[PATH_MAX] = {};
++    const size_t length = confstr(key, path, sizeof path);
++    return length && length <= sizeof path && path[0] == '/' ? @(path) : nil;
++}
++
++static bool cacheOwnerIsPathComponent(NSString *owner)
++{
++    return owner.length && ![owner containsString:@"/"] &&
++        ![owner isEqualToString:@"."] && ![owner isEqualToString:@".."];
++}
++
++static NSOrderedSet<NSString *> *pipelineCachePaths(NSString *cache, NSString *temp,
++                                                    NSString *bundle, NSString **legacy)
++{
++    NSString *owner = bundle.length ? bundle : @(getprogname());
++    *legacy = cacheOwnerIsPathComponent(owner)
++        ? [[[cache stringByAppendingPathComponent:@"com.apple.metal"]
++            stringByAppendingPathComponent:owner] stringByAppendingPathComponent:@"m2v"]
++        : nil;
++    NSMutableOrderedSet<NSString *> *paths = [NSMutableOrderedSet orderedSet];
++    if (cache) {
++        [paths addObject:[cache stringByAppendingPathComponent:@"m2v"]];
++        // Only probe an existing app-specific folder.
++        if (cacheOwnerIsPathComponent(bundle))
++            [paths addObject:[[cache stringByAppendingPathComponent:bundle]
++                stringByAppendingPathComponent:@"m2v"]];
++    }
++    if (temp)
++        [paths addObject:[temp stringByAppendingPathComponent:@"m2v"]];
++    return paths;
++}
++
++static bool pipelineCacheWritable(NSString *candidate)
++{
++    NSString *v1 = [candidate stringByAppendingPathComponent:@"v1"];
++    const char *base = candidate.fileSystemRepresentation;
++    const char *layout = v1.fileSystemRepresentation;
++    const bool madeBase = mkdir(base, 0700) == 0;
++    const bool madeLayout = mkdir(layout, 0700) == 0;
++    NSString *probe = [v1 stringByAppendingPathComponent:
++        [NSString stringWithFormat:@".probe-%d", getpid()]];
++    const char *file = probe.fileSystemRepresentation;
++    const int fd = open(file, O_CREAT | O_EXCL | O_WRONLY, 0600);
++    if (fd >= 0) {
++        close(fd);
++        unlink(file);
++        return true;
++    }
++    if (madeLayout)
++        rmdir(layout);
++    if (madeBase)
++        rmdir(base);
++    return false;
++}
++
++__attribute__((visibility("hidden")))
++id nativeBridgeOpenWithLegacyCache(const char *, const char *, const char *, uint64_t,
++                                   void (*)(const char *, const char *));
++
+ static id deviceForPort(io_service_t port)
+ {
+     static id device;
+@@ -354,91 +418,41 @@
+         setenv("CA_DISABLE_FRAMEBUFFER_COMPRESSION", "1", 1);
+         CFPreferencesSetAppValue(CFSTR("CAEnableFramebufferCompression"), kCFBooleanFalse, kCFPreferencesCurrentApplication);
+         CFPreferencesSetAppValue(CFSTR("CAEnableIOSurfaceCompression"), kCFBooleanFalse, kCFPreferencesCurrentApplication);
+-        // The runtime needs a writable shader-cache directory. First where Metal itself keeps one, the user cache directory's
+-        // com.apple.metal/<bundle or program> -- every system sandbox profile allows METAL_CACHE_PATH (iconservicesagent's allows
+-        // neither the cache directory itself nor the process's folder in it: every write there was denied, icons came out empty) --
+-        // then the user cache directory, the process's own folder in it, the temp directory, else /private/var/tmp. A candidate
+-        // counts as writable when a file can be made in the m2v/v1 the runtime really writes (m2v/v1/<key>/<2>/<hash>,
+-        // gpu-userspace.md): access() does not ask the sandbox, and a probe one level up lies -- iconservicesagent's profile
+-        // allowed the shallow m2v/.probe and denied every v1 write, which kept a cache path that could never be written (A5).
+-        char candidates[5][512] = {};
+-        char cache[480] = {};
+-        if (!confstr(_CS_DARWIN_USER_CACHE_DIR, cache, sizeof cache))
+-            cache[0] = 0;
+-        NSString *bundle = NSBundle.mainBundle.bundleIdentifier;
+-        const char *owner = bundle.length ? bundle.UTF8String : getprogname();
+-        if (cache[0]) {
+-            snprintf(candidates[0], sizeof candidates[0] - 16, "%scom.apple.metal/", cache);
+-            mkdir(candidates[0], 0700);
+-            snprintf(candidates[0], sizeof candidates[0] - 16, "%scom.apple.metal/%s/", cache, owner);
+-            mkdir(candidates[0], 0700);
+-            strlcpy(candidates[1], cache, sizeof candidates[1] - 16);
+-            if (bundle.length) {
+-                snprintf(candidates[2], sizeof candidates[2] - 16, "%s%s/", cache, bundle.UTF8String);
+-                mkdir(candidates[2], 0700);
+-            }
+-        }
+-        if (!confstr(_CS_DARWIN_USER_TEMP_DIR, candidates[3], sizeof candidates[3] - 16))
+-            candidates[3][0] = 0;
+-        strlcpy(candidates[4], "/private/var/tmp/", sizeof candidates[4]);
+-        unsigned writable = 0;
+-        for (unsigned i = 0; i < 5 && !device; i++) {
+-            if (!candidates[i][0])
++        // Chromium can deny com.apple.metal after the device opens. Probe the user cache
++        // first, and pass the former Metal subtree to the runtime for read-only migration.
++        NSString *legacy = nil;
++        auto paths = pipelineCachePaths(userDirectory(_CS_DARWIN_USER_CACHE_DIR),
++                                       userDirectory(_CS_DARWIN_USER_TEMP_DIR),
++                                       NSBundle.mainBundle.bundleIdentifier, &legacy);
++        bool deviceRefused = false;
++        for (NSString *candidate in paths) {
++            // The runtime validates a deeper shard when it opens the device.
++            if (!pipelineCacheWritable(candidate))
+                 continue;
+-            strlcat(candidates[i], "m2v", sizeof candidates[i]);
+-            // The probe asks at the depth the runtime writes: mkdir m2v/v1, then a file inside it. A profile that covers one
+-            // level only refuses the v1 mkdir or the probe file, the candidate falls through, and what this attempt itself
+-            // made is removed (rmdir only takes an empty directory this attempt created).
+-            char v1[560];
+-            snprintf(v1, sizeof v1, "%s/v1", candidates[i]);
+-            int m2vMade = mkdir(candidates[i], 0700) == 0;
+-            int v1Made = mkdir(v1, 0700) == 0;
+-            char probe[640];
+-            snprintf(probe, sizeof probe, "%s/.probe-%d", v1, getpid());
+-            int fd = open(probe, O_CREAT | O_EXCL | O_WRONLY, 0600);
+-            if (fd < 0) {
+-                if (v1Made)
+-                    rmdir(v1);
+-                if (m2vMade)
+-                    rmdir(candidates[i]);
+-                continue;
+-            }
+-            close(fd);
+-            unlink(probe);
+-            writable++;
+             @try {
+-                device = native_bridge_metal_open(turnip, candidates[i], registryID, missingSelector);
++                device = nativeBridgeOpenWithLegacyCache(turnip, candidate.fileSystemRepresentation,
++                    legacy.fileSystemRepresentation, registryID, missingSelector);
+             } @catch (NSException *exception) {
+                 fprintf(stderr, "NativeAdrenoMetal: %s: %s\n", getprogname(), exception.reason.UTF8String);
+                 device = nil;
+             }
+-            if (!device) {   // the reason past the path, which the kernel's log line would cut off
+-                const char *error = nmb_last_error(), *kind = error ? strstr(error, "kind") : nullptr;
+-                fprintf(stderr, "NativeAdrenoMetal: %s: %s refused: %.160s\n", getprogname(), candidates[i], kind ? kind : error ? error : "");
+-            }
+-        }
+-        // A process that may write in none of them (Chrome's GPU process: its gpu.sb lets it create only Apple's Metal cache names under
+-        // the cache directory) still gets its device, with no translated shaders on disk: the runtime's METAL2VULKAN_SHADER_CACHE_OPTIONAL
+-        // (the bridge's patch 0007, as upstream's plugin does for WebKit's GPU process) opens a directory that takes no write anyway, every
+-        // read and write of it then a miss; the device's in-memory memo of pipelines stays. Only when no candidate took the probe: a
+-        // process with a writable directory keeps its disk cache, and one whose open was refused there is not opened again.
+-        if (!device && !writable) {
+-            const char *path = nullptr;
+-            for (unsigned i = 0; i < 5 && !path; i++)
+-                if (candidates[i][0])
+-                    path = candidates[i];
+-            fprintf(stderr, "NativeAdrenoMetal: %s: no writable cache directory: opening without the m2v disk cache\n", getprogname());
+-            setenv("METAL2VULKAN_SHADER_CACHE_OPTIONAL", "1", 1);
++            if (device)
++                break;
++            const char *error = nmb_last_error(), *kind = error ? strstr(error, "kind") : nullptr;
++            // If the runtime's deeper cache probe was denied, the memory-only open can still work.
++            if (!error || !strstr(error, "ShaderCache("))
++                deviceRefused = true;
++            fprintf(stderr, "NativeAdrenoMetal: %s: %s refused: %.160s\n", getprogname(),
++                    candidate.fileSystemRepresentation, kind ? kind : error ? error : "");
++        }
++        if (!device && !deviceRefused) {
++            fprintf(stderr, "NativeAdrenoMetal: %s: no writable cache directory: opening without m2v disk writes\n", getprogname());
+             @try {
+-                device = native_bridge_metal_open(turnip, path ? path : "/private/var/tmp/m2v", registryID, missingSelector);
++                device = nativeBridgeOpenWithLegacyCache(turnip, nullptr, legacy.fileSystemRepresentation,
++                    registryID, missingSelector);
+             } @catch (NSException *exception) {
+                 fprintf(stderr, "NativeAdrenoMetal: %s: %s\n", getprogname(), exception.reason.UTF8String);
+                 device = nil;
+-            }
+-            unsetenv("METAL2VULKAN_SHADER_CACHE_OPTIONAL");
+-            if (!device) {
+-                const char *error = nmb_last_error(), *kind = error ? strstr(error, "kind") : nullptr;
+-                fprintf(stderr, "NativeAdrenoMetal: %s: without a disk cache refused: %.160s\n", getprogname(), kind ? kind : error ? error : "");
+             }
+         }
+         if (device) {

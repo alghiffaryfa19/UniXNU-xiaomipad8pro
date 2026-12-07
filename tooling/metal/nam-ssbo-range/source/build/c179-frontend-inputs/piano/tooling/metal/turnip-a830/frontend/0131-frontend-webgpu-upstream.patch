@@ -1,0 +1,49 @@
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -4903,6 +4903,12 @@
+ @property(nonatomic) uint64_t passPixels;   // colour attachment 0's pixels
+ @property(nonatomic,strong) NBMeshRenderPipeline *meshState;
+ @end
++// Adapted from UniXNU/AdrenoMetal 364b42f6. Use the same barrier policy as
++// the modern Metal entry point, including the panel-sized IOSurface rule.
++static void legacyTextureBarrier(id<MTLRenderCommandEncoder> encoder,SEL) {
++ [encoder memoryBarrierWithScope:MTLBarrierScopeTextures
++                     afterStages:MTLRenderStageFragment beforeStages:MTLRenderStageFragment];
++}
+ // Render-pass barriers off while /Library/Preferences/com.droidvm.nmb-no-render-barrier exists (read once per process; a process
+ // whose sandbox cannot see the file keeps them on): the A/B switch for them without restaging the plugin.
+ // And never in a pass whose colour target is a panel-sized IOSurface: a barrier there (the bridge splits the pass) locked the Adreno up at
+@@ -9004,11 +9010,23 @@
+  std::lock_guard<std::mutex> hold(lock);
+  if(images.size()<4096)images.emplace(info.dli_fname,image);
+  return image;
++}
++
++// macOS 27.3 WebGPU::hardwareCapabilities calls from the private WebGPU
++// image. WebKit and WebCore only relay the request and its result.
++static bool webGPUHardwareCapabilitiesCaller(void *address) {
++ Dl_info info={};
++ if(!dladdr(address,&info) || !info.dli_fname)return false;
++ const std::string_view path(info.dli_fname);
++ return path=="/System/Library/PrivateFrameworks/WebGPU.framework/Versions/A/WebGPU" ||
++        path=="/System/Cryptexes/OS/System/Library/PrivateFrameworks/WebGPU.framework/Versions/A/WebGPU";
+ }
+-
++
+ static BOOL familyForCaller(id self,SEL cmd,NSInteger family) {
+  if(familyPolicyEnabled() && ((family>=1006 && family<2000) || family==5001 || family==5002))return NO;
+  if(gFamilyAnswer(self,cmd,family))return YES;
++ if(family==MTLGPUFamilyApple4 && namRuntimeOptions().webGPUUpstream &&
++    webGPUHardwareCapabilitiesCaller(__builtin_return_address(0)))return YES;
+  if(!familyPolicyEnabled() && family==MTLGPUFamilyMac2) {
+   Dl_info info={};
+   return dladdr(__builtin_return_address(0),&info) && browserGpuImage(info.dli_fname);
+@@ -9144,6 +9162,8 @@
+  }
+  free(methods);
+  native_bridge_metal_install_device_icb(cls);
++ if(options.webGPUUpstream)
++  class_addMethod([NBRenderEncoder class],sel_registerName("textureBarrier"),(IMP)legacyTextureBarrier,"v@:");
+  installAnswers(cls);class_addProtocol(cls,@protocol(MTLDevice));
+  // The original registration (_MTLAddDevice) asserts that a plugin's device conforms to Metal's private device protocol as well; the target's own
+  // drivers get it from their IOGPU base class. Conformance only answers conformsToProtocol:, the methods are still looked up one by one.

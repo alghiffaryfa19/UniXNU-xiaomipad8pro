@@ -9,9 +9,12 @@ from pathlib import Path
 import pwd
 import shlex
 import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from pad_userland import APPLY, checksum_text
 
@@ -196,3 +199,7 @@ exit 1
         self.assertEqual(self.manifest.read_bytes(), b'# changed during lock wait\n')
         self.assertEqual(self.live.read_bytes(), b'previous bytes')
         self.assertFalse(list(self.root.glob('userland-rollback.*')))
+
+
+if __name__ == "__main__":
+    unittest.main()

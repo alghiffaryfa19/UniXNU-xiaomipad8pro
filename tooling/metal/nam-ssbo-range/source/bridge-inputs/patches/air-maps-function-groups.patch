@@ -1,0 +1,67 @@
+--- a/crates/metal2vulkan-air/src/abi/module.rs
++++ b/crates/metal2vulkan-air/src/abi/module.rs
+@@ -29,6 +29,7 @@
+     FunctionConstants,
+     SamplerStates,
+     VisibleFunctionReferences,
++    FunctionGroups,
+     Visible,
+     CoreImage,
+     Signature,
+@@ -52,6 +53,7 @@
+         "air.visible_function_references",
+         Named::VisibleFunctionReferences,
+     ),
++    ("air.function_groups", Named::FunctionGroups),
+     ("air.visible", Named::Visible),
+     (super::core_image::LIST, Named::CoreImage),
+     ("air.signature", Named::Signature),
+@@ -137,6 +139,19 @@
+             }
+             Named::CompileOptions => abi.compile = compile_options(m, ops, &site, cx.meter)?,
+             Named::ModuleFlags => abi.limits = module_flags(m, ops, &site, cx.meter)?,
++            Named::FunctionGroups => {
++                // These names annotate indirect call sites for optimization. Canonicalization
++                // dispatches over all compatible linked table entries and needs no group data.
++                for &id in ops {
++                    cx.meter.tick(1)?;
++                    let mut n = Ops::node(m, id, site.clone())?;
++                    if n.string(Some("air.function_group"))? != b"air.function_group" {
++                        return Err(site.err(AbiError::UnknownKey, Some("air.function_group")));
++                    }
++                    n.string(None)?;
++                    n.finish()?;
++                }
++            }
+             Named::Ident => {
+                 // Only the first producer is kept, so only it is allocated and charged.
+                 for &id in ops {
+--- a/crates/metal2vulkan-air/src/abi/tests.rs
++++ b/crates/metal2vulkan-air/src/abi/tests.rs
+@@ -2713,8 +2713,26 @@
+             let n = node(b, &[S("air.sampler"), G(g)]);
+             b.named_md("air.sampler_states", &[n]);
+         }),
++        AbiError::UnknownKey,
++    );
++}
++
++#[test]
++fn function_group_metadata_is_advisory() {
++    let with_group = |tag, name| {
++        module_with(|b| {
++            let group = node(b, &[S(tag), name]);
++            b.named_md("air.function_groups", &[group]);
++        })
++    };
++    let plain = module_with(|_| {}).unwrap();
++    let grouped = with_group("air.function_group", S("layer")).unwrap();
++    assert_eq!(plain, grouped);
++    expect_abi(
++        with_group("air.unrecognized_group", S("layer")),
+         AbiError::UnknownKey,
+     );
++    expect_abi(with_group("air.function_group", I(1)), AbiError::BadValue);
+ }
+ 
+ #[test]

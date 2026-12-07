@@ -220,8 +220,11 @@ class PatchGuards(unittest.TestCase):
                     self.assertIn(headers[1], (old, '/dev/null'))
                     self.assertIn(headers[2], (new, '/dev/null'))
         # The baseline 0001–0052 lives upstream. docs/bringup-debugging.md records the 0072 gap and 0084 (patches/k27-armcpu).
+        # The series also has no 0096 (0097, the halt-trace port, was numbered past it), and 0106–0119 are reserved: the
+        # Round 2 upstream ports are numbered from 0120 (patches/k27/NOTICE.md). Nothing here has ever existed and gone missing.
+        gaps = (72, 84, 96) + tuple(range(106, 120))
         self.assertGreaterEqual(max(numbers, default=0), 77)
-        self.assertEqual(numbers, [n for n in range(53, max(numbers) + 1) if n not in (72, 84)])
+        self.assertEqual(numbers, [n for n in range(53, max(numbers) + 1) if n not in gaps])
         result = subprocess.run(['git', 'apply', '--numstat', *map(str, patches)], cwd=ROOT,
                                 capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr)

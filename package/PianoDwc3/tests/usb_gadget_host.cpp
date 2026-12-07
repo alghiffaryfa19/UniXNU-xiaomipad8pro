@@ -5,7 +5,7 @@
 // descriptor is checked against the bytes of the ACM-only device as it was before the network function existed (golden FNV-1a
 // sums); with it (piano-usb-net=1) the configuration is parsed as a host would, then the NCM requests, the alternate setting, the
 // notifications, NTBs both ways (decoded by this file's own reading of NCM 1.0), the zero-length packet rule and the TX FIFO plan.
-//   c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined -I.. usb_gadget_host.cpp -o /tmp/usb_gadget_host && /tmp/usb_gadget_host
+//   c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined -I.. usb_gadget_host.cpp ../UsbIdentity.cpp -o /tmp/usb_gadget_host && /tmp/usb_gadget_host
 #include "Dwc3FakeHal.h"
 #include <cassert>
 #include <cstdio>

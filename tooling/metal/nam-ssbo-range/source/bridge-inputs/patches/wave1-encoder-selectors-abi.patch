@@ -1,0 +1,138 @@
+diff --git a/bridge/NativeMetalObjects.rs b/bridge/NativeMetalObjects.rs
+index 27bc50f..bad9440 100644
+--- a/bridge/NativeMetalObjects.rs
++++ b/bridge/NativeMetalObjects.rs
+@@ -9,7 +9,7 @@ use metal2vulkan::metal::state::{DepthStencilDescriptor, StencilDescriptor};
+ use metal2vulkan::library::{FunctionConstantValue, FunctionConstantValues};
+ use metal2vulkan::metal::{
+     BarrierScope, BindingAccess, BlendFactor, BlendOperation, ColorWriteMask, CompareFunction, CullMode, DataType, IndexType, IndirectCommandType, PixelFormat, PrimitiveTopologyClass,
+-    PrimitiveType, RenderStages, ResourceUsage, SamplerAddressMode, SamplerBorderColor, SamplerMinMagFilter, SamplerMipFilter, StencilOperation, TextureType,
++    DepthClipMode, PrimitiveType, RenderStages, ResourceUsage, SamplerAddressMode, SamplerBorderColor, SamplerMinMagFilter, SamplerMipFilter, StencilOperation, TextureType,
+     TessellationControlPointIndexType, TessellationFactorFormat, TessellationFactorStepFunction, TessellationPartitionMode, TextureSwizzle,
+     TextureSwizzleChannels, TextureUsage,
+     TriangleFillMode, VertexFormat, VertexStepFunction, Winding,
+@@ -22,7 +22,7 @@ use metal2vulkan_runtime::{
+     BinaryArchive, BinaryArchiveDescriptor, BlitCommandEncoder, FamilyRow, FeatureRow, GpuFamily, RowState, BlitOption, Buffer, ClearColor, CommandBuffer, CommandQueue, ComputeCommandEncoder,
+     ComputePipelineState, Deallocator, DebugMessage, DepthStencilState, Device, DeviceOptions, MessageSeverity, MessageSink, Event, EventRef, Fence, Function, Heap, HeapDescriptor, HeapType, HostMemory, IoSurfacePlane, IoSurfaceYCbCr, Library, LoadAction,
+     Origin, PipelineOption, PipelineOptions, PurgeableState, PrivateCount, PrivateFlag, PrivateProperties, MAX_COLOR_ATTACHMENTS, Region, RenderCommandEncoder, RenderPassDescriptor, RenderPipelineState, ResourceOptions,
+-    SamplerState, ScissorRect, SharedEvent, SharedEventListener, Size, StoreAction, Texture, TextureDescriptor, Viewport, VisibilityResultMode,
++    SamplerState, ScissorRect, SharedEvent, SharedEventListener, Size, StoreAction, StoreActionOptions, Texture, TextureDescriptor, Viewport, VisibilityResultMode,
+ };
+ use std::cell::RefCell;
+ use std::collections::BTreeMap;
+@@ -3765,6 +3765,70 @@ pub extern "C" fn nmb_render_set_scissor(encoder: *mut NmbEncoder, rect: *const
+     })
+ }
+ 
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_render_set_viewports(encoder: *mut NmbEncoder, values: *const f64, count: usize) -> bool {
++    guard(false, || {
++        if values.is_null() || !(1..=16).contains(&count) {
++            return Err("invalid viewport array".into());
++        }
++        // SAFETY: the frontend supplies six doubles per viewport.
++        let viewports = unsafe { std::slice::from_raw_parts(values, count * 6) }
++            .chunks_exact(6)
++            .map(|v| Viewport::new(v[0], v[1], v[2], v[3], v[4], v[5]))
++            .collect::<Vec<_>>();
++        render(encoder)?.set_viewports(&viewports).map_err(e("viewports"))?;
++        Ok(true)
++    })
++}
++
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_render_set_scissors(encoder: *mut NmbEncoder, values: *const u64, count: usize) -> bool {
++    guard(false, || {
++        if values.is_null() || !(1..=16).contains(&count) {
++            return Err("invalid scissor array".into());
++        }
++        // SAFETY: the frontend supplies four coordinates per scissor.
++        let rects = unsafe { std::slice::from_raw_parts(values, count * 4) }
++            .chunks_exact(4)
++            .map(|r| ScissorRect::new(r[0], r[1], r[2], r[3]))
++            .collect::<Vec<_>>();
++        render(encoder)?.set_scissor_rects(&rects).map_err(e("scissors"))?;
++        Ok(true)
++    })
++}
++
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_render_set_store(encoder: *mut NmbEncoder, slot: u32, value: u64, options: bool) -> bool {
++    guard(false, || {
++        let encoder = render(encoder)?;
++        if options {
++            let value = StoreActionOptions::from_raw(value);
++            match slot {
++                8 => encoder.set_depth_store_action_options(value),
++                9 => encoder.set_stencil_store_action_options(value),
++                index => encoder.set_color_store_action_options(value, index),
++            }
++        } else {
++            let action = StoreAction::from_raw(value).map_err(e("store action"))?;
++            match slot {
++                8 => encoder.set_depth_store_action(action),
++                9 => encoder.set_stencil_store_action(action),
++                index => encoder.set_color_store_action(action, index),
++            }
++        }.map_err(e("render store"))?;
++        Ok(true)
++    })
++}
++
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_render_set_depth_clip(encoder: *mut NmbEncoder, mode: u64) -> bool {
++    guard(false, || {
++        render(encoder)?.set_depth_clip_mode(raw::<DepthClipMode>(mode, "depth clip mode")?)
++            .map_err(e("depth clip"))?;
++        Ok(true)
++    })
++}
++
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nmb_render_set_raster(encoder: *mut NmbEncoder, cull_mode: u64, winding: u64, fill_mode: u64) -> bool {
+     guard(false, || {
+@@ -3911,6 +3975,44 @@ pub extern "C" fn nmb_render_draw_patches(encoder: *mut NmbEncoder, control_poin
+     })
+ }
+ 
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_buffer_did_modify(buffer: *mut NmbBuffer, offset: u64, length: u64) -> bool {
++    guard(false, || {
++        get(buffer)?.0.did_modify_range(offset..offset.saturating_add(length)).map_err(e("didModifyRange"))?;
++        Ok(true)
++    })
++}
++
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_blit_sync_resource(
++    encoder: *mut NmbEncoder,
++    buffer: *mut NmbBuffer,
++    texture: *mut NmbTexture,
++) -> bool {
++    guard(false, || {
++        let resource = if texture.is_null() {
++            ResourceRef::Buffer(&get(buffer)?.0)
++        } else {
++            ResourceRef::Texture(&get(texture)?.0)
++        };
++        blit(encoder)?.synchronize_resource(resource).map_err(e("synchronize resource"))?;
++        Ok(true)
++    })
++}
++
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_blit_sync_texture(
++    encoder: *mut NmbEncoder,
++    texture: *mut NmbTexture,
++    slice: u64,
++    level: u64,
++) -> bool {
++    guard(false, || {
++        blit(encoder)?.synchronize_texture(&get(texture)?.0, slice, level).map_err(e("synchronize texture"))?;
++        Ok(true)
++    })
++}
++
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nmb_blit_copy_buffer(encoder: *mut NmbEncoder, source: *mut NmbBuffer, source_offset: u64, destination: *mut NmbBuffer,
+                                        destination_offset: u64, size: u64) -> bool {

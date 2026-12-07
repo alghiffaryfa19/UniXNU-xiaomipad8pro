@@ -1,0 +1,91 @@
+--- a/frontend.mm	2026-12-04 09:58:07
++++ b/frontend.mm	2026-12-04 09:58:07
+@@ -763,18 +763,37 @@
+ // compiles each one once. A file is the magic, the warning and metallib lengths and the SHA-256 of both, then both; it is
+ // written to a temporary name and renamed, and one that does not check out is compiled again. Failures are not kept.
+ // NATIVE_METAL_NO_SHADER_CACHE=1 turns it off.
++// UniXNU-piano (0026): the cache lives first in the user cache directory (confstr _CS_DARWIN_USER_CACHE_DIR, native-metal-shaders),
++// then in Library/Caches as before. Chromium's and Electron's GPU process profile (common gpu.sb) allows reads and writes anywhere in
++// the user cache directory except com.apple.metal (denied when the browser passes DISABLE_METAL_SHADER_CACHE, as Electron 44 does),
++// and allows nothing in ~/Library/Caches: every sandboxed GPU helper missed this cache on every launch (27 file-read-data and 20
++// file-write-create denials per Antigravity start) and sent all its Dawn/Graphite shaders through the one-at-a-time compiler
++// service, ~30-60 s of an all-black window (Pad1 2026-12-04, 20261204-electron-black-live). A reply is looked up in each directory in
++// turn and written to the first that takes it, so a profile that refuses one (the sandbox decides per call, after the device was
++// made) falls through to the next; the key is unchanged, so moving the old directory's files over keeps every entry.
+ struct NBShaderCacheHeader {uint32_t magic,warningBytes;uint64_t metallibBytes;unsigned char digest[CC_SHA256_DIGEST_LENGTH];};
+ static const uint32_t kNBShaderCacheMagic=0x3143534e;   // "NSC1"
+-static NSString *shaderCachePath(const unsigned char uuid[16],uint32_t type,const std::vector<uint8_t> &request) {
+- static NSString *directory;
++static NSArray<NSString *> *shaderCacheDirectories() {
++ static NSArray<NSString *> *directories;
+  static dispatch_once_t once;
+  dispatch_once(&once,^{
+-  if(getenv("NATIVE_METAL_NO_SHADER_CACHE"))return;
+-  NSString *caches=NSSearchPathForDirectoriesInDomains(NSCachesDirectory,NSUserDomainMask,YES).firstObject;
+-  NSString *path=caches?[caches stringByAppendingPathComponent:@"native-metal-shaders"]:nil;
+-  if(path && [[NSFileManager defaultManager] createDirectoryAtPath:path withIntermediateDirectories:YES attributes:nil error:nil])directory=path;
++  NSMutableArray<NSString *> *found=[NSMutableArray array];
++  if(!getenv("NATIVE_METAL_NO_SHADER_CACHE")) {
++   char user[PATH_MAX]={};
++   if(confstr(_CS_DARWIN_USER_CACHE_DIR,user,sizeof user) && user[0])
++    [found addObject:[@(user) stringByAppendingPathComponent:@"native-metal-shaders"]];
++   NSString *caches=NSSearchPathForDirectoriesInDomains(NSCachesDirectory,NSUserDomainMask,YES).firstObject;
++   if(caches)[found addObject:[caches stringByAppendingPathComponent:@"native-metal-shaders"]];
++   // Made where the profile lets it be made; one that cannot be made now may still be readable, and the calls below ask anyway.
++   for(NSString *path in found)[[NSFileManager defaultManager] createDirectoryAtPath:path withIntermediateDirectories:YES attributes:nil error:nil];
++  }
++  directories=[found copy];
+  });
+- if(!directory)return nil;
++ return directories;
++}
++// The reply's file name (SHA256.reply), the same key as before 0026; nil when the cache is off.
++static NSString *shaderCachePath(const unsigned char uuid[16],uint32_t type,const std::vector<uint8_t> &request) {
++ if(!shaderCacheDirectories().count)return nil;
+  CC_SHA256_CTX context;CC_SHA256_Init(&context);
+  CC_SHA256_Update(&context,uuid,16);CC_SHA256_Update(&context,&type,sizeof type);
+  CC_SHA256_Update(&context,request.data(),(CC_LONG)request.size());
+@@ -782,9 +801,9 @@
+  char name[2*CC_SHA256_DIGEST_LENGTH+8];
+  for(int i=0;i<CC_SHA256_DIGEST_LENGTH;i++)snprintf(name+2*i,3,"%02x",key[i]);
+  strlcat(name,".reply",sizeof name);
+- return [directory stringByAppendingPathComponent:@(name)];
++ return @(name);
+ }
+-static bool shaderCacheRead(NSString *path,NSData **metallib,NSString **warnings) {
++static bool shaderCacheReadFile(NSString *path,NSData **metallib,NSString **warnings) {
+  NSData *file=path?[NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:nil]:nil;
+  NBShaderCacheHeader header;
+  if(file.length<sizeof header)return false;
+@@ -798,8 +817,14 @@
+  *metallib=[NSData dataWithBytes:payload+header.warningBytes length:(NSUInteger)header.metallibBytes];
+  return true;
+ }
+-static void shaderCacheWrite(NSString *path,NSData *metallib,NSString *warnings) {
+- if(!path || !metallib.length)return;
++static bool shaderCacheRead(NSString *name,NSData **metallib,NSString **warnings) {
++ if(!name)return false;
++ for(NSString *directory in shaderCacheDirectories())
++  if(shaderCacheReadFile([directory stringByAppendingPathComponent:name],metallib,warnings))return true;
++ return false;
++}
++static void shaderCacheWrite(NSString *name,NSData *metallib,NSString *warnings) {
++ if(!name || !metallib.length)return;
+  NSData *warned=[warnings dataUsingEncoding:NSUTF8StringEncoding];
+  NBShaderCacheHeader header={kNBShaderCacheMagic,(uint32_t)warned.length,metallib.length,{}};
+  NSMutableData *file=[NSMutableData dataWithCapacity:sizeof header+warned.length+metallib.length];
+@@ -808,9 +833,12 @@
+  [file appendData:metallib];
+  uint8_t *bytes=(uint8_t *)file.mutableBytes;
+  CC_SHA256(bytes+sizeof header,(CC_LONG)(warned.length+metallib.length),((NBShaderCacheHeader *)bytes)->digest);
+- NSString *temporary=[path stringByAppendingFormat:@".%d.%u.tmp",getpid(),pthread_mach_thread_np(pthread_self())];
+- if(![file writeToFile:temporary atomically:NO] || rename(temporary.fileSystemRepresentation,path.fileSystemRepresentation))
++ for(NSString *directory in shaderCacheDirectories()) {
++  NSString *path=[directory stringByAppendingPathComponent:name];
++  NSString *temporary=[path stringByAppendingFormat:@".%d.%u.tmp",getpid(),pthread_mach_thread_np(pthread_self())];
++  if([file writeToFile:temporary atomically:NO] && !rename(temporary.fileSystemRepresentation,path.fileSystemRepresentation))return;
+   unlink(temporary.fileSystemRepresentation);
++ }
+ }
+ // For refusal texts: the compiler version loaded ("top", "Current", the version directory's number, "none") and stitched libraries made
+ // and refused.

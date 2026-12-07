@@ -1,0 +1,196 @@
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -3124,6 +3124,7 @@
+  }
+  return true;
+ }
++static bool linkedHandles(NSArray<id<MTLFunction>> *functions,std::vector<NmbFunction *> &out);
+ __attribute__((visibility("hidden")))
+ @interface NBVisibleFunctionTable : NBObject
+ @property(nonatomic) NmbVisibleTable *handle;
+@@ -3252,6 +3253,25 @@
+ }
+ - (id<MTLFunctionHandle>)functionHandleWithBinaryFunction:(id<MTL4BinaryFunction>)function stage:(MTLRenderStages)stage {
+  return pipelineFunctionHandle(nullptr,_handle,stage,binaryFunctionSource(function));
++}
++- (id<MTLRenderPipelineState>)addVertexBinaries:(const std::vector<NmbFunction *> &)vertex
++                              fragmentBinaries:(const std::vector<NmbFunction *> &)fragment error:(NSError **)error {
++ NmbRenderPipeline *handle=nmb_render_pipeline_add_binary(_handle,vertex.data(),vertex.size(),fragment.data(),fragment.size());
++ if(!handle){if(error)*error=nbError(lastError());return nil;}
++ NBRenderPipeline *state=[NBRenderPipeline new];state.handle=handle;state.label=self.label;
++ state.dumpInfo=self.dumpInfo;state.stateFormat=self.stateFormat;
++ if(error)*error=nil;return (id<MTLRenderPipelineState>)state;
++}
++- (id<MTLRenderPipelineState>)newRenderPipelineStateWithAdditionalBinaryFunctions:(MTLRenderPipelineFunctionsDescriptor *)d
++                                                                           error:(NSError **)error {
++ if(!d || d.tileAdditionalBinaryFunctions.count) {
++  if(error)*error=nbError(@"binary linking requires vertex or fragment stages");return nil;
++ }
++ std::vector<NmbFunction *> vertex,fragment;
++ if(!linkedHandles(d.vertexAdditionalBinaryFunctions,vertex) || !linkedHandles(d.fragmentAdditionalBinaryFunctions,fragment)) {
++  if(error)*error=nbError(@"foreign binary function");return nil;
++ }
++ return [self addVertexBinaries:vertex fragmentBinaries:fragment error:error];
+ }
+ - (id<MTLRenderPipelineState>)newRenderPipelineStateWithBinaryFunctions:(MTL4RenderPipelineBinaryFunctionsDescriptor *)d
+                                                                   error:(NSError **)error {
+@@ -3261,11 +3281,7 @@
+  std::vector<NmbFunction *> vertex,fragment;
+  if(!binaryFunctionHandles(d.vertexAdditionalBinaryFunctions,vertex,error) ||
+     !binaryFunctionHandles(d.fragmentAdditionalBinaryFunctions,fragment,error))return nil;
+- NmbRenderPipeline *handle=nmb_render_pipeline_add_binary(_handle,vertex.data(),vertex.size(),fragment.data(),fragment.size());
+- if(!handle){if(error)*error=nbError(lastError());return nil;}
+- NBRenderPipeline *state=[NBRenderPipeline new];state.handle=handle;state.label=self.label;
+- state.dumpInfo=self.dumpInfo;state.stateFormat=self.stateFormat;
+- if(error)*error=nil;return (id<MTLRenderPipelineState>)state;
++ return [self addVertexBinaries:vertex fragmentBinaries:fragment error:error];
+ }
+ @end
+ @interface NBMeshRenderPipeline : NBRenderPipeline
+@@ -5080,14 +5096,26 @@
+ - (void)setFragmentTexture:(id<MTLTexture>)t atTextureIndex:(NSUInteger)ti samplerState:(id<MTLSamplerState>)s atSamplerIndex:(NSUInteger)si {
+  [self texture:t index:ti stage:2];[self sampler:s index:si stage:2];
+ }
+-// Tile shaders and imageblock tile memory (Apple GPU families 4 and up) are not offered: supportsTileShaders answers no, and a call that
+-// reaches one anyway fails its command buffer.
++// Tile pipeline creation signals clients to use their ordinary render/compute path.
++// If tile commands still reach this encoder, skip them and preserve the rest of the pass.
+ - (NSUInteger)tileWidth {return 0;}
+ - (NSUInteger)tileHeight {return 0;}
+-- (void)setTileTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {(void)t;(void)i;[self.commandBuffer refuse:@"tile shaders are not supported"];}
+-- (void)setTileBytes:(const void *)p length:(NSUInteger)n atIndex:(NSUInteger)i {(void)p;(void)n;(void)i;[self.commandBuffer refuse:@"tile shaders are not supported"];}
+-- (void)dispatchThreadsPerTile:(MTLSize)size {(void)size;[self.commandBuffer refuse:@"tile shaders are not supported"];}
+-- (void)dispatchThreadsPerTile:(MTLSize)size inRegion:(MTLRegion)region {(void)size;(void)region;[self.commandBuffer refuse:@"tile shaders are not supported"];}
++- (void)setTileBytes:(const void *)p length:(NSUInteger)n atIndex:(NSUInteger)i {}
++- (void)setTileBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i {}
++- (void)setTileBufferOffset:(NSUInteger)o atIndex:(NSUInteger)i {}
++- (void)setTileBuffers:(const id<MTLBuffer> __unsafe_unretained [])b offsets:(const NSUInteger [])o withRange:(NSRange)r {}
++- (void)setTileTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {}
++- (void)setTileTextures:(const id<MTLTexture> __unsafe_unretained [])t withRange:(NSRange)r {}
++- (void)setTileSamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)i {}
++- (void)setTileSamplerState:(id<MTLSamplerState>)s lodMinClamp:(float)a lodMaxClamp:(float)b atIndex:(NSUInteger)i {}
++- (void)setTileSamplerStates:(const id<MTLSamplerState> __unsafe_unretained [])s withRange:(NSRange)r {}
++- (void)setTileSamplerStates:(const id<MTLSamplerState> __unsafe_unretained [])s lodMinClamps:(const float [])a lodMaxClamps:(const float [])b withRange:(NSRange)r {}
++- (void)setThreadgroupMemoryLength:(NSUInteger)n offset:(NSUInteger)o atIndex:(NSUInteger)i {}
++- (void)dispatchThreadsPerTile:(MTLSize)size {
++ static std::once_flag warned;
++ std::call_once(warned,[](){NBLOG(@"native-metal: skipped tile dispatch because tile shaders are unavailable");});
++}
++- (void)dispatchThreadsPerTile:(MTLSize)size inRegion:(MTLRegion)region {[self dispatchThreadsPerTile:size];}
+ - (void)setStencilReferenceValue:(uint32_t)v {if(gDrawStats)[self noteState:kDSOther key:UINT32_MAX object:nullptr value:0];ENCODE([self check:nmb_render_set_stencil_reference(self.handle,v,v) what:"setStencilReferenceValue"]);}
+ - (void)setStencilFrontReferenceValue:(uint32_t)f backReferenceValue:(uint32_t)b {
+  if(gDrawStats)[self noteState:kDSOther key:UINT32_MAX object:nullptr value:0];ENCODE([self check:nmb_render_set_stencil_reference(self.handle,f,b) what:"setStencilReferenceValues"]);
+@@ -6545,7 +6573,17 @@
+  for(id<MTLDynamicLibrary> l in libraries){if(![(id)l isKindOfClass:[NBDynamicLibrary class]] || ![(NBDynamicLibrary *)l handle])return false;auto handle=[(NBDynamicLibrary *)l handle];if(std::find(out.begin(),out.end(),handle)==out.end())out.push_back(handle);}
+  return true;
+ }
+-static bool linkedHandles(NSArray<id<MTLFunction>> *functions,std::vector<NmbFunction *> &out);
++static bool readPipelineLinks(MTLLinkedFunctions *links,std::vector<NmbFunction *> &functions,
++                              std::vector<NmbFunction *> &privateFunctions,std::vector<NmbFunction *> &binaries) {
++ // AIR call-site groups are optimization hints. The table dispatcher considers every
++ // compatible linked target, so group membership does not add functions or expose handles.
++ for(NSArray<id<MTLFunction>> *group in links.groups.allValues) {
++  for(id function in group)
++   if(![function isKindOfClass:[NBFunction class]] || ![(NBFunction *)function handle])return false;
++ }
++ return linkedHandles(links.functions,functions) && linkedHandles(links.privateFunctions,privateFunctions) &&
++        linkedHandles(links.binaryFunctions,binaries);
++}
+ namespace {
+ struct NBMeshStageLinks {
+  std::vector<NmbFunction *> functions,privateFunctions,binaries;
+@@ -6555,9 +6593,8 @@
+    if(error)*error=nbError(@"invalid function for mesh pipeline stage");
+    return false;
+   }
+-  if(links.groups.count || !linkedHandles(links.functions,functions) ||
+-     !linkedHandles(links.privateFunctions,privateFunctions) || !linkedHandles(links.binaryFunctions,binaries)) {
+-   if(error)*error=nbError(@"invalid or grouped linked functions in mesh pipeline");
++  if(!readPipelineLinks(links,functions,privateFunctions,binaries)) {
++   if(error)*error=nbError(@"foreign linked function in mesh pipeline");
+    return false;
+   }
+   out={[(NBFunction *)function handle],{functions.data(),functions.size()},
+@@ -6581,11 +6618,7 @@
+  MTLLinkedFunctions *stages[2]={d.vertexLinkedFunctions,d.fragmentLinkedFunctions};
+  for(unsigned stage=0;stage<2;++stage) {
+   MTLLinkedFunctions *linked=stages[stage];
+-  if(linked.groups.count) {
+-   if(error)*error=nbError(@"render grouped linked functions are not implemented");return false;
+-  }
+-  if(!linkedHandles(linked.functions,p->linked[stage*2]) || !linkedHandles(linked.privateFunctions,p->linked[stage*2+1]) ||
+-     !linkedHandles(linked.binaryFunctions,p->binaries[stage])) {
++  if(!readPipelineLinks(linked,p->linked[stage*2],p->linked[stage*2+1],p->binaries[stage])) {
+    if(error)*error=nbError(@"foreign linked function");return false;
+   }
+  }
+@@ -7117,7 +7150,7 @@
+ static bool computeDescriptor(MTLComputePipelineDescriptor *d,NBComputeDescriptor *p,NSError **error) {
+  if(!d || ![(id)d.computeFunction isKindOfClass:[NBFunction class]] || ![(NBFunction *)d.computeFunction handle]){if(error)*error=nbError(@"foreign compute function");return false;}
+  // Metal may materialize empty stage/linked descriptors on access. Preserve the
+- // default meaning while refusing state this frontend cannot yet represent.
++ // default meaning while refusing stage inputs this frontend cannot yet represent.
+  MTLStageInputOutputDescriptor *stage=d.stageInputDescriptor;
+  bool empty=!stage || (stage.indexType==MTLIndexTypeUInt16 && stage.indexBufferIndex==0);
+  for(NSUInteger index=0;stage && index<31;++index) {
+@@ -7127,15 +7160,11 @@
+  }
+  if(!empty){if(error)*error=nbError(@"compute stage inputs are not implemented");return false;}
+  MTLLinkedFunctions *linked=d.linkedFunctions;
+- if(linked.groups.count) {
+-  if(error)*error=nbError(@"compute grouped linked functions are not implemented");return false;
+- }
+  if(!preloadedHandles(d.preloadedLibraries,p->preloadedStore) || !preloadedHandles(d.insertLibraries,p->preloadedStore)) {
+   if(error)*error=nbError(@"foreign preloaded library");return false;
+  }
+  p->preloaded=p->preloadedStore.data();p->preloaded_count=p->preloadedStore.size();
+- if(!linkedHandles(linked.functions,p->linkedStore) || !linkedHandles(linked.privateFunctions,p->privateStore) ||
+-    !linkedHandles(linked.binaryFunctions,p->binaries)) {
++ if(!readPipelineLinks(linked,p->linkedStore,p->privateStore,p->binaries)) {
+   if(error)*error=nbError(@"foreign linked function");return false;
+  }
+  p->linked=p->linkedStore.data();p->linked_count=p->linkedStore.size();
+@@ -7685,6 +7714,12 @@
+ - (BOOL)isLargeMRTSupported {return YES;}
+ - (BOOL)supportsComputeCompressedTextureWrite {return NO;}
+ - (BOOL)supportsConditionalLoadStore {return NO;}
++- (BOOL)supportsTileShaders {return NO;}
++- (BOOL)supportsImageBlocks {return NO;}
++// Rate mapping is unavailable at the Metal boundary. Keep the capability query
++// consistent with the factory so clients render at their full-size coordinates.
++- (BOOL)supportsRasterizationRateMapWithLayerCount:(NSUInteger)layers {return NO;}
++- (id<MTLRasterizationRateMap>)newRasterizationRateMapWithDescriptor:(MTLRasterizationRateMapDescriptor *)descriptor {return nil;}
+ // UniXNU-piano (0016): barycentric coordinates in fragment functions. The base class reads a feature table this device never fills
+ // (initFeatureQueries is empty), so both spellings answered NO, and an app that requires them (Blender's Metal backend: argument
+ // buffers tier 2, barycentrics and MTLGPUFamilyMac2, or it runs with no GPU backend at all) refused the device. The runtime draws them:
+@@ -8586,6 +8621,20 @@
+   completeCompilation(^{handler(state,reflection,error);});
+  });
+ }
++- (id<MTLRenderPipelineState>)newRenderPipelineStateWithTileDescriptor:(MTLTileRenderPipelineDescriptor *)d
++                                                                options:(MTLPipelineOption)options
++                                                             reflection:(MTLAutoreleasedRenderPipelineReflection *)reflection
++                                                                  error:(NSError **)error {
++ if(reflection)*reflection=nil;
++ if(error)*error=nbError(@"tile render pipelines are unavailable");
++ return nil;
++}
++- (void)newRenderPipelineStateWithTileDescriptor:(MTLTileRenderPipelineDescriptor *)d options:(MTLPipelineOption)options
++                               completionHandler:(MTLNewRenderPipelineStateWithReflectionCompletionHandler)handler {
++ if(!handler)return;
++ NSError *error=nbError(@"tile render pipelines are unavailable");
++ completeCompilation(^{handler(nil,nil,error);});
++}
+ - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d error:(NSError **)error {
+  return [(id<MTLDevice>)self newRenderPipelineStateWithDescriptor:d options:MTLPipelineOptionNone reflection:nil error:error];
+ }
+@@ -8642,7 +8691,8 @@
+   if(error)*error=nbError([@"render pipeline: " stringByAppendingString:why]);
+   return nil;
+  }
+- NBRenderPipeline *state=[NBRenderPipeline new];state.handle=handle;state.stateFormat=(uint32_t)d.colorAttachments[0].pixelFormat;gPipelines++;if(error)*error=nil;
++ NBRenderPipeline *state=[NBRenderPipeline new];state.handle=handle;state.label=d.label;
++ state.stateFormat=(uint32_t)d.colorAttachments[0].pixelFormat;gPipelines++;if(error)*error=nil;
+  if(dumpDescribes())state.dumpInfo=renderDumpInfo(d);
+  return (id<MTLRenderPipelineState>)state;
+ }

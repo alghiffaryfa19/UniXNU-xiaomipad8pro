@@ -1,0 +1,283 @@
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -5975,7 +5975,6 @@
+  return arch;
+ }
+ // UniXNU-piano (0016): whether this device draws a fragment function that reads [[barycentric_coord]] (with the family answers below).
+-static BOOL deviceDoesBarycentrics();
+ // A new-family Objective-C IMP returns an owned object.
+ __attribute__((ns_returns_retained))
+ static id<MTLIndirectCommandBuffer> newIndirectCommandBuffer(id, SEL, MTLIndirectCommandBufferDescriptor *d,
+@@ -6115,6 +6114,13 @@
+ 
+ // No GL renderer call site on 27.3. A surface event operation needs the kernel's timeline.
+ - (IOReturn)signalSharedEvent:(id)event value:(uint64_t)value operation:(uint64_t)operation { return kIOReturnUnsupported; }
++@end
++
++@interface NBDeviceArchitecture : MTLArchitecture
++@end
++@implementation NBDeviceArchitecture
++- (NSString *)name {return gName;}
++- (id)copyWithZone:(NSZone *)zone {(void)zone;return self;}
+ @end
+ 
+ @interface NBDeviceMethods : NSObject
+@@ -6148,8 +6154,6 @@
+ // buffers tier 2, barycentrics and MTLGPUFamilyMac2, or it runs with no GPU backend at all) refused the device. The runtime draws them:
+ // VK_KHR_fragment_shader_barycentric where Turnip has it, else its generated geometry stage; its own family rows say so
+ // (deviceDoesBarycentrics reads them), and that is the answer.
+-- (BOOL)supportsShaderBarycentricCoordinates {return deviceDoesBarycentrics();}
+-- (BOOL)areBarycentricCoordsSupported {return deviceDoesBarycentrics();}
+ // The non-nil object MTLLoader needs; without it MTLAssetUpgraderD aborted on every new app's archive pass (0012), and since 0019 the
+ // object is Metal's own MTLTargetDeviceArchitecture when Metal has the class (nbTargetDeviceArchitecture above), the own class otherwise.
+ - (id)targetDeviceArchitecture {return nbTargetDeviceArchitecture();}
+@@ -6167,15 +6171,40 @@
+ // UniXNU-piano (0003): the texture dimensions the base class's limits left at 0 (initLimits is empty here; the runtime answers the 2D
+ // ones and the layers), Turnip's Vulkan limits, and the memory figures clients budget with: the heap (Turnip's: the GPU window, at most
+ // its share of the RAM) and the device memory the runtime holds.
+-- (NSUInteger)maxTextureWidth1D {return (NSUInteger)gTurnipLimits[4];}
+-- (NSUInteger)maxTextureWidth3D {return (NSUInteger)gTurnipLimits[6];}
+-- (NSUInteger)maxTextureHeight3D {return (NSUInteger)gTurnipLimits[6];}
+-- (NSUInteger)maxTextureDepth3D {return (NSUInteger)gTurnipLimits[6];}
+-- (NSUInteger)maxTextureDimensionCube {return (NSUInteger)gTurnipLimits[7];}
++- (NSUInteger)maxTextureWidth1D {return ((NSUInteger (*)(id,SEL))objc_msgSend)(self,sel_registerName("maxTextureDimension1D"));}
++- (NSUInteger)maxTextureWidth3D {return ((NSUInteger (*)(id,SEL))objc_msgSend)(self,sel_registerName("maxTextureDimension3D"));}
++- (NSUInteger)maxTextureHeight3D {return ((NSUInteger (*)(id,SEL))objc_msgSend)(self,sel_registerName("maxTextureDimension3D"));}
++- (NSUInteger)maxTextureDepth3D {return ((NSUInteger (*)(id,SEL))objc_msgSend)(self,sel_registerName("maxTextureDimension3D"));}
+ - (NSUInteger)maxTextureBufferWidth {return (NSUInteger)gTurnipLimits[9];}
+-- (uint64_t)recommendedMaxWorkingSetSize {return gTurnipLimits[3];}
++- (MTLPixelFormat)defaultColorFormat {return MTLPixelFormatBGRA8Unorm;}
++- (MTLPixelFormat)defaultDepthFormat {return MTLPixelFormatDepth32Float;}
++- (MTLPixelFormat)defaultStencilFormat {return MTLPixelFormatStencil8;}
++- (MTLArchitecture *)architecture {
++ static NBDeviceArchitecture *architecture=[NBDeviceArchitecture new];
++ return architecture;
++}
++- (uint64_t)recommendedMaxWorkingSetSize {
++ uint64_t budget=0;
++ nmb_device_answer(gDevice,"deviceLocalHeapSize",0,&budget);
++ for(uint64_t limit : {gTurnipLimits[1],gTurnipLimits[3]})
++  if(limit)budget=budget?std::min(budget,limit):limit;
++ return budget;
++}
+ - (NSUInteger)currentAllocatedSize {uint64_t mc[10]={};return gDevice && nmb_device_memory_counts(gDevice,mc)?(NSUInteger)(mc[0]+mc[2]+mc[3]+mc[4]):0;}
+-- (BOOL)hasUnifiedMemory {return YES;}
++- (uint64_t)maxTransferRate {return 0;}
++- (BOOL)supportsRaytracing {return NO;}
++- (BOOL)supportsRaytracingFromRender {return NO;}
++- (BOOL)supportsPrimitiveMotionBlur {return NO;}
++- (BOOL)supportsPullModelInterpolation {return NO;}
++- (BOOL)supportsPlacementSparseTextures {return NO;}
++- (BOOL)supportsSummaryStatisticsSampleBuffers {return NO;}
++- (BOOL)supportsPerStageCounterSampling {return NO;}
++- (BOOL)supportsNonPrimitiveCounterSampling {return NO;}
++- (BOOL)supportsSampleBufferCounterSampling {return NO;}
++- (NSUInteger)maxCounterSampleBufferLength {return 0;}
++- (NSUInteger)maxSampleBufferCount {return 0;}
++- (NSUInteger)maxResidencySetCount {return 0;}
++- (NSArray<id<MTLCounterSet>> *)counterSets {return @[];}
+ - (BOOL)respondsToSelector:(SEL)selector {
+  if(selector==sel_registerName("targetDeviceInfo"))return NO;   // the inherited _MTLDevice one, NULL without IOGPU
+  return [super respondsToSelector:selector];
+@@ -6193,6 +6222,18 @@
+ // answers that family. The base implementation would read Apple tables this device does not have; answering NO had GFXBench refuse
+ // Car Chase (UNSUPPORTED_TC_TYPE: ASTC is iOS_GPUFamily2_v1) and turn off tessellation. macOS and tvOS sets are not this platform.
+ - (BOOL)supportsFeatureSet:(MTLFeatureSet)set {
++ id<MTLDevice> device=(id<MTLDevice>)self;
++#if TARGET_OS_OSX
++ switch(set) {
++  case MTLFeatureSet_macOS_GPUFamily1_v1:
++  case MTLFeatureSet_macOS_GPUFamily1_v2:
++  case MTLFeatureSet_macOS_GPUFamily1_v3:
++  case MTLFeatureSet_macOS_GPUFamily1_v4:return [device supportsFamily:MTLGPUFamilyMac1];
++  case MTLFeatureSet_macOS_GPUFamily2_v1:return [device supportsFamily:MTLGPUFamilyMac2];
++  case MTLFeatureSet_macOS_ReadWriteTextureTier2:return device.readWriteTextureSupport==MTLReadWriteTextureTier2;
++  default:break;
++ }
++#endif
+  static const uint8_t families[]={1,2,1,2,3,1,2,3,1,2,3,4,1,2,3,4,5};   // MTLFeatureSet_iOS_GPUFamily1_v1 (0) to iOS_GPUFamily5_v1 (16)
+  if((NSUInteger)set>=sizeof families)return NO;
+  return [(id<MTLDevice>)self supportsFamily:(MTLGPUFamily)(MTLGPUFamilyApple1+families[set]-1)];
+@@ -6924,158 +6965,34 @@
+  return [NSString stringWithUTF8String:text.c_str()];
+ }
+ static BOOL (*gFamilyAnswer)(id,SEL,NSInteger);
+-enum FamilyCaller {FamilyCallerOther,FamilyCallerRenderBox,FamilyCallerWebGPU,FamilyCallerBrowserGPU,FamilyCallerGLD,FamilyCallerMetal,FamilyCallerApp,FamilyCallerML};
+-// UniXNU-piano (0016): the runtime's row for [[barycentric_coord]] ("Barycentric coordinates", in Apple's tables from Apple7) among the
+-// rows it finds unmet for that family. The list is this device's own (nmb_device_family_blockers); it is trusted only when it holds a
+-// row this device is known to refuse ("Tile shaders": no Vulkan device has them), so an empty or failed list answers NO.
+-static BOOL deviceDoesBarycentrics() {
+- static const BOOL does=[]() -> BOOL {
+-  if(!gDevice)return NO;
+-  std::string text(nmb_device_family_blockers(gDevice,1007,nullptr,0)+1,'\0');
+-  nmb_device_family_blockers(gDevice,1007,text.data(),text.size());
+-  return text.find("Tile shaders")!=std::string::npos && text.find("Barycentric coordinates")==std::string::npos;
+- }();
+- return does;
+-}
+-// UniXNU-piano (0016): an app's own image: code that is neither the system's (the shared cache and everything under /System, /usr but
+-// /usr/local, /bin, /sbin and Apple's /Library/Apple) nor this plugin's (its own image, and the addons under /private/var/ngpu). On macOS every Metal device of
+-// the last years is in MTLGPUFamilyMac2 (each Apple silicon GPU answers Mac2 next to its Apple family), so Mac apps treat a device
+-// outside it as no usable GPU: Blender's MTLBackend::metal_is_supported requires it and, refused, starts with its no-GPU backend,
+-// whose first storage buffer is null (SIGSEGV in GPU_storagebuf_update on every launch); ANGLE and Dawn had the same gate (0011).
+-// NMB_SYSTEM_IMAGE_ROOT (a path prefix taken off before the test) lets the host check place a stand-in for a system image; it can
+-// only make more images the system's.
+-static bool appImage(const Dl_info &caller) {
+- static const void *const own=[]() -> const void * {Dl_info me;return dladdr((const void *)&deviceDoesBarycentrics,&me)?me.dli_fbase:nullptr;}();
+- if(caller.dli_fbase==own)return false;
+- const char *path=caller.dli_fname;
+- static const char *const root=getenv("NMB_SYSTEM_IMAGE_ROOT");
+- if(root && *root && !strncmp(path,root,strlen(root)))path+=strlen(root);
+- if(path[0]!='/')return false;
+- if(!strncmp(path,"/usr/local/",11))return true;   // not the system's: what the user installed there
+- static const char *const system[]={"/System/","/usr/","/bin/","/sbin/","/Library/Apple/","/private/var/ngpu/","/var/ngpu/"};
+- for(const char *prefix:system)if(!strncmp(path,prefix,strlen(prefix)))return false;
+- return true;
+-}
+-// The A/B switch of the app answer: NMB_APP_MAC2=0 in the app's environment, or the file /private/var/ngpu/debug/no-app-mac2 (which a
+-// sandboxed app may not see: its answer stays on), gives every app image the device's own answer again.
+-static bool appMac2() {
+- static const bool on=[]() -> bool {
+-  if(const char *e=getenv("NMB_APP_MAC2"))return atoi(e)!=0;
+-  return access("/private/var/ngpu/debug/no-app-mac2",F_OK)!=0;
+- }();
+- return on;
+-}
+-// UniXNU-piano (0015): Apple's OpenGL-on-Metal renderer (libGFXShared dlopens the bundle's on-disk main binary after IOGLBundleName
+-// publishes our accelerator entry): its device init (GLDDeviceRec::initWithDisplayMask) accepts a non-x86-vendor device only if
+-// supportsFamily: answers YES for MTLGPUFamilyApple7 (its first ask) or Apple5, else it asserts "Unknown GPU!!"
+-// (MTLReleaseAssertionFailure, line 405, process-fatal) in every CGL client (cgltest, Safari, IINA). It asks supportsFamily: exactly
+-// twice in the whole binary (0x3ef and 0x3ed), so this one caller class covers the entire bundle; the only Apple7-specific number its
+-// tables carry beyond what we answer is maxAnisotropy 64, clamped to the samplers' real 16 at newSamplerStateWithDescriptor below.
+-static bool gldRendererImage(const char *path) {
+- return strstr(path,"/AppleMetalOpenGLRenderer.bundle/")!=nullptr;
+-}
+-// UniXNU-piano (0022): the machine-learning clients that gate their GPU paths on the device's family, matched by framework directory:
+-// MPS (MPSCore's MPSDevice, MPSNDArray, MPSImage, MPSMatrix, MPSCNN), MPSGraph (CoreML's and MetalFX's graph runner; its bfloat16
+-// matmul and its newer ops are gated at MTLGPUFamilyApple5), CoreML with its Espresso executor, MetalFX (its upscaling networks are
+-// MPSGraph programs) and Vision (its requests ride Espresso). All of these are the system's own code, where 0016 leaves the device's
+-// answer standing: these images alone take the Apple4/Apple5 ladder answered below.
+-static bool mlImage(const char *path) {
+- static const char *const frameworks[]={
+-  "/MetalPerformanceShaders.framework/","/MetalPerformanceShadersGraph.framework/","/CoreML.framework/","/Espresso.framework/",
+-  "/espresso.framework/","/MetalFX.framework/","/Vision.framework/"};
+- for(const char *framework:frameworks)if(strstr(path,framework))return true;
+- return false;
+-}
+-// UniXNU-piano (0011): the images that hold ANGLE's Metal display or Dawn's Metal backend (the browsers' GL, WebGL and WebGPU), matched
+-// by exact library basename or framework directory: WebKit's ANGLE, a standalone ANGLE or Dawn, and the Chromium frameworks
+-// that link both in (Chrome, Chromium, Edge, Brave, Electron apps).
+-static bool browserGpuImage(const char *path) {
+- const char *slash=strrchr(path,'/');
+- if(!slash)return false;
+- static const char *const libraries[]={"libANGLE-shared.dylib","libGLESv2.dylib","libwebgpu_dawn.dylib"};
+- for(const char *library:libraries)if(strcmp(slash+1,library)==0)return true;
+- static const char *const frameworks[]={
+-  "/Google Chrome Framework.framework/","/Chromium Framework.framework/","/Microsoft Edge Framework.framework/",
+-  "/Brave Browser Framework.framework/","/Electron Framework.framework/"};
+- for(const char *framework:frameworks)if(strstr(path,framework))return true;
+- return false;
+-}
+-// The framework whose code is at a return address, looked up once per address: dladdr searches the image's symbol table, and
+-// QuartzCore's pixel-format queries ask supportsFamily: for every surface it makes (a masked corner, a backdrop, a blur's mips) and every
+-// IOSurface it checks -- the render server's display thread spent 15% of its running time in that search during page swipes.
+-static FamilyCaller familyCaller(void *address) {
++static BOOL familyForCaller(id self,SEL cmd,NSInteger family) {
++ if(gFamilyAnswer(self,cmd,family))return YES;
++ if(family!=MTLGPUFamilyApple4 && family!=MTLGPUFamilyApple5)return NO;
++ // AppleMetalOpenGLRenderer selects one of its existing format tables through
++ // this private loader path. Its Apple5 rendering path is covered by the GL host checks.
++ enum class FormatCaller {Other,GLD,Metal};
+  static std::mutex lock;
+- static std::unordered_map<void *,FamilyCaller> known;
+- {std::lock_guard<std::mutex> hold(lock);auto found=known.find(address);if(found!=known.end())return found->second;}
+- Dl_info caller;
+- FamilyCaller kind=FamilyCallerOther;
+- if(dladdr(address,&caller) && caller.dli_fname) {
+-  if(strstr(caller.dli_fname,"/RenderBox.framework/"))kind=FamilyCallerRenderBox;
+-  else if(strstr(caller.dli_fname,"/WebGPU.framework/"))kind=FamilyCallerWebGPU;
+-  else if(browserGpuImage(caller.dli_fname))kind=FamilyCallerBrowserGPU;
+-  else if(gldRendererImage(caller.dli_fname))kind=FamilyCallerGLD;
+-  else if(strstr(caller.dli_fname,"/System/Library/Frameworks/Metal.framework/"))kind=FamilyCallerMetal;
+-  else if(mlImage(caller.dli_fname))kind=FamilyCallerML;
+-  else if(appImage(caller))kind=FamilyCallerApp;
+- }
+- std::lock_guard<std::mutex> hold(lock);
+- if(known.size()<4096)known.emplace(address,kind);
+- return kind;
+-}
+-// WebKit's WebGPU (WebGPU.framework, in Safari's GPU process) makes an adapter only for a device in MTLGPUFamilyApple4 or later: Apple's
+-// feature set tables list no WebGPU limits for Apple1 to Apple3, so requestAdapter() answered null and every page saw no WebGPU. The rows
+-// Apple4 adds that this device refuses (gfxprobe families: imageblocks, tile shaders, raster order groups, post-depth coverage) are the
+-// Apple GPUs' tile-memory features, which WebGPU has no API for, so WebGPU alone is told Apple4 (the family its tables start at).
+-// UniXNU-piano (0011): ANGLE's Metal display exists on macOS only for a default device in MTLGPUFamilyMac2 (IsMetalRendererAvailable), so
+-// Chrome's GPU process failed "Initialization of all (1) EGL display types failed" on this device and lost GL, WebGL and WebGPU with it;
+-// WebKit's ANGLE has the same check. The Mac2 rows this device does not meet beyond the ones its Apple3 answer already waives are mesh
+-// shading, tessellation through indirect arguments, texture barriers, device notifications and some stencil resolves (droidvmFamilyBlockers:
+-// 2002 against 1003); ANGLE on arm64 and Dawn use none of them, and each feature they take from Mac2 is either asked apart (BC compression,
+-// sample counts, depth24Stencil8, raster order groups, argument-buffer and read-write-texture tiers) or within what the runtime builds
+-// (stencil resolve through Vulkan 1.2's subpass resolve, passes without attachments). So these images alone are told Mac2; every other
+-// caller (WindowServer, QuartzCore, RenderBox, games that would take mesh shading or tessellation from it) keeps the device's own answer.
+-static BOOL familyForCaller(id self,SEL _cmd,NSInteger family) {
+- if((family>=1003 && family<2000) || family==2001 || family==2002) {   // Apple3 and later, Mac1, Mac2
+-  const FamilyCaller kind=familyCaller(__builtin_return_address(0));
+-  // ANGLE built for macOS 12 queries Mac1 for its ES 3.0 gate. Give browser GPU callers the Mac2 answer.
+-  if(family==2001)return kind==FamilyCallerBrowserGPU ? YES : gFamilyAnswer(self,_cmd,family);
+-  // UniXNU-piano (0016): an app's own image is told Mac2 as well, as on every Mac (appImage above). The rows this device does not
+-  // meet in it are the ones 0011 lists (mesh shading, tessellation, texture barriers, device notifications, some stencil resolves);
+-  // an app that takes one of them gets that call's own refusal on the log instead of no GPU at all. The system's own code
+-  // (WindowServer, QuartzCore, RenderBox, Core Image, the system apps) keeps the device's answer: Core Animation chooses its
+-  // composition path by family, and that path is the one qualified on this device.
+-  if(family==2002) {
+-   if(kind==FamilyCallerBrowserGPU)return YES;
+-   if(kind==FamilyCallerApp && appMac2()) {
+-    static std::once_flag told;std::call_once(told,[](){NBNOTE(@"metal: family Mac2 answered for an app image (%s)",getprogname());});
+-    return YES;
+-   }
+-   return gFamilyAnswer(self,_cmd,family);
+-  }
+-  if(kind==FamilyCallerRenderBox)return NO;
+-  if(kind==FamilyCallerWebGPU && family==1004)return YES;   // MTLGPUFamilyApple4
+-  // GLD accepts Apple5 and uses its 16x anisotropy table. Metal's format queries must see
+-  // the same Apple4/5 ladder when GLD asks Metal to size textures for that device.
+-  if((kind==FamilyCallerGLD || kind==FamilyCallerMetal) &&
+-     (family==MTLGPUFamilyApple4 || family==MTLGPUFamilyApple5)) {
+-   if(kind==FamilyCallerGLD && family==MTLGPUFamilyApple5) {
+-    static std::once_flag told;
+-    std::call_once(told,[](){NBLOG(@"metal: family Apple5 answered for AppleMetalOpenGLRenderer");});
++ static std::unordered_map<void *,FormatCaller> callers;
++ void *address=__builtin_return_address(0);
++ FormatCaller kind=FormatCaller::Other;
++ {
++  std::lock_guard<std::mutex> hold(lock);
++  auto found=callers.find(address);
++  if(found!=callers.end())kind=found->second;
++  else {
++   Dl_info image={};
++   if(dladdr(address,&image) && image.dli_fname) {
++    if(strstr(image.dli_fname,"/AppleMetalOpenGLRenderer.bundle/"))kind=FormatCaller::GLD;
++    else if(strstr(image.dli_fname,"/System/Library/Frameworks/Metal.framework/"))kind=FormatCaller::Metal;
+    }
+-   return YES;
+-  }
+-  // UniXNU-piano (0022): the machine-learning clients (mlImage above) run on the families this device draws: Apple1-3 are already
+-  // the device's YES, Apple4 and Apple5 are told YES so the ladder below the claimed family holds - MPSGraph gates its bfloat16
+-  // matmul and its newer ops at Apple5, and CoreML's GPU executors, MetalFX's upscalers and Vision's requests ride MPS/MPSGraph.
+-  // This caller's Apple6+ and Mac2 keep the device's answers (the mesh and tile rows of those families are refused; an ML client
+-  // that takes one runs its CPU path), and every other caller - WindowServer, QuartzCore, RenderBox, the browsers, the GL
+-  // renderer, apps - is untouched. The once-per-process line names the answer on the log.
+-  if(kind==FamilyCallerML && (family==1004||family==1005)){
+-   if(family==1005){static std::once_flag told;std::call_once(told,[](){NBLOG(@"metal: family Apple5 answered for the machine-learning clients (%s)",getprogname());});}
+-   return YES;   // MTLGPUFamilyApple4 / MTLGPUFamilyApple5
++   if(callers.size()<4096)callers.emplace(address,kind);
+   }
+  }
+- return gFamilyAnswer(self,_cmd,family);
++ if(kind==FormatCaller::GLD && family==MTLGPUFamilyApple5) {
++  static std::once_flag told;
++  std::call_once(told,[](){NBLOG(@"metal: family Apple5 answered for AppleMetalOpenGLRenderer");});
++ }
++ return kind!=FormatCaller::Other;
+ }
+ // UniXNU-piano (0017): the processes extended-range 10-bit formats are withheld from: the render server (WindowServer here,
+ // backboardd on the line this file comes from), whose framebuffer choice is the reason for withholding them, and PosterBoard as

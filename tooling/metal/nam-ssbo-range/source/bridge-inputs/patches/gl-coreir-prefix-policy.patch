@@ -1,0 +1,191 @@
+--- a/crates/metal2vulkan-air/src/abi/tests.rs
++++ b/crates/metal2vulkan-air/src/abi/tests.rs
+@@ -2406,6 +2406,20 @@
+     assert_eq!(abi.limits.max_textures, Some(128));
+     assert_eq!(abi.limits.max_samplers, None);
+     assert_eq!(abi.producer, Some(DiagName::new("producer")));
++}
++
++#[test]
++fn gl_compiler_metadata_decodes() {
++    let abi = module_with(|b| {
++        let language = node(b, &[S("OpenGL GLSL"), I(1), I(0), I(0)]);
++        b.named_md("air.language_version", &[language]);
++        let option = node(b, &[S("air.compile.native_double_disable")]);
++        b.named_md("air.compile_options", &[option]);
++        let result = node(b, &[S("gld.plugin_return_data"), S("property list")]);
++        b.named_md("gld.plugin_info", &[result]);
++    })
++    .unwrap();
++    assert_eq!(abi.language, None);
+ }
+ 
+ #[test]
+--- a/crates/metal2vulkan-air/tests/api_surface.txt
++++ b/crates/metal2vulkan-air/tests/api_surface.txt
+@@ -336,6 +336,7 @@
+ intrinsics bind fn
+ intrinsics classify fn
+ intrinsics dropped_family use(llvm::dropped_family)
++intrinsics gl_prefix_enabled fn
+ intrinsics is_intrinsic_name fn
+ intrinsics undecoded_family fn
+ intrinsics undecoded_feature fn
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -60,7 +60,7 @@
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 1932;
++pub const SEMANTICS_VERSION: u32 = 1933;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
+--- a/crates/metal2vulkan-air/src/intrinsics/mod.rs
++++ b/crates/metal2vulkan-air/src/intrinsics/mod.rs
+@@ -57,8 +57,8 @@
+ pub use convert::{Convert, Fp8, NumKind, Pack, PackDir, PackFormat};
+ pub use intersect::{Instancing, Intersect, IntersectTags, ResultField, Role as IntersectRole};
+ pub use layout::Layout;
+-pub use llvm::{dropped_family, AgxSpace};
+ pub use llvm::{AgxOp, Dropped, LlvmFloatOp, LlvmIntOp, LlvmIntrinsic};
++pub use llvm::{AgxSpace, dropped_family};
+ pub use math::{Math, MathFn, Precision};
+ pub use matrix::{MatElem, SimdMatrix};
+ pub use mesh::Mesh;
+@@ -141,14 +141,23 @@
+     Mesh(Mesh),
+ }
+ 
++/// Process-wide GL declaration policy. Use the same value in persistent cache keys.
++pub fn gl_prefix_enabled() -> bool {
++    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ENABLED.get_or_init(|| {
++        std::env::var_os("NAM_GL_AIR_PREFIX").as_deref() != Some(std::ffi::OsStr::new("0"))
++    })
++}
++
+ impl AirIntrinsic {
+     /// Parse a full `air.*` or `gld_air.*` name. `None`: not in the decoded families. A name may
+     /// also be declared with another operand form ([`classify`] tries each against the declaration's
+     /// type); this is the first. Validation reads a texture call's operand roles from it.
+     pub fn parse(name: &str) -> Option<AirIntrinsic> {
+-        let rest = name
+-            .strip_prefix("air.")
+-            .or_else(|| name.strip_prefix("gld_air."))?;
++        let rest = name.strip_prefix("air.").or_else(|| {
++            name.strip_prefix("gld_air.")
++                .filter(|_| gl_prefix_enabled())
++        })?;
+         if let Some(r) = rest.strip_prefix("convert.") {
+             return Convert::parse(r).map(AirIntrinsic::Convert);
+         }
+@@ -399,7 +408,7 @@
+ /// or is a Metal runtime routine the math family models (`frexp`, `ilogb`).
+ pub fn is_intrinsic_name(name: &[u8]) -> bool {
+     name.starts_with(b"air.")
+-        || name.starts_with(b"gld_air.")
++        || (name.starts_with(b"gld_air.") && gl_prefix_enabled())
+         || name.starts_with(b"llvm.")
+         || routine(name).is_some()
+ }
+--- a/crates/metal2vulkan-air/src/abi/module.rs
++++ b/crates/metal2vulkan-air/src/abi/module.rs
+@@ -1,7 +1,7 @@
+ //! Module-level named metadata and entry-point nodes.
+ 
+ use super::args::Cx;
+-use super::md::{abi_error, diag, kept_bytes, kept_diag, node_ops, tok, Ops, Site, Tok};
++use super::md::{Ops, Site, Tok, abi_error, diag, kept_bytes, kept_diag, node_ops, tok};
+ use super::sampler::decode_global;
+ use super::structs::Structs;
+ use super::{
+@@ -32,6 +32,7 @@
+     FunctionGroups,
+     Visible,
+     CoreImage,
++    GlPluginInfo,
+     Signature,
+     SourceFileName,
+     ModuleFlags,
+@@ -60,6 +61,7 @@
+     ("air.source_file_name", Named::SourceFileName),
+     ("llvm.module.flags", Named::ModuleFlags),
+     ("llvm.ident", Named::Ident),
++    ("gld.plugin_info", Named::GlPluginInfo),
+ ];
+ 
+ /// Apple's named list of a module's program-scope buffer bindings (MSL 3.2): each entry
+@@ -127,14 +129,19 @@
+             Named::Version => abi.air_version = Some(version(m, single(ops, &site)?, &site)?),
+             Named::LanguageVersion => {
+                 let mut n = Ops::node(m, single(ops, &site)?, site.clone())?;
+-                if n.string(Some("air.language_version"))? != b"Metal" {
++                let language = n.string(Some("air.language_version"))?;
++                if !matches!(language, b"Metal" | b"OpenGL GLSL") {
+                     return Err(site.err(AbiError::BadValue, Some("air.language_version")));
+                 }
+-                abi.language = Some(LanguageVersion(Version {
++                let version = LanguageVersion(Version {
+                     major: n.u32(None)?,
+                     minor: n.u32(None)?,
+                     patch: n.u32(None)?,
+-                }));
++                });
++                // This field describes the Metal source language, absent on a GLSL module.
++                if language == b"Metal" {
++                    abi.language = Some(version);
++                }
+                 n.finish()?;
+             }
+             Named::CompileOptions => abi.compile = compile_options(m, ops, &site, cx.meter)?,
+@@ -164,6 +171,18 @@
+                     }
+                 }
+             }
++            Named::GlPluginInfo => {
++                // The renderer consumes this property list separately from the shader.
++                for &id in ops {
++                    cx.meter.tick(1)?;
++                    let mut n = Ops::node(m, id, site.clone())?;
++                    if n.string(None)? != b"gld.plugin_return_data" {
++                        return Err(site.err(AbiError::UnknownKey, Some("gld.plugin_info")));
++                    }
++                    n.string(None)?;
++                    n.finish()?;
++                }
++            }
+             Named::SourceFileName => {
+                 for &id in ops {
+                     cx.meter.tick(1)?;
+@@ -296,6 +315,8 @@
+             b"air.compile.fast_math_disable" => (&mut c.fast_math, false),
+             b"air.compile.framebuffer_fetch_enable" => (&mut c.framebuffer_fetch, true),
+             b"air.compile.framebuffer_fetch_disable" => (&mut c.framebuffer_fetch, false),
++            // The GL producer has already lowered non-native doubles in the module.
++            b"air.compile.native_double_disable" => continue,
+             b"air.compile.denorms_disable" if !c.denorms_disable => {
+                 c.denorms_disable = true;
+                 continue;
+@@ -650,7 +671,7 @@
+             return Err(abi_error(
+                 AbiError::UnknownStageAttribute(diag(key)),
+                 site.at(None),
+-            ))
++            ));
+         }
+         (_, None, _) => return Err(site.err(AbiError::UnknownKey, None)),
+     }
+--- a/crates/metal2vulkan/src/pipeline/compile/key.rs
++++ b/crates/metal2vulkan/src/pipeline/compile/key.rs
+@@ -62,6 +62,9 @@
+         h.update(domain);
+         h.update([0]);
+         h.update(SEMANTICS_VERSION.to_le_bytes());
++        if !metal2vulkan_air::intrinsics::gl_prefix_enabled() {
++            h.update(b"GL AIR prefix disabled\0");
++        }
+         KeyHasher(h)
+     }
+ 

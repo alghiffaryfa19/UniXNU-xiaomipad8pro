@@ -1,14 +1,18 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (c) 2026 Leo Zhang.
 // Offline stress for the mono tap, the route-4 stereo capture feeding it, and HAL lifecycle/format changes.
-// Build: clang -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -I../third_party/rnnoise/include -Dmalloc=stress_malloc -Dcalloc=stress_calloc -Dfree=stress_free -Drnnoise_process_frame=stress_real_frame -c ../third_party/rnnoise/src/denoise.c -o "${TMPDIR:-/tmp}/micns_stress_host.$$.o" && trap 'rm -f "${TMPDIR:-/tmp}/micns_stress_host.$$.o"' EXIT && clang -std=c11 -O1 -Wall -Wextra -Werror -Wno-null-dereference -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -DPIANO_MICNS_TEST_TAP -I.. -I../../PianoAudio -I../third_party/rnnoise/include micns_stress_host.c ../PianoMicNS.c ../MicNsCore.c ../third_party/rnnoise/src/{rnn,rnn_data,pitch,kiss_fft,celt_lpc}.c ../../PianoAudio/{AudioSpkProt,AudioSession,AudioAmps,Fs19xx,AudioSha256,AudioSequence,PianoAudioReach,PianoGpr,AudioSafety,AudioDspLink}.c "${TMPDIR:-/tmp}/micns_stress_host.$$.o" -framework CoreAudio -framework CoreFoundation -framework IOKit -lm -o /tmp/micns_stress_host && /tmp/micns_stress_host
+// Build: clang -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -I../third_party/rnnoise/include -Dmalloc=stress_malloc -Dcalloc=stress_calloc -Dfree=stress_free -Drnnoise_process_frame=stress_real_frame -c ../third_party/rnnoise/src/denoise.c -o "${TMPDIR:-/tmp}/micns_stress_host.$$.o" && trap 'rm -f "${TMPDIR:-/tmp}/micns_stress_host.$$.o"' EXIT && clang -std=c11 -O1 -Wall -Wextra -Werror -Wno-null-dereference -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -DPIANO_MICNS_TEST_TAP -I.. -I../../PianoAudio -I../third_party/rnnoise/include micns_stress_host.c ../PianoMicNS.c ../MicNsCore.c ../third_party/rnnoise/src/{rnn,rnn_data,pitch,kiss_fft,celt_lpc}.c ../../PianoAudio/{AudioSpkProt,AudioMicNs,AudioSession,AudioAmps,Fs19xx,AudioSha256,AudioSequence,PianoAudioReach,PianoGpr,AudioSafety,AudioDspLink}.c "${TMPDIR:-/tmp}/micns_stress_host.$$.o" -framework CoreAudio -framework CoreFoundation -framework IOKit -lm -o /tmp/micns_stress_host && /tmp/micns_stress_host
 #include <CoreAudio/AudioServerPlugIn.h>
 #include <float.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+/* MicNsCore.h's core and AudioMicNs.h's model (pulled in by AudioLive.c below) are two different types sharing the name
+ * MicNs; alias the core's so the TU can carry both. */
+#define MicNs PianoMicNsCore
 #include "MicNsCore.h"
+#undef MicNs
 #include "rnnoise.h"
 // Like PianoAudio's mic_fifo_host, drive the actual DSP READ return boundary with synthetic PCM.
 #include "../../PianoAudio/AudioLive.c"
@@ -28,7 +32,7 @@ typedef struct {
 } TapMemory;
 _Static_assert(sizeof(TapMemory) == PIANO_TAP_BYTES, "tap layout");
 static TapMemory devices[2];
-static MicNs core;
+static PianoMicNsCore core;
 static float output[4096 + 2], saved[4096];
 static float *const pcm = output + 1;
 static const float sentinel = 2.0f;

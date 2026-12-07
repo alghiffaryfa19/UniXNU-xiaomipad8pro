@@ -1,0 +1,207 @@
+Compile Metal dynamic libraries and bind pipeline dependencies over the bridge.
+--- a/frontend.mm
++++ b/frontend.mm
+@@ -54,6 +54,10 @@
+ extern "C" bool nmb_buffer_is_aliasable(const NmbBuffer *);
+ extern "C" bool nmb_texture_make_aliasable(const NmbTexture *);
+ extern "C" bool nmb_texture_is_aliasable(const NmbTexture *);
++
++extern "C" const uint8_t *nmb_dynamic_library_air(const NmbDynamicLibrary *,size_t *);
++extern "C" bool nmb_dynamic_library_serialize(const NmbDynamicLibrary *,const char *);
++extern "C" bool nmb_library_set_dependencies(NmbLibrary *,NmbDynamicLibrary *const *,uint64_t);
+ 
+ extern "C" void sys_dcache_flush(void *start, size_t length);
+ 
+@@ -1148,13 +1152,15 @@
+  if(!message)shaderCacheWrite(cached,metallib,warned);
+  return message?nil:metallib;
+ }
+-// Metal source, request 13: two little-endian u64 lengths, the source NUL-padded to a multiple of 4 bytes and the arguments
+-// NUL-terminated.
++// Metal compiler request 13: four little-endian u32 fields for source bytes, library
++// bytes, argument bytes and flags. Source is NUL-terminated and padded to four bytes.
++// Each dependency's AIR metallib is preceded by its u32 size. The arguments end in NUL.
+ // DEBUG: NATIVE_METAL_DUMP_TESS=1 writes to standard error every Metal source with a patch function, and every tessellation
+ // pipeline's tessellation state and vertex inputs (what an app's tessellation asks of the bridge).
+ static const bool gDumpTessellation=getenv("NATIVE_METAL_DUMP_TESS")!=nullptr;
+ static void dumpText(NSString *text) {NSData *bytes=[text dataUsingEncoding:NSUTF8StringEncoding];(void)!write(2,bytes.bytes,bytes.length);}
+-static NSData *compileMetalSource(NSString *source,NSString *arguments,NSString **warnings,NSString **failure) {
++static NSData *compileMetalSource(NSString *source,NSString *arguments,bool dynamic,
++                                  const std::vector<NmbDynamicLibrary *> &libraries,NSString **warnings,NSString **failure) {
+  if(gDumpTessellation && [source containsString:@"[[patch"])
+   dumpText([NSString stringWithFormat:@"\n=== native-metal tessellation source (options %@) ===\n%@\n=== end ===\n",arguments,source]);
+  NSData *text=[source dataUsingEncoding:NSUTF8StringEncoding];
+@@ -1169,11 +1175,33 @@
+    if(![token hasPrefix:@"-fmodules-cache-path="])[kept addObject:token];
+   sent=[kept componentsJoinedByString:@" "];
+  }
+- const char *options=sent.UTF8String;
+- const uint64_t sourceBytes=(text.length+1+3)&~uint64_t(3),optionBytes=strlen(options)+1;
+- std::vector<uint8_t> request(16+sourceBytes+optionBytes,0);
+- memcpy(request.data(),&sourceBytes,8);memcpy(request.data()+8,&optionBytes,8);
+- memcpy(request.data()+16,text.bytes,text.length);memcpy(request.data()+16+sourceBytes,options,optionBytes);
++ NSData *optionText=[sent dataUsingEncoding:NSUTF8StringEncoding];
++ if(!text || !optionText || text.length>UINT32_MAX-4 || optionText.length>UINT32_MAX-1) {
++  *failure=@"source or compiler arguments exceed the request format";return nil;
++ }
++ struct Dependency {const uint8_t *bytes;uint32_t size;};
++ std::vector<Dependency> dependencies;
++ uint64_t libraryBytes=0;
++ for(NmbDynamicLibrary *library:libraries) {
++  size_t size=0;const uint8_t *bytes=nmb_dynamic_library_air(library,&size);
++  if(!bytes){*failure=@(nmb_last_error());return nil;}
++  if(size>UINT32_MAX || (libraryBytes+=sizeof(uint32_t)+size)>UINT32_MAX) {
++   *failure=@"dynamic libraries exceed the compiler request format";return nil;
++  }
++  dependencies.push_back({bytes,(uint32_t)size});
++ }
++ const uint32_t sourceBytes=(uint32_t)((text.length+4)&~NSUInteger(3));
++ const uint32_t optionBytes=(uint32_t)(optionText.length+1);
++ const uint32_t header[]={sourceBytes,(uint32_t)libraryBytes,optionBytes,dynamic?4u:0u};
++ std::vector<uint8_t> request(sizeof header+sourceBytes+libraryBytes+optionBytes,0);
++ memcpy(request.data(),header,sizeof header);
++ if(text.length)memcpy(request.data()+sizeof header,text.bytes,text.length);
++ uint8_t *cursor=request.data()+sizeof header+sourceBytes;
++ for(const Dependency &library:dependencies) {
++  memcpy(cursor,&library.size,sizeof library.size);cursor+=sizeof library.size;
++  memcpy(cursor,library.bytes,library.size);cursor+=library.size;
++ }
++ if(optionText.length)memcpy(cursor,optionText.bytes,optionText.length);
+  return codeGenRequest(13,request,warnings,failure);
+ }
+ // The front end's arguments for a set of compile options, as Metal passes them: the language version, fast math (Metal's default),
+@@ -1191,6 +1219,9 @@
+  [arguments addObject:[NSString stringWithFormat:major>=3?@"-std=metal%u.%u":@"-std=ios-metal%u.%u",major,minor]];
+  const BOOL fast=options?((BOOL (*)(id,SEL))objc_msgSend)(options,sel_registerName("fastMathEnabled")):YES;
+  [arguments addObject:fast?@"-ffast-math":@"-fno-fast-math"];
++ if(options.libraryType==MTLLibraryTypeDynamic) {
++  [arguments addObjectsFromArray:@[@"-Wl,-create-shared-library",@"-Wl,-install_name",compileArgument([@"-Wl," stringByAppendingString:options.installName])]];
++ }
+  if(options.preserveInvariance)[arguments addObject:@"-fpreserve-invariance"];
+  if(options.optimizationLevel==MTLLibraryOptimizationLevelSize)[arguments addObject:@"-Os"];
+  [options.preprocessorMacros enumerateKeysAndObjectsUsingBlock:^(NSString *name,NSObject *value,BOOL *) {
+@@ -2161,7 +2192,12 @@
+  const size_t n=nmb_dynamic_library_install_name(_handle,nullptr,0);std::string name(n+1,'\0');
+  nmb_dynamic_library_install_name(_handle,name.data(),name.size());name.resize(n);return @(name.c_str());
+ }
+-- (BOOL)serializeToURL:(NSURL *)url error:(NSError **)error {if(error)*error=nbError(@"serializing a dynamic library is not implemented");return NO;}
++- (BOOL)serializeToURL:(NSURL *)url error:(NSError **)error {
++ if(!url.isFileURL){if(error)*error=nbError(@"a file URL is required");return NO;}
++ const bool ok=nmb_dynamic_library_serialize(_handle,url.fileSystemRepresentation);
++ if(error)*error=ok?nil:nbError(lastError());
++ return ok;
++}
+ @end
+ // ---- function reflection (UniXNU-piano tooling/metal/turnip-a830/frontend 0010, 2026-11-22, MIT as the file) ----
+ // _MTLFunction's returnType and arguments for a visible (stitchable) function: Core Image's modern CIKL path reflects every kernel of a
+@@ -5153,7 +5189,7 @@
+ struct NBRenderDescriptor : NmbRenderPipelineDescriptor {std::vector<NmbFunction *> linked[4];std::vector<NmbDynamicLibrary *> preloaded[2];};
+ // A stage's preloaded dynamic libraries as handles; false for one of another device.
+ static bool preloadedHandles(NSArray<id<MTLDynamicLibrary>> *libraries,std::vector<NmbDynamicLibrary *> &out) {
+- for(id<MTLDynamicLibrary> l in libraries){if(![(id)l isKindOfClass:[NBDynamicLibrary class]] || ![(NBDynamicLibrary *)l handle])return false;out.push_back([(NBDynamicLibrary *)l handle]);}
++ for(id<MTLDynamicLibrary> l in libraries){if(![(id)l isKindOfClass:[NBDynamicLibrary class]] || ![(NBDynamicLibrary *)l handle])return false;auto handle=[(NBDynamicLibrary *)l handle];if(std::find(out.begin(),out.end(),handle)==out.end())out.push_back(handle);}
+  return true;
+ }
+ static bool linkedHandles(NSArray<id<MTLFunction>> *functions,std::vector<NmbFunction *> &out);
+@@ -5650,7 +5686,7 @@
+ }
+ // The handles `p` points at live in `linked` and `privateLinked`, which outlive its use.
+ static bool computeDescriptor(MTLComputePipelineDescriptor *d,NmbComputePipelineDescriptor *p,std::vector<NmbFunction *> &linkedStore,
+-                              std::vector<NmbFunction *> &privateStore,NSError **error,std::vector<NmbDynamicLibrary *> *preloadedStore=nullptr) {
++                              std::vector<NmbFunction *> &privateStore,std::vector<NmbDynamicLibrary *> &preloadedStore,NSError **error) {
+  if(!d || ![(id)d.computeFunction isKindOfClass:[NBFunction class]] || ![(NBFunction *)d.computeFunction handle]){if(error)*error=nbError(@"foreign compute function");return false;}
+  // Metal may materialize empty stage/linked descriptors on access. Preserve the
+  // default meaning while refusing state this frontend cannot yet represent.
+@@ -5663,13 +5699,13 @@
+  }
+  if(!empty){if(error)*error=nbError(@"compute stage inputs are not implemented");return false;}
+  MTLLinkedFunctions *linked=d.linkedFunctions;
+- if(linked.binaryFunctions.count || linked.groups.count || (d.preloadedLibraries.count && !preloadedStore) || d.insertLibraries.count) {
+-  if(error)*error=nbError(@"compute binary/grouped linked functions and dynamic libraries are not implemented");return false;
+- }
+- if(preloadedStore) {
+-  if(!preloadedHandles(d.preloadedLibraries,*preloadedStore)){if(error)*error=nbError(@"foreign preloaded library");return false;}
+-  p->preloaded=preloadedStore->data();p->preloaded_count=preloadedStore->size();
++ if(linked.binaryFunctions.count || linked.groups.count) {
++  if(error)*error=nbError(@"compute binary/grouped linked functions are not implemented");return false;
+  }
++ if(!preloadedHandles(d.preloadedLibraries,preloadedStore) || !preloadedHandles(d.insertLibraries,preloadedStore)) {
++  if(error)*error=nbError(@"foreign preloaded library");return false;
++ }
++ p->preloaded=preloadedStore.data();p->preloaded_count=preloadedStore.size();
+  if(!linkedHandles(linked.functions,linkedStore) || !linkedHandles(linked.privateFunctions,privateStore)) {
+   if(error)*error=nbError(@"foreign linked function");return false;
+  }
+@@ -5697,7 +5733,8 @@
+ }
+ - (BOOL)addComputePipelineFunctionsWithDescriptor:(MTLComputePipelineDescriptor *)d error:(NSError **)error {
+  NmbComputePipelineDescriptor p={};std::vector<NmbFunction *> linked,privateLinked;
+- if(!computeDescriptor(d,&p,linked,privateLinked,error))return NO;
++ std::vector<NmbDynamicLibrary *> preloaded;
++ if(!computeDescriptor(d,&p,linked,privateLinked,preloaded,error))return NO;
+  if(!nmb_binary_archive_add_compute_descriptor(_handle,&p))return failWith<BOOL>(error,@"archive compute pipeline",NO);
+  if(error)*error=nil;return YES;
+ }
+@@ -6383,13 +6420,18 @@
+ - (id<MTLLibrary>)newDefaultLibrary {return [(id<MTLDevice>)self newDefaultLibraryWithBundle:[NSBundle mainBundle] error:nil];}
+ - (id<MTLLibrary>)newLibraryWithSource:(NSString *)source options:(MTLCompileOptions *)options error:(NSError **)error {
+  if(!source){if(error)*error=nbError(@"no source");return nil;}
+- if(options && options.libraryType==MTLLibraryTypeDynamic) {
+-  if(error)*error=[NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorUnsupported
+-                                  userInfo:@{NSLocalizedDescriptionKey:@"dynamic libraries are not supported"}];
++ const bool dynamic=options.libraryType==MTLLibraryTypeDynamic;
++ if(dynamic && !options.installName.length) {
++  if(error)*error=[NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorCompileFailure
++                                  userInfo:@{NSLocalizedDescriptionKey:@"a dynamic library requires an install name"}];
+   return nil;
+  }
++ // Keep the Objective-C objects alive while their AIR bytes and bridge handles are borrowed.
++ __attribute__((objc_precise_lifetime)) NSArray *dependencies=options.libraries;
++ std::vector<NmbDynamicLibrary *> handles;
++ if(!preloadedHandles(dependencies,handles)){if(error)*error=nbError(@"foreign compile-options library");return nil;}
+  NSString *warnings=nil,*failure=nil;
+- NSData *metallib=compileMetalSource(source,compileArguments(options),&warnings,&failure);
++ NSData *metallib=compileMetalSource(source,compileArguments(options),dynamic,handles,&warnings,&failure);
+  if(!metallib) {
+   NBLOG(@"native-metal: newLibraryWithSource: %@ | compiler %s",[failure substringToIndex:MIN(failure.length,(NSUInteger)300)],gCompilerLoaded);
+   if(error)*error=[NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorCompileFailure userInfo:@{NSLocalizedDescriptionKey:failure}];
+@@ -6397,6 +6439,9 @@
+  }
+  dispatch_data_t data=dispatch_data_create(metallib.bytes,metallib.length,nullptr,^{(void)metallib;});
+  id<MTLLibrary> library=[(id<MTLDevice>)self newLibraryWithData:data error:error];
++ if(library && !handles.empty() && !nmb_library_set_dependencies([(NBLibrary *)library handle],handles.data(),handles.size())) {
++  if(error)*error=nbError(lastError());return nil;
++ }
+  // A library compiled with warnings comes back without an error, its warnings in the log. The front end here runs in the metal
+  // driver's mode, which warns about more than Metal's own compile does (-Wunused-variable among them), and a client may take any
+  // error as a failure: WebKit's WebGPU refused every pipeline whose generated MSL left a parameter unused ("Failed to compile the
+@@ -6503,16 +6548,16 @@
+                                                        reflection:(MTLAutoreleasedComputePipelineReflection *)reflection error:(NSError **)error {
+  if(reflection)*reflection=nil;
+  NmbComputePipelineDescriptor p={};std::vector<NmbFunction *> linked,privateLinked;std::vector<NmbDynamicLibrary *> preloaded;
+- if(!computeDescriptor(d,&p,linked,privateLinked,error,&preloaded)){computeRefused(d.computeFunction,error && *error?(*error).localizedDescription:@"descriptor");return nil;}
++ if(!computeDescriptor(d,&p,linked,privateLinked,preloaded,error)){computeRefused(d.computeFunction,error && *error?(*error).localizedDescription:@"descriptor");return nil;}
+  std::vector<NmbBinaryArchive *> archives;
+  if(!pipelineArchives(d.binaryArchives,archives,error))return nil;
+  const NmbPipelineOptions creation={(uint64_t)options,archives.data(),archives.size()};
+  const uint64_t pipelineBegan=nowUs();
+  NmbComputePipeline *handle=nmb_compute_pipeline_new_with_descriptor(gDevice,&p,&creation);
+  // Metal builds a kernel that reads a constant nobody set; the runtime refuses it: once more with those constants zero.
+- if(!handle) {
+-  NBFunction *rebuilt=zeroRestFunction((NBFunction *)d.computeFunction);
+-  if(rebuilt){p.function=rebuilt.handle;handle=nmb_compute_pipeline_new_with_descriptor(gDevice,&p,&creation);}
++ __attribute__((objc_precise_lifetime)) NBFunction *rebuilt=nil;
++ if(!handle && (rebuilt=zeroRestFunction((NBFunction *)d.computeFunction))) {
++  p.function=rebuilt.handle;handle=nmb_compute_pipeline_new_with_descriptor(gDevice,&p,&creation);
+  }
+  gTimePipeline.add(pipelineBegan);
+  if(!handle) {
+@@ -6572,7 +6617,7 @@
+  if(!handle) {
+   // The tail of the text (what a client's problem row keeps) names the fragment function, the linked functions given and the compiler's
+   // state: a missing linked function there is RenderBox's stitched custom_blend, which needs the compiler.
+-  // linked: the fragment stage's linked functions, public+private; preloaded: its dynamic libraries, which this file does not pass on.
++  // Include the fragment stage's linked functions and preloaded dynamic libraries in refusals.
+   // ... and the linked functions' names: a symbol the runtime asks for that none of them is named (RenderBox's custom_blend, given
+   // as one private function) says which name the caller's function has instead.
+   NSMutableArray<NSString *> *names=[NSMutableArray array];

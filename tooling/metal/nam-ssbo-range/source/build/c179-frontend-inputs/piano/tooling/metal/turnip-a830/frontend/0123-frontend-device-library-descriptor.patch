@@ -1,0 +1,55 @@
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -8419,6 +8419,33 @@
+   if(handler)handler(library,error);
+  });
+ }
++// Core Image sends these library requests directly to the device.
++- (id<MTLLibrary>)newLibraryWithDescriptor:(id)descriptor error:(NSError **)error {
++ NSError *failure=nil;
++ id<MTLLibrary> library=nil;
++ if([descriptor isKindOfClass:[MTLStitchedLibraryDescriptor class]]) {
++  library=[(id<MTLDevice>)self newLibraryWithStitchedDescriptor:descriptor error:&failure];
++ } else if([descriptor isKindOfClass:[MTL4LibraryDescriptor class]]) {
++  MTL4LibraryDescriptor *source=descriptor;
++  library=[(id<MTLDevice>)self newLibraryWithSource:source.source options:source.options error:&failure];
++  if(library && source.name)library.label=source.name;
++ } else {
++  failure=nbError(@"expected a Metal source or stitched library descriptor");
++ }
++ if(error)*error=library?nil:(failure?:nbError(@"device library descriptor compilation failed"));
++ return library;
++}
++- (id<MTLLibrary>)newLibraryWithDescriptor:(id)descriptor destinationBinaryArchive:(id<MTLBinaryArchive>)archive error:(NSError **)error {
++ (void)archive;return [self newLibraryWithDescriptor:descriptor error:error];
++}
++- (void)newLibraryWithDescriptor:(id)descriptor completionHandler:(MTLNewLibraryCompletionHandler)handler {
++ id copy=[descriptor conformsToProtocol:@protocol(NSCopying)]?[descriptor copy]:nil;
++ dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
++  NSError *error=nil;
++  id<MTLLibrary> library=[self newLibraryWithDescriptor:copy error:&error];
++  if(handler)handler(library,error);
++ });
++}
+ // Function stitching (Core Image makes its kernels so: a DAG of ci_stdlib_stitchable's functions with builtin and buffer nodes) is the
+ // front end's request 14, as Metal's own MTLLibraryBuilder writes it: u32 fourcc tags, 'dag ' and the graphs' DAG text NUL-terminated,
+ // 'numf' and the u32 count of functions, then for each function 'bitc', the u32 size and its wrapped bitcode. The reply is a metallib
+@@ -8956,7 +8983,17 @@
+  if(!base)base=[NSObject class];
+  Class cls=objc_allocateClassPair(base,"NativeBridgeMetalDevice",0);if(!cls)return nil;
+  unsigned count=0;Method *methods=class_copyMethodList([NBDeviceMethods class],&count);
+- for(unsigned i=0;i<count;i++)class_addMethod(cls,method_getName(methods[i]),method_getImplementation(methods[i]),method_getTypeEncoding(methods[i]));
++ // Leave final14's normal missing-method handling in place when the A/B switch is off.
++ const char *setting=getenv("NAM_DEVICE_LIBRARY_DESCRIPTOR");
++ id preference=setting?@(setting):[[NSUserDefaults standardUserDefaults] objectForKey:@"NAM_DEVICE_LIBRARY_DESCRIPTOR"];
++ const bool libraryDescriptors=!preference || [preference boolValue];
++ for(unsigned i=0;i<count;i++) {
++  SEL selector=method_getName(methods[i]);
++  if(!libraryDescriptors && (selector==@selector(newLibraryWithDescriptor:error:) ||
++     selector==@selector(newLibraryWithDescriptor:destinationBinaryArchive:error:) ||
++     selector==@selector(newLibraryWithDescriptor:completionHandler:)))continue;
++  class_addMethod(cls,selector,method_getImplementation(methods[i]),method_getTypeEncoding(methods[i]));
++ }
+  free(methods);
+  native_bridge_metal_install_device_icb(cls);
+  installAnswers(cls);class_addProtocol(cls,@protocol(MTLDevice));

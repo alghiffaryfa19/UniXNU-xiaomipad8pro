@@ -1,0 +1,205 @@
+--- a/crates/metal2vulkan-air/src/bitcode/constants.rs
++++ b/crates/metal2vulkan-air/src/bitcode/constants.rs
+@@ -107,9 +107,6 @@
+         }
+         let (bc, ty) = cur.ok_or_else(|| s.malformed(B, code))?;
+         let entry = match code {
+-            CST_INLINEASM if !inline_asm_enabled() => {
+-                return Err(s.unsupported(Feature::Constant { code }));
+-            }
+             CST_INLINEASM if blob.is_some() => return Err(s.malformed(B, code)),
+             CST_INLINEASM => inline_asm(s, bc_types, types, ty, m)?,
+             _ => record(s, cx.consts, bc_types, types, code, ty, m)?,
+@@ -275,18 +272,6 @@
+         c if CST_UNSUPPORTED.contains(&c) => Err(s.unsupported(Feature::Constant { code })),
+         _ => Err(s.err(BitcodeError::UnknownRecord { block: B, code })),
+     }
+-}
+-
+-/// The bridge can disable record 30 before its first device open. The unit-test harness
+-/// exercises the same reader branch in separate processes.
+-pub(super) fn inline_asm_enabled() -> bool {
+-    *super::AIR_INLINE_ASM.get_or_init(|| {
+-        #[cfg(test)]
+-        if std::env::var_os("NAM_AIR_INLINE_ASM").is_some_and(|v| v == "0") {
+-            return false;
+-        }
+-        true
+-    })
+ }
+ 
+ /// LLVM record 30 stores `[fnty, flags, asmlen, asm..., conslen, cons...]`.
+--- a/crates/metal2vulkan-air/src/bitcode/mod.rs
++++ b/crates/metal2vulkan-air/src/bitcode/mod.rs
+@@ -50,10 +50,6 @@
+ use crate::budget::Meter;
+ use crate::error::Error;
+ use crate::ir::{ConstId, FuncId, ModuleParts, SyncScope};
+-
+-/// Process-wide permission to decode AIR record 30. The NAM bridge sets it before opening
+-/// its device. Standalone decoders default to true.
+-pub static AIR_INLINE_ASM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+ 
+ /// One module-level value (global, function, or module constant) in bitcode value-id order.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+--- a/crates/metal2vulkan-air/src/bitcode/tests.rs
++++ b/crates/metal2vulkan-air/src/bitcode/tests.rs
+@@ -1066,13 +1066,6 @@
+         (1, vec![7]),
+         (30, [vec![6, 0b1111], text].concat()),
+     ]);
+-    if !super::constants::inline_asm_enabled() {
+-        assert_eq!(
+-            unsupported_feature(&result.unwrap_err()),
+-            Some(&Feature::Constant { code: 30 })
+-        );
+-        return;
+-    }
+     let tables = result.unwrap();
+     let constant = |i| tables.parts.consts.get(tables.value(i).unwrap()).unwrap();
+     let asm = |i| match &constant(i).value {
+@@ -1110,24 +1103,14 @@
+         vec![(1, vec![0]), (30, vec![6, 1, 0, 0])],
+     ] {
+         let e = asm_constants(&records).unwrap_err();
+-        if super::constants::inline_asm_enabled() {
+-            assert_eq!(
+-                bitcode_kind(&e),
+-                Some(&BitcodeError::MalformedRecord {
+-                    block: codes::CONSTANTS_BLOCK,
+-                    code: 30
+-                }),
+-                "{records:?}: {e:?}"
+-            );
+-        } else {
+-            assert_eq!(
+-                unsupported_feature(&e),
+-                Some(&Feature::Constant { code: 30 })
+-            );
+-        }
+-    }
+-    if !super::constants::inline_asm_enabled() {
+-        return;
++        assert_eq!(
++            bitcode_kind(&e),
++            Some(&BitcodeError::MalformedRecord {
++                block: codes::CONSTANTS_BLOCK,
++                code: 30
++            }),
++            "{records:?}: {e:?}"
++        );
+     }
+     // A struct `{ ptr }` (type 9) holding an inline assembly expression.
+     let mut types = good_types();
+--- a/crates/metal2vulkan-air/tests/api_surface.txt
++++ b/crates/metal2vulkan-air/tests/api_surface.txt
+@@ -73,7 +73,6 @@
+ abi VisibleTarget enum(E)
+ abi data_type_is use(check::data_type_is)
+ abi decode fn
+-bitcode AIR_INLINE_ASM static
+ bitcode AttrList use(attrs::AttrList)
+ bitcode BitcodeTypes use(types::BitcodeTypes)
+ bitcode DecodeOptions use(decoded::DecodeOptions)
+--- a/crates/metal2vulkan/tests/api_surface.rs
++++ b/crates/metal2vulkan/tests/api_surface.rs
+@@ -225,7 +225,6 @@
+         enum ContainmentPolicy N;
+         struct DevicePolicy N;
+         struct ShaderPerf N;
+-        static AIR_INLINE_ASM;
+         static ARRAY_BUFFER_ELEMENT_LAYOUT;
+         enum HeapCompressionPolicy N;
+         enum CompletionPolicy N;
+--- a/crates/metal2vulkan/tests/api_signatures.tsv
++++ b/crates/metal2vulkan/tests/api_signatures.tsv
+@@ -9116,12 +9116,8 @@
+ method	metal2vulkan::vk::NumericFormat::numeric_type	pub const fn numeric_type(self) -> NumericType
+ method	metal2vulkan::vk::SamplerDesc::ycbcr	pub fn ycbcr(ycbcr: crate::bind::YCbCrPlanesSampler) -> SamplerDesc
+ static	metal2vulkan-air::abi::ARRAY_BUFFER_ELEMENT_LAYOUT	pub static ARRAY_BUFFER_ELEMENT_LAYOUT: std::sync::OnceLock<bool>
+-static	metal2vulkan-air::bitcode::AIR_INLINE_ASM	pub static AIR_INLINE_ASM: std::sync::OnceLock<bool>
+-static	metal2vulkan::device::AIR_INLINE_ASM	pub static AIR_INLINE_ASM: std::sync::OnceLock<bool>
+ static	metal2vulkan::device::ARRAY_BUFFER_ELEMENT_LAYOUT	pub static ARRAY_BUFFER_ELEMENT_LAYOUT: std::sync::OnceLock<bool>
+ static-value	metal2vulkan-air::abi::ARRAY_BUFFER_ELEMENT_LAYOUT	std::sync::OnceLock::new()
+-static-value	metal2vulkan-air::bitcode::AIR_INLINE_ASM	std::sync::OnceLock::new()
+-static-value	metal2vulkan::device::AIR_INLINE_ASM	std::sync::OnceLock::new()
+ static-value	metal2vulkan::device::ARRAY_BUFFER_ELEMENT_LAYOUT	std::sync::OnceLock::new()
+ struct	metal2vulkan-air::ConstValue	#[derive(Clone, Debug, PartialEq, Eq, Hash)] pub struct ConstValue
+ struct	metal2vulkan-air::Decoded	#[derive(Clone, Debug, PartialEq, Eq)] pub struct Decoded
+--- a/crates/metal2vulkan/src/device/mod.rs
++++ b/crates/metal2vulkan/src/device/mod.rs
+@@ -56,8 +56,6 @@
+ pub(crate) mod subgroup;
+ 
+ pub use crate::air::abi::ARRAY_BUFFER_ELEMENT_LAYOUT;
+-/// Process-wide AIR inline-assembly policy, selected before device open.
+-pub use crate::air::bitcode::AIR_INLINE_ASM;
+ pub use derive::{vk_stage, Device};
+ pub use description::{
+     AllocationLimits, DeviceDescription, FormatProperties, FormatSupport,
+--- a/crates/metal2vulkan/src/device/profile.rs
++++ b/crates/metal2vulkan/src/device/profile.rs
+@@ -453,9 +453,6 @@
+     }
+     if !*super::ARRAY_BUFFER_ELEMENT_LAYOUT.get_or_init(|| true) {
+         h.0.update(b"\0legacy-array-buffer-layout\0");
+-    }
+-    if !*super::AIR_INLINE_ASM.get_or_init(|| true) {
+-        h.0.update(b"\0legacy-inline-asm-refusal\0");
+     }
+     h.0.finalize().into()
+ }
+--- a/crates/metal2vulkan/src/bind/mod.rs
++++ b/crates/metal2vulkan/src/bind/mod.rs
+@@ -276,8 +276,6 @@
+     predication_step_module, PredicationCompare, PredicationOp, PredicationStep,
+     PredicationStepForm, PredicationStepModule,
+ };
+-#[cfg(nam_frontend)]
+-pub use state::ARGUMENT_SAMPLER_SHAPE_COMPARE;
+ pub use state::{
+     ArgumentFunctionTable, ArgumentSampler, ArgumentSamplersShape, BindShape, BindState,
+     BoundAccelerationStructure, BoundBuffer, BoundSampler, BoundSamplerShape, BoundTexture,
+--- a/crates/metal2vulkan/src/bind/state.rs
++++ b/crates/metal2vulkan/src/bind/state.rs
+@@ -1715,10 +1715,6 @@
+     pub shapes: std::collections::BTreeSet<SamplerShape>,
+ }
+ 
+-/// The NAM frontend selects the argument sampler comparison once at device open.
+-#[cfg(nam_frontend)]
+-pub static ARGUMENT_SAMPLER_SHAPE_COMPARE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+-
+ impl ArgumentSamplersShape {
+     /// The least entries of a class: a sampler table never holds fewer.
+     pub const MIN_ENTRIES: u64 = 16;
+@@ -1731,15 +1727,17 @@
+         }
+     }
+ 
++    #[cfg(nam_frontend)]
++    fn is_of(&self, samplers: &[ArgumentSampler]) -> bool {
++        self.matches_sampler_facts(samplers)
++    }
++
+     /// Whether it is the shape of `samplers` (`ArgumentSamplersShape::of(samplers) == *self`),
+     /// answered without making that shape for up to [`SHAPES_AT_ONCE`](Self::SHAPES_AT_ONCE)
+     /// samplers: each sampler's shape is among `shapes`, and each of `shapes` is some sampler's.
+     /// More are answered by making it.
++    #[cfg(not(nam_frontend))]
+     fn is_of(&self, samplers: &[ArgumentSampler]) -> bool {
+-        #[cfg(nam_frontend)]
+-        if *ARGUMENT_SAMPLER_SHAPE_COMPARE.get_or_init(|| true) {
+-            return self.matches_sampler_facts(samplers);
+-        }
+         if samplers.len() > Self::SHAPES_AT_ONCE {
+             return Self::of(samplers) == *self;
+         }
+@@ -1765,6 +1763,7 @@
+     }
+ 
+     /// The most samplers [`is_of`](Self::is_of) answers for without making their shape.
++    #[cfg(not(nam_frontend))]
+     const SHAPES_AT_ONCE: usize = 64;
+ 
+     /// The entries of the class (the null entry included): `MIN_ENTRIES << class`.

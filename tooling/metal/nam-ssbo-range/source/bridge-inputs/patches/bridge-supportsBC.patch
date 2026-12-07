@@ -1,0 +1,34 @@
+--- nam/source/work/adapter/bridge/NativeMetalObjects.rs	2026-12-04 04:13:06
++++ nam/source/work/adapter/bridge/NativeMetalObjects.rs	2026-12-04 09:10:11
+@@ -605,6 +605,7 @@
+     ("isDepth24Stencil8PixelFormatSupported", 1),
+     ("areProgrammableSamplePositionsSupported", 1),
+     ("supports32BitFloatFiltering", 1),
++    ("supportsBCTextureCompression", 1),
+     ("supportsMemorylessRenderTargets", 1),
+     ("supportsSamplerReductionMode", 1),
+     ("supportsYCBCRFormats12", 1),
+@@ -759,6 +760,23 @@
+         "isDepth24Stencil8PixelFormatSupported" => gap(p.is_depth24_stencil8_pixel_format_supported())?,
+         "areProgrammableSamplePositionsSupported" => gap(p.are_programmable_sample_positions_supported())?,
+         "supports32BitFloatFiltering" => p.supports_32bit_float_filtering as u64,
++        // Metal.framework sizes every BC1-BC7 texture of the device by this answer (MTLPixelFormatGetInfoForDevice gives a BC format
++        // Invalid, 0 bytes, where the device says NO), while clients that test families instead (Apple's OpenGL renderer, told Apple7)
++        // still make BC textures here. The base _MTLDevice's NO had the GL renderer size its CPU staging for an S3TC upload from
++        // that zeroed info (a 16-byte block) and convert the level's whole blocks into it: the heap overrun that ended SuperTuxKart
++        // (20261204-stk-crash), its row-by-row bytesPerRow-0 replaceRegion/getBytes calls refused as BufferRange. Answered as the
++        // runtime holds the formats: every BC format the device makes a texture of.
++        "supportsBCTextureCompression" => [
++            PixelFormat::BC1RGBA,
++            PixelFormat::BC2RGBA,
++            PixelFormat::BC3RGBA,
++            PixelFormat::BC4RUnorm,
++            PixelFormat::BC5RGUnorm,
++            PixelFormat::BC6HRGBFloat,
++            PixelFormat::BC7RGBAUnorm,
++        ]
++        .into_iter()
++        .all(format_supported) as u64,
+         // A Memoryless texture is a transient render attachment (texture.rs), which every device makes.
+         "supportsMemorylessRenderTargets" => 1,
+         "supportsSamplerReductionMode" => gap(p.supports_sampler_reduction_mode())?,

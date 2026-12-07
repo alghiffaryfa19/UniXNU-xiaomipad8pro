@@ -541,6 +541,13 @@ grep -qxF 'chargelimit.PianoCharge=enabled=0 stop=55 resume=50 rev=6 wants off' 
 echo '  ok    off matches enabled=0 whatever the thresholds are (a boot default never costs a transaction)'
 # the kext loses the limit (a PianoPower reload or reboot) while the choice is on: --check says MISMATCH, a new daemon re-applies
 client set ChargeLimit on > /dev/null || fail 'set on again'
+# the live daemon debounces the set (its apply lands about 300 ms later): let it settle against the
+# foreign boot default first, then it is quiet (PianoPower agreed), so nothing rewrites the file while
+# --check runs. Without this the daemon's own transaction (the revision bump) can land after the
+# overwrite below and --check sees the state it already applied: a race, not a --check bug.
+wait_for 'the on choice is re-applied against the boot default rev 6' \
+  bash -c "[ \"\$(cat $CH)\" = '1 80 75 7' ]"
+sleep 0.6
 printf '0 80 75 9\n' > "$CH"   # the kext back at its boot default, rev 9
 if PIANO_PS_CHARGE_FILE=$CH cli --check > "$out/check10"; then fail '--check passed with the kext off and the choice on'; fi
 grep -qxF 'chargelimit.PianoCharge=enabled=0 stop=80 resume=75 rev=9 wants on MISMATCH' "$out/check10" || { cat "$out/check10"; fail '--check: no charge MISMATCH'; }

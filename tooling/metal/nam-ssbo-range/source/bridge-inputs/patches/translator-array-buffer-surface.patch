@@ -1,0 +1,33 @@
+--- a/crates/metal2vulkan-air/tests/api_surface.txt
++++ b/crates/metal2vulkan-air/tests/api_surface.txt
+@@ -1,6 +1,7 @@
+ # The public surface of metal2vulkan-air, one line per item: "<module> <name> <kind>", read from
+ # source by tests/api_surface.rs, which explains the kinds. A removed or changed line is a breaking
+ # change, released as a minor version with metal2vulkan.
++abi ARRAY_BUFFER_ELEMENT_LAYOUT static
+ abi AbiHandle enum(E)
+ abi AbiInt enum(E)
+ abi AccelerationStructureKind enum(E)
+--- a/crates/metal2vulkan/tests/api_surface.rs
++++ b/crates/metal2vulkan/tests/api_surface.rs
+@@ -225,6 +225,7 @@
+         enum ContainmentPolicy N;
+         struct DevicePolicy N;
+         struct ShaderPerf N;
++        static ARRAY_BUFFER_ELEMENT_LAYOUT;
+         enum HeapCompressionPolicy N;
+         enum CompletionPolicy N;
+         enum BatchOrderPolicy N;
+--- a/crates/metal2vulkan/tests/api_signatures.tsv
++++ b/crates/metal2vulkan/tests/api_signatures.tsv
+@@ -9107,6 +9107,10 @@
+ method	metal2vulkan::vk::FormatExposure::exposed	pub fn exposed(&self, api: super::ApiVersion, has_extension: impl Fn(&str) -> bool) -> bool
+ method	metal2vulkan::vk::NumericFormat::numeric_type	pub const fn numeric_type(self) -> NumericType
+ method	metal2vulkan::vk::SamplerDesc::ycbcr	pub fn ycbcr(ycbcr: crate::bind::YCbCrPlanesSampler) -> SamplerDesc
++static	metal2vulkan-air::abi::ARRAY_BUFFER_ELEMENT_LAYOUT	pub static ARRAY_BUFFER_ELEMENT_LAYOUT: std::sync::OnceLock<bool>
++static	metal2vulkan::device::ARRAY_BUFFER_ELEMENT_LAYOUT	pub static ARRAY_BUFFER_ELEMENT_LAYOUT: std::sync::OnceLock<bool>
++static-value	metal2vulkan-air::abi::ARRAY_BUFFER_ELEMENT_LAYOUT	std::sync::OnceLock::new()
++static-value	metal2vulkan::device::ARRAY_BUFFER_ELEMENT_LAYOUT	std::sync::OnceLock::new()
+ struct	metal2vulkan-air::ConstValue	#[derive(Clone, Debug, PartialEq, Eq, Hash)] pub struct ConstValue
+ struct	metal2vulkan-air::Decoded	#[derive(Clone, Debug, PartialEq, Eq)] pub struct Decoded
+ struct	metal2vulkan-air::DynamicLinks	#[derive(Clone, Debug, Default)] pub struct DynamicLinks

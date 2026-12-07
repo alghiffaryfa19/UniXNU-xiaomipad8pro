@@ -1,0 +1,27 @@
+--- a/plugin.mm
++++ b/plugin.mm
+@@ -106,14 +106,22 @@
+     return objc_getClass("IOGPUMetalDevice");
+ }
+ 
++extern "C" __attribute__((visibility("hidden"))) void native_bridge_metal_install_device_icb(Class cls);
++
+ static BOOL resolveStub(id cls, SEL, SEL selector)
+ {
++    // A dispatch miss for the device's ICB constructor must resolve to its frontend implementation.
++    if (sel_isEqual(selector, @selector(newIndirectCommandBufferWithDescriptor:maxCommandCount:options:)) &&
++        cls == objc_getClass("NativeBridgeMetalDevice")) {
++        native_bridge_metal_install_device_icb((Class)cls);
++        return YES;
++    }
+     Class reference = referenceClass((Class)cls);
+     Method method = reference ? class_getInstanceMethod(reference, selector) : nullptr;
+-    if (!method)
++    if (!method || !class_addMethod((Class)cls, selector, (IMP)stub, method_getTypeEncoding(method)))
+         return NO;
+     fprintf(stderr, "NativeAdrenoMetal: %s: stubbed %s %s\n", getprogname(), class_getName((Class)cls), sel_getName(selector));
+-    return class_addMethod((Class)cls, selector, (IMP)stub, method_getTypeEncoding(method));
++    return YES;
+ }
+ 
+ // IOGPUMetalCommandQueue's GPU priorities (MTLGPUPriority 0-5; IOGPU starts a queue at 1, its background priority at 2), on the frontend's

@@ -1,0 +1,19 @@
+--- a/crates/metal2vulkan-air/src/intrinsics/mod.rs
++++ b/crates/metal2vulkan-air/src/intrinsics/mod.rs
+@@ -145,7 +145,15 @@
+ pub fn gl_prefix_enabled() -> bool {
+     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+     *ENABLED.get_or_init(|| {
+-        std::env::var_os("NAM_GL_AIR_PREFIX").as_deref() != Some(std::ffi::OsStr::new("0"))
++        #[cfg(nam_frontend)]
++        {
++            unsafe extern "C" { fn namGLAirPrefixEnabled() -> bool; }
++            unsafe { namGLAirPrefixEnabled() }
++        }
++        #[cfg(not(nam_frontend))]
++        {
++            std::env::var_os("NAM_GL_AIR_PREFIX").as_deref() != Some(std::ffi::OsStr::new("0"))
++        }
+     })
+ }
+ 

@@ -1,0 +1,14 @@
+--- a/frontend.mm
++++ b/frontend.mm
+@@ -6655,8 +6655,10 @@
+ // (stencil resolve through Vulkan 1.2's subpass resolve, passes without attachments). So these images alone are told Mac2; every other
+ // caller (WindowServer, QuartzCore, RenderBox, games that would take mesh shading or tessellation from it) keeps the device's own answer.
+ static BOOL familyForCaller(id self,SEL _cmd,NSInteger family) {
+- if((family>=1003 && family<2000) || family==2002) {   // MTLGPUFamilyApple3 to Apple10, MTLGPUFamilyMac2
++ if((family>=1003 && family<2000) || family==2001 || family==2002) {   // Apple3 and later, Mac1, Mac2
+   const FamilyCaller kind=familyCaller(__builtin_return_address(0));
++  // ANGLE built for macOS 12 queries Mac1 for its ES 3.0 gate. Give browser GPU callers the Mac2 answer.
++  if(family==2001)return kind==FamilyCallerBrowserGPU ? YES : gFamilyAnswer(self,_cmd,family);
+   // UniXNU-piano (0016): an app's own image is told Mac2 as well, as on every Mac (appImage above). The rows this device does not
+   // meet in it are the ones 0011 lists (mesh shading, tessellation, texture barriers, device notifications, some stencil resolves);
+   // an app that takes one of them gets that call's own refusal on the log instead of no GPU at all. The system's own code

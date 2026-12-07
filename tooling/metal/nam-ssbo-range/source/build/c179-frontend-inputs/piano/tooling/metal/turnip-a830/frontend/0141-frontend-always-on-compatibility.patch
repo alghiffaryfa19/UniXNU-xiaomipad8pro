@@ -1,0 +1,312 @@
+--- NativeBridgeMetalFrontend.mm
++++ NativeBridgeMetalFrontend.mm
+@@ -2527,15 +2527,13 @@
+ - (id)newFunctionWithPluginData:(NSData *)data bitcodeType:(NSUInteger)kind {
+  if((kind!=1 && kind!=2) || ![data isKindOfClass:NSData.class] || !data.length || data.length>nbGLLimit)
+   return nbGLRefuse(@"invalid renderer variant");
+- if(namRuntimeOptions().glUpstreamFixes) {
+-  // GLDPlugin32023 reads a stage-specific prefix and accepts odd lengths above it.
+-  const MTLFunctionType stage=self.functionType;
+-  const NSUInteger minimum=stage==MTLFunctionTypeVertex ? 0x7c :
+-                           stage==MTLFunctionTypeFragment ? 0x6c : 0x18;
+-  if(data.length<minimum)
+-   return nbGLRefuse([NSString stringWithFormat:@"pluginData length %lu below stage %lu minimum %lu",
+-                     (unsigned long)data.length,(unsigned long)stage,(unsigned long)minimum]);
+- }
++ // GLDPlugin32023 reads a stage-specific prefix and accepts odd lengths above it.
++ const MTLFunctionType stage=self.functionType;
++ const NSUInteger minimum=stage==MTLFunctionTypeVertex ? 0x7c :
++                          stage==MTLFunctionTypeFragment ? 0x6c : 0x18;
++ if(data.length<minimum)
++  return nbGLRefuse([NSString stringWithFormat:@"pluginData length %lu below stage %lu minimum %lu",
++                    (unsigned long)data.length,(unsigned long)stage,(unsigned long)minimum]);
+  return nbGLFunction(self.glIR,self.functionInputs,self.functionType,[data copy]);
+ }
+ @end
+@@ -7838,70 +7836,9 @@
+                      (IMP)newIndirectCommandBuffer,"@40@0:8@16Q24Q32");
+ }
+ 
+-// CGL's window record carries a SkyLight surface ID, in a different namespace from IOSurfaceID.
+-// SLSGetSurfaceFrontBufferID takes the owning window ID as well as that surface ID. Consult only
+-// this connection's windows, including when CGL is attaching a context that is not current.
+-static IOSurfaceRef copyGLWindowSurface(uint32_t surfaceID) CF_RETURNS_RETAINED;
+-static IOSurfaceRef copyGLWindowSurface(uint32_t surfaceID) {
+-    static void *skyLight = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight",
+-                                  RTLD_LAZY | RTLD_LOCAL);
+-    if (!skyLight) return nullptr;
+-    using MainConnection = uint32_t (*)();
+-    using WindowList = int (*)(uint32_t, uint32_t, int, uint32_t *, int *);
+-    using FrontBufferID = int (*)(uint32_t, uint32_t, IOSurfaceID *);
+-    static const auto mainConnection = reinterpret_cast<MainConnection>(dlsym(skyLight, "SLSMainConnectionID"));
+-    static const auto windowList = reinterpret_cast<WindowList>(dlsym(skyLight, "SLSGetWindowList"));
+-    static const auto frontBufferID = reinterpret_cast<FrontBufferID>(dlsym(skyLight, "SLSGetSurfaceFrontBufferID"));
+-    if (!mainConnection || !windowList || !frontBufferID) return nullptr;
+-
+-    const uint32_t connection = mainConnection();
+-    // This RPC carries at most 1024 IDs in its reply.
+-    uint32_t windows[1024];
+-    int count = 0;
+-    if (!connection || windowList(connection, connection, 1024, windows, &count) != 0) return nullptr;
+-    for (int index = 0; index < std::min(count, 1024); ++index) {
+-        IOSurfaceID bufferID = 0;
+-        if (frontBufferID(windows[index], surfaceID, &bufferID) == 0 && bufferID)
+-            return IOSurfaceLookup(bufferID);
+-    }
+-    return nullptr;
+-}
+-
+-#include "GLWindowSurface.h"
+-
+-__attribute__((visibility("hidden")))
+-@interface NBGLWindowBuffers : NSObject {
+-@public
+-    uint32_t connection, window, surface;
+-    IOSurface *slots[2];
+-}
+-@end
+-@implementation NBGLWindowBuffers
+-@end
+-
+-static NSMapTable *nbGLWindowBufferCache() {
+-    // A second context can attach to the same window. Only live drawables own its storage.
+-    static NSMapTable *cache = [[NSMapTable alloc] initWithKeyOptions:NSPointerFunctionsWeakMemory |
+-                                                                      NSPointerFunctionsObjectPointerPersonality
+-                                                        valueOptions:NSPointerFunctionsWeakMemory capacity:0];
+-    return cache;
+-}
+-
+ // SPDX-License-Identifier: MIT
+ // Adapted from UniXNU/NativeMetal NMV2GLDrawable, b83570b5 and ea665bea.
+ #include "GLDrawableBroker.h"
+-
+-static bool nbGLDrawableBrokerEnabled() {
+-    static const bool enabled = [] {
+-        if (const char *setting = std::getenv("NAM_GL_DRAWABLE_BROKER")) return strcmp(setting, "0") != 0;
+-        id setting = CFBridgingRelease(CFPreferencesCopyValue(CFSTR("NAM_GL_DRAWABLE_BROKER"),
+-            kCFPreferencesAnyApplication, kCFPreferencesAnyUser, kCFPreferencesAnyHost));
+-        if (setting && CFGetTypeID((__bridge CFTypeRef)setting) == CFBooleanGetTypeID())
+-            return (bool)CFBooleanGetValue((__bridge CFBooleanRef)setting);
+-        return true;
+-    }();
+-    return enabled;
+-}
+ 
+ // The kernel keeps one pair per task and SID. Rendering and helper contexts
+ // must see the same slots and share their registration until the last detach.
+@@ -8069,66 +8006,10 @@
+ 
+ @implementation NBGLDrawable {
+     id _surface;
+-    NBGLWindowBuffers *_windowBuffers;
+     NBGLBrokerSurface *_brokerSurface;
+     uint64_t _windowMode;
+ }
+ NB_REFLECTION_ANSWERS_MISSING
+-
+-- (IOReturn)resolveGLWindow:(uint32_t)sid shape:(NBGLWindowShape *)shape {
+-    Class cls = objc_lookUpClass("NSCGLSurface");
+-    SEL lookup = sel_registerName("surfaceWithID:");
+-    if (![cls respondsToSelector:lookup]) return kIOReturnNotFound;
+-    id owner = ((id (*)(id, SEL, unsigned long long))objc_msgSend)(cls, lookup, sid);
+-    static void *sky = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LOCAL | RTLD_LAZY);
+-    static const auto binding = sky ? (NBGLGetBinding)dlsym(sky, "SLSGetSurfaceBinding") : nullptr;
+-    static const auto resolution = sky ? (NBGLGetResolution)dlsym(sky, "SLSGetSurfaceResolution") : nullptr;
+-    return nbGetGLWindowShape(owner, sid, binding, resolution, *shape);
+-}
+-
+-- (IOSurface *)newGLWindowBuffer:(uint32_t)width height:(uint32_t)height {
+-    const size_t row = IOSurfaceAlignProperty(kIOSurfaceBytesPerRow, (size_t)width * 4);
+-    return [[IOSurface alloc] initWithProperties:@{
+-        IOSurfacePropertyKeyWidth: @(width), IOSurfacePropertyKeyHeight: @(height),
+-        IOSurfacePropertyKeyBytesPerElement: @4, IOSurfacePropertyKeyBytesPerRow: @(row),
+-        IOSurfacePropertyKeyPixelFormat: @((uint32_t)'BGRA')
+-    }];
+-}
+-
+-- (IOReturn)bindGLWindow:(uint32_t)sid mode:(uint64_t)mode depth:(uint32_t)depth
+-             fixedSource:(uint32_t)fixed width:(uint32_t)width height:(uint32_t)height {
+-    if ((mode & ~UINT64_C(0xc00)) || depth != 4) return kIOReturnUnsupported;
+-    NBGLWindowShape shape = {};
+-    IOReturn result = [self resolveGLWindow:sid shape:&shape];
+-    if (result != kIOReturnSuccess) return result;
+-    if (fixed && (width != shape.width || height != shape.height)) return kIOReturnUnsupported;
+-    NSMapTable *cache = nbGLWindowBufferCache();
+-    @synchronized (cache) {
+-        NBGLWindowBuffers *buffers = [cache objectForKey:shape.owner];
+-        if (!buffers || buffers->connection != shape.connection || buffers->window != shape.window ||
+-            buffers->surface != sid || buffers->slots[0].width != shape.width ||
+-            buffers->slots[0].height != shape.height) {
+-            buffers = [NBGLWindowBuffers new];
+-            if (!buffers) return kIOReturnNoMemory;
+-            buffers->connection = shape.connection;
+-            buffers->window = shape.window;
+-            buffers->surface = sid;
+-            for (IOSurface *__strong &slot : buffers->slots) {
+-                slot = [self newGLWindowBuffer:shape.width height:shape.height];
+-                if (!slot) return kIOReturnNoMemory;
+-            }
+-            [cache setObject:buffers forKey:shape.owner];
+-            NBLOG(@"native-metal: GL drawable bound connection=%u window=%u surface=%u mode=%#llx size=%ux%u buffers=%u,%u",
+-                  shape.connection, shape.window, sid, (unsigned long long)mode, shape.width, shape.height,
+-                  IOSurfaceGetID((__bridge IOSurfaceRef)buffers->slots[0]),
+-                  IOSurfaceGetID((__bridge IOSurfaceRef)buffers->slots[1]));
+-        }
+-        _windowBuffers = buffers;
+-        _surface = buffers->slots[0];
+-        _windowMode = mode;
+-    }
+-    return kIOReturnSuccess;
+-}
+ 
+ - (IOReturn)bindGLBroker:(uint32_t)sid mode:(uint64_t)mode depth:(uint32_t)depth
+              fixedSource:(uint32_t)fixed width:(uint32_t)width height:(uint32_t)height {
+@@ -8154,15 +8035,11 @@
+                    fixedSource:(uint32_t)fixedSource scaleOptions:(uint32_t)scaleOptions
+                    scaledWidth:(uint32_t)scaledWidth scaledHeight:(uint32_t)scaledHeight {
+     @synchronized (self) {
+-        const bool broker = mode && nbGLDrawableBrokerEnabled();
+-        if (broker || (mode && nbGLWindowSurfaceEnabled())) {
++        if (mode) {
+             IOReturn result = kIOReturnUnsupported;
+             if (!face && !level) {
+-                result = broker ?
+-                    [self bindGLBroker:surfaceID mode:mode depth:colorDepthMode fixedSource:fixedSource
+-                                  width:scaledWidth height:scaledHeight] :
+-                    [self bindGLWindow:surfaceID mode:mode depth:colorDepthMode fixedSource:fixedSource
+-                                  width:scaledWidth height:scaledHeight];
++                result = [self bindGLBroker:surfaceID mode:mode depth:colorDepthMode fixedSource:fixedSource
++                                       width:scaledWidth height:scaledHeight];
+             }
+             if (result != kIOReturnSuccess) {
+                 [self clearDrawable];
+@@ -8173,11 +8050,8 @@
+         }
+         nbGLBrokerRelease(_brokerSurface);
+         _brokerSurface = nil;
+-        _windowBuffers = nil;
+         // Mode zero explicitly supplies a local IOSurface ID for a windowless drawable.
+-        // Window modes must resolve through SkyLight even if the numbers collide.
+-        _surface = CFBridgingRelease(!surfaceID ? nullptr :
+-            mode ? copyGLWindowSurface(surfaceID) : IOSurfaceLookup(surfaceID));
++        _surface = CFBridgingRelease(surfaceID ? IOSurfaceLookup(surfaceID) : nullptr);
+         _windowMode = _surface ? mode : 0;
+         if (!_surface) {
+             NBLOG(@"native-metal: GL drawable surface %u (mode %#llx) could not be resolved",
+@@ -8193,8 +8067,7 @@
+         if (_brokerSurface) {
+             @synchronized (_brokerSurface) { return index < 2 ? _brokerSurface->slots[index] : nil; }
+         }
+-        if (_windowBuffers) return index < 2 ? _windowBuffers->slots[index] : nil;
+-        // Mode zero and the final16 compatibility path use a single surface.
++        // Mode zero uses a single surface.
+         return index <= 1 ? _surface : nil;
+     }
+ }
+@@ -8243,7 +8116,6 @@
+     @synchronized (self) {
+         const IOReturn status = nbGLBrokerRelease(_brokerSurface);
+         _brokerSurface = nil;
+-        _windowBuffers = nil;
+         _surface = nil;
+         _windowMode = 0;
+         return status;
+@@ -9517,10 +9389,6 @@
+  return [NSString stringWithUTF8String:text.c_str()];
+ }
+ static BOOL (*gFamilyAnswer)(id,SEL,NSInteger);
+-static bool familyPolicyEnabled() {
+- return namRuntimeOptions().familyPolicy;
+-}
+-
+ static FamilyImage callerImage(void *address) {
+  Dl_info info={};
+  if(!dladdr(address,&info) || !info.dli_fname)return FamilyImage::Other;
+@@ -9532,7 +9400,7 @@
+   auto found=images.find(info.dli_fname);
+   if(found!=images.end())return found->second;
+  }
+- auto image=familyImage(info.dli_fname,familyPolicyEnabled());
++ auto image=familyImage(info.dli_fname,true);
+  std::lock_guard<std::mutex> hold(lock);
+  if(images.size()<4096)images.emplace(info.dli_fname,image);
+  return image;
+@@ -9549,14 +9417,10 @@
+ }
+ 
+ static BOOL familyForCaller(id self,SEL cmd,NSInteger family) {
+- if(familyPolicyEnabled() && ((family>=1006 && family<2000) || family==5001 || family==5002))return NO;
++ if((family>=1006 && family<2000) || family==5001 || family==5002)return NO;
+  if(gFamilyAnswer(self,cmd,family))return YES;
+- if(family==MTLGPUFamilyApple4 && namRuntimeOptions().webGPUUpstream &&
++ if(family==MTLGPUFamilyApple4 &&
+     webGPUHardwareCapabilitiesCaller(__builtin_return_address(0)))return YES;
+- if(!familyPolicyEnabled() && family==MTLGPUFamilyMac2) {
+-  Dl_info info={};
+-  return dladdr(__builtin_return_address(0),&info) && browserGpuImage(info.dli_fname);
+- }
+  if(family!=MTLGPUFamilyMac2 && family!=MTLGPUFamilyApple4 && family!=MTLGPUFamilyApple5)return NO;
+  const auto image=callerImage(__builtin_return_address(0));
+  if(family==MTLGPUFamilyMac2)
+@@ -9630,15 +9494,13 @@
+   case NMB_ANSWER_FLAG_ARG: class_addMethod(cls,sel,(IMP)flagArgAnswer,"B24@0:8Q16");break;
+   }
+  }
+- if(familyPolicyEnabled()) {
+-  for(const char *name:{"supportsArrayOfTextures","supportsWritableArrayOfTextures","supportsSIMDShufflesAndBroadcast",
+-                        "supportsQuadShufflesAndBroadcast","supportsReadWriteTextureArgumentsTier2","supportsNorm16BCubicFiltering"}) {
+-   SEL sel=sel_registerName(name);
+-   uint64_t value=0;
+-   if(!nmb_device_answer(gDevice,name,0,&value))NBLOG(@"native-metal: %s: %@",name,lastError());
+-   gAnswers[sel]=value;
+-   class_addMethod(cls,sel,(IMP)flagAnswer,"B16@0:8");
+-  }
++ for(const char *name:{"supportsArrayOfTextures","supportsWritableArrayOfTextures","supportsSIMDShufflesAndBroadcast",
++                       "supportsQuadShufflesAndBroadcast","supportsReadWriteTextureArgumentsTier2","supportsNorm16BCubicFiltering"}) {
++  SEL sel=sel_registerName(name);
++  uint64_t value=0;
++  if(!nmb_device_answer(gDevice,name,0,&value))NBLOG(@"native-metal: %s: %@",name,lastError());
++  gAnswers[sel]=value;
++  class_addMethod(cls,sel,(IMP)flagAnswer,"B16@0:8");
+  }
+  // SPDX-License-Identifier: MIT
+  // NativeMetal PR #2. Both SPI selectors report the same ordered-fetch capability.
+@@ -9658,7 +9520,7 @@
+  }
+ }
+ 
+-extern "C" NmbDevice *nmb_device_open_with_legacy_cache(const char *,const char *,const char *,bool,bool);
++extern "C" NmbDevice *nmb_device_open_with_legacy_cache(const char *,const char *,const char *,bool);
+ static bool arrayBufferElementLayout() {
+  const char *value=getenv("NAM_ARRAY_BUFFER_ELEMENT_LAYOUT");
+  if(value)return strcmp(value,"0")!=0;
+@@ -9672,9 +9534,7 @@
+  if(gDeviceObject)return gDeviceObject;
+  gMissing=missing;gInFlight=[NSMutableSet set];
+  nmb_set_panic_note([](const char *what){NBLOG(@"native-metal: %s",what);});
+- const char *inlineAsm=getenv("NAM_AIR_INLINE_ASM");
+- gDevice=nmb_device_open_with_legacy_cache(loader,cache,legacy,arrayBufferElementLayout(),
+-                                         !inlineAsm || strcmp(inlineAsm,"0")!=0);
++ gDevice=nmb_device_open_with_legacy_cache(loader,cache,legacy,arrayBufferElementLayout());
+  if(loader)gLoaderPath=loader;
+  if(!gDevice){NBLOG(@"native-metal: device refused: %s",nmb_last_error());return nil;}
+  watchImportPressure();watchIdleMemory();
+@@ -9711,7 +9571,7 @@
+  const auto &options=namRuntimeOptions();
+  for(unsigned i=0;i<count;i++) {
+   SEL selector=method_getName(methods[i]);
+-  if((!options.glCoreIR || !options.glUpstreamFixes) &&
++  if(!options.glCoreIR &&
+      (selector==@selector(newFunctionWithGLCoreIR:functionType:) ||
+       selector==@selector(newFunctionWithGLIR:inputsDescription:functionType:) ||
+       selector==@selector(newFunctionWithGLIR:functionType:)))continue;
+@@ -9724,8 +9584,7 @@
+  free(methods);
+  native_bridge_metal_install_device_icb(cls);
+  installDawnEncoderSelectors();
+- if(options.webGPUUpstream)
+-  class_addMethod([NBRenderEncoder class],sel_registerName("textureBarrier"),(IMP)legacyTextureBarrier,"v@:");
++ class_addMethod([NBRenderEncoder class],sel_registerName("textureBarrier"),(IMP)legacyTextureBarrier,"v@:");
+  installAnswers(cls);class_addProtocol(cls,@protocol(MTLDevice));
+  // The original registration (_MTLAddDevice) asserts that a plugin's device conforms to Metal's private device protocol as well; the target's own
+  // drivers get it from their IOGPU base class. Conformance only answers conformsToProtocol:, the methods are still looked up one by one.

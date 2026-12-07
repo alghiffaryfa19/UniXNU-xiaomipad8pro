@@ -1,0 +1,61 @@
+SPDX-License-Identifier: MIT
+Copyright (c) 2026, Leo Zhang.
+
+frontend: MTLDeviceSPI newBufferWithIOSurface:, the IOSurface-backed buffer Espresso's VCP models take
+
+mediaanalysisd crashed on every Photos analysis from 2026-11-18 to 12-01, 325 identical reports (17 in 38 min in use, each
+~3.3 s of ReportCrashService): VCPSharedInstanceManager -> -[VCPImageBackboneAnalyzer initWithRequestedAnalyses:...] ->
+-[VCPCNNModelEspressoV2 initWithParameters:] -> E5RT::Ops::MpsGraphInferenceOperation::Impl::EncodeMemoryBuffers -> branch B
+(0x1984286b4): E5RT::BufferObject::GetHandle<__IOSurface*> -> msgSend(device,"newBufferWithIOSurface:") on our device -> the
+missing-selector forwarder answered nil -> -[MPSGraphTensorData initWithMTLBuffer:offset:shape:strides:interleaves:dataType:]
+ran on the nil buffer -> -[MPSNDArray initWithBufferImpl:...] derives the device with msgSend(buffer,"device") (0x1b6aa69b8)
+-> nil -> guard 0x1b6aa65ac -> _MTLReportFailure at MPSNDArray.mm line 759 "device may not be nil" (the live E line,
+16:30:31.508) -> __assert_rtn -> SIGABRT. Espresso's VCP memory buffers are IOSurface-backed (ANERuntimeEngine's own ivars
+surface_and_buffer / multiple_buffer_io_surfaces); the device declares MTLDeviceSPI but never implemented the selector, so
+the nil answer was the crash, not the tensor size (line 852, total bytes > 2**32, is never reached).
+
+Apple 27.3 declares newBufferWithIOSurface: only in MTLDeviceSPI (_MTLDevice implements neither it nor any forwarding; real
+AGX devices get it from their IOGPU base class), and the feature queries gate it YES on Apple7 - which this device answers
+(0015), so Espresso and MPS assume the import exists here. The import is the texture path's own: surfaceBuffer maps the
+surface's pages in this process into a runtime buffer without a copy (the pages pinned by the kernel, mapped into the GPU by
+Turnip), the runtime holds its CFRetain of the surface until it frees the import (releaseSurface), so an owner that
+outlives the buffer object - a command buffer still using the pages, or a held-cache entry - keeps them, and the same
+identity (surface id, base, page-rounded bytes) shares one import with the texture over the same surface. The buffer's
+device is the device that made it, its length the surface's whole page-rounded allocation, its contents the surface's own
+pages, so MPSNDArray init - the assert's site - takes a real device and the crash loop ends.
+
+Host check: tooling/metal/turnip-a830/plugin_host.mm section 8 (run by tooling/metal/check-turnip-a830-host.py): the device
+responds to the selector, a 1024x1024 BGRA surface's buffer answers the device, the length, the surface's pages as contents,
+a shared import with the texture over the same surface, nil for nil and zero-size surfaces, the CFRetain and the kernel's live
+objects balanced after release, and MPSGraphTensorData init - the crash's own init - succeeds over the surface buffer.
+Context: UniXNU-turnip 527b8b7a31192df14b96d10a70c339845ed2cd12, native frontend after the earlier piano patches (0001-0017).
+
+--- NativeBridgeMetalFrontend.mm
++++ NativeBridgeMetalFrontend.mm
+@@ -5480,7 +5480,26 @@
+  gNoCopyAll++;if(deallocator)gNoCopyMade++;
+  NBBuffer *buffer=[NBBuffer new];buffer.handle=handle;buffer.options=options;buffer.wrapped=pointer;
+  return (id<MTLBuffer>)buffer;
+ }
++// UniXNU-piano (0018): MTLDeviceSPI's IOSurface-backed buffer, the import Espresso's VCP memory buffers take (see the crash above:
++// answered nil by the missing hook, the nil buffer's nil device asserted MPSNDArray.mm:759 in mediaanalysisd on every Photos pass).
++// The import is the texture path's own - surfaceBuffer's pages, pinned without a copy, one import per surface identity shared with
++// the texture over the same surface - and the runtime keeps its CFRetain of the surface until it frees the import (releaseSurface),
++// so a release order that outlives the buffer object still holds the pages the GPU may be reading or writing.
++- (id<MTLBuffer>)newBufferWithIOSurface:(IOSurfaceRef)surface {
++ if(!surface)return nil;
++ const size_t allocation=IOSurfaceGetAllocSize(surface),page=(size_t)getpagesize();
++ if(!allocation || !page || (page&(page-1)) || allocation>SIZE_MAX-(page-1))return nil;   // empty surface, unknown page size: Metal's own answer is nil
++ void *base=IOSurfaceGetBaseAddress(surface);
++ if(!base || ((uintptr_t)base&(page-1)))return nil;   // whole-allocation import, page-aligned as the texture path takes it
++ const size_t bytes=(allocation+page-1)&~(page-1);
++ NSString *importError=nil;
++ NBBuffer *buffer=surfaceBuffer(surface,base,bytes,&importError);
++ if(!buffer){NBLOG(@"native-metal: buffer over IOSurface (%@) refused: %@",nbMiB(allocation),importError?:lastError());return nil;}
++ buffer.label=[NSString stringWithFormat:@"IOSurface buffer %@",nbMiB(allocation)];   // the journal and console rows name the surface
++ static std::once_flag told;std::call_once(told,[](){NBNOTE(@"metal: IOSurface buffers answered for %s",getprogname());});
++ return (id<MTLBuffer>)buffer;
++}
+ - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d {
+  NmbTextureDescriptor descriptor;
+  if(!textureDescriptor(d,&descriptor)){NBLOG(@"native-metal: texture refused: no descriptor");return nil;}

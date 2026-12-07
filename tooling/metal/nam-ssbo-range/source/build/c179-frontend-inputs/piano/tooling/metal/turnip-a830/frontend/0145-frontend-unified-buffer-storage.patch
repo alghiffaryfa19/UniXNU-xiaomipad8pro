@@ -1,0 +1,63 @@
+--- a/frontend.mm
++++ b/frontend.mm
+@@ -1642,6 +1642,12 @@
+ }
+ static void releaseSurface(void *context,void *,uint64_t) {gSurfaceImportsReleased++;CFRelease((IOSurfaceRef)context);}
+ extern "C" bool nmb_buffer_did_modify(NmbBuffer *,uint64_t,uint64_t);
++
++// CPU-visible buffers on this device share one copy between CPU and GPU.
++static constexpr MTLResourceOptions bufferOptions(MTLResourceOptions options) {
++ return (options&MTLResourceStorageModeMask)==MTLResourceStorageModeManaged?
++  (MTLResourceOptions)(options&~MTLResourceStorageModeMask):options;
++}
+ @implementation NBBuffer
+ - (void)dealloc {
+  nmb_buffer_release(_handle);
+@@ -1655,6 +1661,7 @@
+ - (MTLCPUCacheMode)cpuCacheMode {return (MTLCPUCacheMode)((_options&MTLResourceCPUCacheModeMask)>>MTLResourceCPUCacheModeShift);}
+ - (MTLHazardTrackingMode)hazardTrackingMode {return (MTLHazardTrackingMode)((_options&MTLResourceHazardTrackingModeMask)>>MTLResourceHazardTrackingModeShift);}
+ - (void)didModifyRange:(NSRange)range {
++ if(self.storageMode==MTLStorageModeShared)return;
+  if(!nmb_buffer_did_modify(_handle,range.location,range.length))NBLOG(@"native-metal: didModifyRange refused: %@",lastError());
+ }
+ - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state {
+@@ -7388,6 +7395,7 @@
+  return (MTLPurgeableState)answer;
+ }
+ - (id<MTLBuffer>)bufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options offset:(uint64_t)offset {
++ options=bufferOptions(options);
+  NmbBuffer *handle=allocationWithReclaim("heap buffer",[&]{return nmb_heap_new_buffer(_handle,length,options,offset);});
+  // UniXNU-piano (0012): the size, options and placement with the reason (a heap buffer's nil is a heap-placement refusal, which the
+  // console could not tell from a device one before).
+@@ -8525,6 +8533,7 @@
+  return (MTLSizeAndAlign){answer[0],answer[1]};
+ }
+ - (MTLSizeAndAlign)heapBufferSizeAndAlignWithLength:(NSUInteger)length options:(MTLResourceOptions)options {
++ options=bufferOptions(options);
+  uint64_t answer[2]={0,0};
+  if(!nmb_device_heap_buffer_size_and_align(gDevice,length,(uint64_t)options,answer))NBLOG(@"native-metal: heap buffer size refused: %@",lastError());
+  return (MTLSizeAndAlign){answer[0],answer[1]};
+@@ -8576,6 +8585,7 @@
+  return nil;
+ }
+ - (id<MTLBuffer>)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options {
++ options=bufferOptions(options);
+  NmbBuffer *handle=allocationWithReclaim("buffer",[&]{return nmb_buffer_new(gDevice,length,options,nullptr);});
+  // UniXNU-piano (0003): the length and the limit with a refusal; a large buffer on the console.
+  if(!handle){NBLOG(@"native-metal: buffer of %@ (options %lx, maxBufferLength %@) refused: %@",nbMiB(length),(unsigned long)options,
+@@ -8587,6 +8597,7 @@
+  return (id<MTLBuffer>)buffer;
+ }
+ - (id<MTLBuffer>)newBufferWithBytes:(const void *)bytes length:(NSUInteger)length options:(MTLResourceOptions)options {
++ options=bufferOptions(options);
+  if(!bytes)return nil;
+  NmbBuffer *handle=allocationWithReclaim("buffer with bytes",[&]{return nmb_buffer_new(gDevice,length,options,bytes);});
+  // UniXNU-piano (0012): the size and options with the reason, as newBufferWithLength: answers.
+@@ -8596,6 +8607,7 @@
+  return (id<MTLBuffer>)buffer;
+ }
+ - (id<MTLBuffer>)newBufferWithBytesNoCopy:(void *)pointer length:(NSUInteger)length options:(MTLResourceOptions)options deallocator:(void (^)(void *,NSUInteger))deallocator {
++ options=bufferOptions(options);
+  const size_t page=(size_t)getpagesize();
+  // SPDX-License-Identifier: MIT
+  // NativeMetal PR #3. HostMemory rounds out the import to the touched pages

@@ -1,0 +1,481 @@
+--- a/crates/metal2vulkan-runtime/src/shader_cache/creation.rs
++++ b/crates/metal2vulkan-runtime/src/shader_cache/creation.rs
+@@ -327,7 +327,7 @@
+         kind: EntryKind,
+         key: &Hash256,
+         compile: &CompileDevice,
+-        decode: impl FnOnce(&[u8]) -> Result<T, E>,
++        decode: impl FnMut(&[u8]) -> Result<T, E>,
+     ) -> Option<T> {
+         let name = record_name(
+             self.store.directory().build(),
+--- a/crates/metal2vulkan-runtime/src/shader_cache/driver.rs
++++ b/crates/metal2vulkan-runtime/src/shader_cache/driver.rs
+@@ -404,8 +404,11 @@
+ /// data where it loads and the driver takes it, else empty; `None` where the driver made none.
+ fn make_live(store: &Store, identity: &Identity, raw: &ash::Device, name: String) -> Option<Live> {
+     let seed = match store.load_content(&name, |bytes| {
+-        let data = open(identity, &bytes)?;
+-        Some(Seed { bytes, data })
++        let data = open(identity, bytes)?;
++        Some(Seed {
++            bytes: bytes.to_vec(),
++            data,
++        })
+     }) {
+         Lookup::Hit(seed) => Some(seed),
+         Lookup::Absent | Lookup::Unreadable | Lookup::Rejected => None,
+--- a/crates/metal2vulkan-runtime/src/shader_cache/mod.rs
++++ b/crates/metal2vulkan-runtime/src/shader_cache/mod.rs
+@@ -103,6 +103,10 @@
+     /// The cache directory; `None` is the platform's per-user cache directory (the module's
+     /// documentation names it). Devices of different processes and builds may share one.
+     pub directory: Option<PathBuf>,
++    /// An earlier cache to consult on a miss. Its contents are never modified.
++    pub legacy_directory: Option<PathBuf>,
++    /// Use the memory cache and optional legacy reads without opening a writable disk cache.
++    pub read_only: bool,
+     /// The most bytes the directory holds, every build's entries together; past it the least
+     /// recently used entries are removed, the device's first removal said once as a warning.
+     /// [`DEFAULT_CAPACITY`] (25 GiB) by default. Not zero.
+@@ -118,6 +122,8 @@
+     fn default() -> ShaderCacheOptions {
+         ShaderCacheOptions {
+             directory: None,
++            legacy_directory: None,
++            read_only: false,
+             capacity: DEFAULT_CAPACITY,
+             memory_capacity: DEFAULT_MEMORY_CAPACITY,
+         }
+@@ -363,16 +369,26 @@
+         }
+         let root = match &options.directory {
+             Some(directory) => directory.clone(),
++            None if options.read_only => PathBuf::new(),
+             None => default_directory().map_err(Error::ShaderCache)?,
+         };
+-        let directory =
+-            Directory::open(root, this_build(), options.capacity).map_err(|failed| {
++        let build = this_build();
++        let legacy = options
++            .legacy_directory
++            .clone()
++            .filter(|path| *path != root);
++        let directory = if options.read_only {
++            Directory::read_only(root, build, options.capacity)
++        } else {
++            Directory::open(root, build, options.capacity).map_err(|failed| {
+                 Error::ShaderCache(ShaderCacheError::new(
+                     Some(failed.path),
+                     failed.error.kind(),
+                     &failed.error.to_string(),
+                 ))
+-            })?;
++            })?
++        }
++        .with_legacy(legacy);
+         Ok(CacheSetup {
+             directory,
+             memory_capacity: options.memory_capacity,
+@@ -425,7 +441,7 @@
+         word: &crate::loader_word::LoaderWord,
+     ) -> Result<vk::PipelineCache, vk::Result> {
+         let seed = match self.store.load_content(&self.name, |bytes| {
+-            let data = driver::open(&self.identity, &bytes)?;
++            let data = driver::open(&self.identity, bytes)?;
+             Some(bytes[data].to_vec())
+         }) {
+             Lookup::Hit(bytes) => Some(bytes),
+@@ -754,7 +770,7 @@
+         looked: Looked,
+         key: &Hash256,
+         compile: &metal2vulkan::device::Device,
+-        decode: impl FnOnce(&[u8]) -> Result<T, E>,
++        mut decode: impl FnMut(&[u8]) -> Result<T, E>,
+     ) -> Option<(T, u64)> {
+         let counters = &self.store.counters;
+         let name = entry_name(
+--- a/crates/metal2vulkan-runtime/src/shader_cache/store.rs
++++ b/crates/metal2vulkan-runtime/src/shader_cache/store.rs
+@@ -75,6 +75,8 @@
+     root: PathBuf,
+     build: Hash256,
+     capacity: u64,
++    legacy: Option<PathBuf>,
++    writable: bool,
+ }
+ 
+ impl Directory {
+@@ -91,6 +93,8 @@
+             root,
+             build,
+             capacity,
++            legacy: None,
++            writable: true,
+         };
+         let failed = |path: &Path| {
+             let path = path.to_path_buf();
+@@ -112,6 +116,26 @@
+             Err(failed) => Err(failed),
+             Ok(()) => Ok(directory),
+         }
++    }
++
++    pub(crate) fn read_only(root: PathBuf, build: Hash256, capacity: u64) -> Self {
++        Self {
++            root,
++            build,
++            capacity,
++            legacy: None,
++            writable: false,
++        }
++    }
++
++    pub(crate) fn with_legacy(mut self, legacy: Option<PathBuf>) -> Self {
++        self.legacy = legacy;
++        self
++    }
++
++    fn legacy_path(&self, path: &Path) -> Option<PathBuf> {
++        let relative = path.strip_prefix(&self.root).ok()?;
++        Some(self.legacy.as_ref()?.join(relative))
+     }
+ 
+     /// The directory the consumer named or the platform's default.
+@@ -457,7 +481,14 @@
+         }
+         count(&self.counters.holds_questions);
+         timed(&self.counters.read_nanos, || {
+-            fs::metadata(&path).is_ok_and(|metadata| metadata.len() <= self.entry_limit())
++            let holds = |path: &Path| {
++                fs::metadata(path).is_ok_and(|metadata| metadata.len() <= self.entry_limit())
++            };
++            (self.directory.writable && holds(&path))
++                || self
++                    .directory
++                    .legacy_path(&path)
++                    .is_some_and(|path| holds(&path))
+         })
+     }
+ 
+@@ -470,67 +501,70 @@
+             + self.counters.rejected.load(Ordering::Relaxed)
+     }
+ 
+-    /// The entry named `name`, as `decode` accepts it. A hit refreshes the entry's access
+-    /// time; contents `decode` refuses are removed. Counts unreadable and refused entries.
++    /// An accepted primary entry is touched. Accepted legacy entries are copied to the
++    /// primary cache without touching or removing the legacy file.
+     pub(crate) fn load<T, E>(
+         &self,
+         name: &str,
+-        decode: impl FnOnce(&[u8]) -> Result<T, E>,
++        mut decode: impl FnMut(&[u8]) -> Result<T, E>,
+     ) -> Lookup<T> {
+-        self.load_at(&self.directory.entry_path(name), decode)
+-    }
+-
+-    /// The entry named `name` in the content directory, read and counted as [`Store::load`]
+-    /// reads and counts a build's entry: a making's pipeline cache data, which no build owns.
+-    /// `decode` takes the bytes read, which the value may keep.
++        self.load_at(self.directory.entry_path(name), name, |bytes| {
++            decode(bytes).ok()
++        })
++    }
++
++    /// The same lookup for driver records, which live in the content directory.
+     pub(crate) fn load_content<T>(
+         &self,
+         name: &str,
+-        decode: impl FnOnce(Vec<u8>) -> Option<T>,
++        decode: impl FnMut(&[u8]) -> Option<T>,
+     ) -> Lookup<T> {
+-        let path = self.directory.record_path(name);
+-        let (bytes, file) = match self.read(&path) {
+-            Found::Absent => return Lookup::Absent,
+-            Found::Failed => {
+-                count(&self.counters.read_failures);
+-                return Lookup::Unreadable;
+-            }
+-            Found::Bytes(bytes, file) => (bytes, Some(file)),
+-            Found::Queued(bytes) => (bytes, None),
+-        };
+-        match decode(bytes) {
+-            Some(value) => {
+-                self.accepted(file.as_ref());
+-                Lookup::Hit(value)
+-            }
+-            None => {
+-                self.refused(&path);
+-                Lookup::Rejected
+-            }
+-        }
+-    }
+-
+-    /// [`Store::load`] of the file at `path`.
+-    fn load_at<T, E>(&self, path: &Path, decode: impl FnOnce(&[u8]) -> Result<T, E>) -> Lookup<T> {
+-        let (bytes, file) = match self.read(path) {
+-            Found::Absent => return Lookup::Absent,
+-            Found::Failed => {
+-                count(&self.counters.read_failures);
+-                return Lookup::Unreadable;
+-            }
+-            Found::Bytes(bytes, file) => (bytes, Some(file)),
+-            Found::Queued(bytes) => (bytes, None),
+-        };
+-        match decode(&bytes) {
+-            Ok(value) => {
+-                self.accepted(file.as_ref());
+-                Lookup::Hit(value)
+-            }
+-            Err(_) => {
+-                self.refused(path);
+-                Lookup::Rejected
+-            }
+-        }
++        self.load_at(self.directory.record_path(name), name, decode)
++    }
++
++    fn load_at<T>(
++        &self,
++        path: PathBuf,
++        name: &str,
++        mut decode: impl FnMut(&[u8]) -> Option<T>,
++    ) -> Lookup<T> {
++        let primary = if self.directory.writable {
++            match self.read(&path, true) {
++                Found::Absent => Lookup::Absent,
++                Found::Failed => {
++                    count(&self.counters.read_failures);
++                    Lookup::Unreadable
++                }
++                found => {
++                    let (bytes, file) = match found {
++                        Found::Bytes(bytes, file) => (bytes, Some(file)),
++                        Found::Queued(bytes) => (bytes, None),
++                        Found::Absent | Found::Failed => unreachable!(),
++                    };
++                    if let Some(value) = decode(&bytes) {
++                        self.accepted(file.as_ref());
++                        return Lookup::Hit(value);
++                    }
++                    self.refused(&path);
++                    Lookup::Rejected
++                }
++            }
++        } else {
++            Lookup::Absent
++        };
++        let Some(legacy) = self.directory.legacy_path(&path) else {
++            return primary;
++        };
++        let Found::Bytes(bytes, _) = self.read(&legacy, false) else {
++            return primary;
++        };
++        let Some(value) = decode(&bytes) else {
++            return primary;
++        };
++        if self.directory.writable && self.write_soon_at(path, name, bytes).is_err() {
++            self.write_failed();
++        }
++        Lookup::Hit(value)
+     }
+ 
+     /// The contents a decoder accepted: a hit from `file` makes its entry the most recently used;
+@@ -563,8 +597,13 @@
+     /// Read the file at `path`, or the bytes of a write of it the cache thread has not made yet
+     /// (`worker.rs`): its file is not in place until its `rename`, so the queue answers first. A
+     /// file larger than any entry is removed and found absent.
+-    fn read(&self, path: &Path) -> Found {
+-        if let Some(bytes) = self.asked.as_ref().and_then(|asked| asked.pending(path)) {
++    fn read(&self, path: &Path, writable: bool) -> Found {
++        if let Some(bytes) = self
++            .asked
++            .as_ref()
++            .filter(|_| writable)
++            .and_then(|asked| asked.pending(path))
++        {
+             return Found::Queued(bytes);
+         }
+         count(&self.counters.entry_reads);
+@@ -579,14 +618,18 @@
+             };
+             let limit = self.entry_limit();
+             if length > limit {
+-                remove(path);
++                if writable {
++                    remove(path);
++                }
+                 return Found::Absent;
+             }
+             let mut bytes = Vec::with_capacity(usize::try_from(length).unwrap_or(0));
+             match (&file).take(limit + 1).read_to_end(&mut bytes) {
+                 Ok(_) if bytes.len() as u64 <= limit => Found::Bytes(bytes, file),
+                 Ok(_) => {
+-                    remove(path);
++                    if writable {
++                        remove(path);
++                    }
+                     Found::Absent
+                 }
+                 Err(_) => Found::Failed,
+@@ -605,6 +648,9 @@
+     /// [`Store::write_soon`] of the file at `path`, named `name`.
+     fn write_soon_at(&self, path: PathBuf, name: &str, bytes: Vec<u8>) -> io::Result<u64> {
+         let length = bytes.len() as u64;
++        if !self.directory.writable {
++            return Ok(length);
++        }
+         // An entry the queue could never hold whole is written here, as one past a bound is.
+         let takeable = length <= QUEUED_BYTES && length <= self.entry_limit();
+         let Some(asked) = self.asked.as_ref().filter(|_| takeable) else {
+@@ -698,6 +744,9 @@
+     /// [`Store::sweep`] (with `unused_builds`) or [`Store::evict`].
+     fn scan(&self, stop: &AtomicBool, unused_builds: bool) {
+         let now = SystemTime::now();
++        if !self.directory.writable {
++            return;
++        }
+         let own = hex(&self.directory.build);
+         let Ok(builds) = fs::read_dir(self.directory.layout_dir()) else {
+             return;
+--- a/crates/metal2vulkan-runtime/src/tests/shader_cache.rs
++++ b/crates/metal2vulkan-runtime/src/tests/shader_cache.rs
+@@ -1155,3 +1155,85 @@
+     assert_eq!(calls, read_back);
+     assert_eq!(counts(), (3, 1, 2, 1));
+ }
++
++#[test]
++fn legacy_cache_reads_and_promotes_entries_and_driver_records() {
++    let scratch = Scratch::new();
++    let old_root = scratch.path().join("old");
++    let new_root = scratch.path().join("new");
++    let old = store(&old_root, BUILD, 1 << 20);
++    let new = Store::new(
++        Directory::open(new_root, BUILD, 1 << 20)
++            .unwrap()
++            .with_legacy(Some(old_root)),
++        None,
++        None,
++    );
++    let name = name(&BUILD, 1);
++    put(&old, &name, 1, b"old");
++    put(&new, &name, 1, b"new");
++    let old_path = old.directory().entry_path(&name);
++    let new_path = new.directory().entry_path(&name);
++    let old_bytes = fs::read(&old_path).unwrap();
++
++    assert_eq!(get(&new, &name, 1), Lookup::Hit(data(1, b"new")));
++    fs::write(&new_path, b"invalid primary entry").unwrap();
++    assert!(new.holds(&name));
++    assert_eq!(get(&new, &name, 1), Lookup::Hit(data(1, b"old")));
++    assert_eq!(fs::read(&new_path).unwrap(), old_bytes);
++    assert_eq!(fs::read(&old_path).unwrap(), old_bytes);
++
++    old.write_record_soon(&name, old_bytes.clone()).unwrap();
++    let identity = identity(1);
++    assert_eq!(
++        new.load_content(&name, |bytes| {
++            open(&identity, bytes).map(|range| bytes[range].to_vec())
++        }),
++        Lookup::Hit(data(1, b"old"))
++    );
++    assert_eq!(
++        fs::read(new.directory().record_path(&name)).unwrap(),
++        old_bytes
++    );
++    assert_eq!(
++        fs::read(old.directory().record_path(&name)).unwrap(),
++        old_bytes
++    );
++}
++
++#[test]
++fn read_only_cache_keeps_legacy_and_skips_primary_disk_io() {
++    let scratch = Scratch::new();
++    let primary = scratch.path().join("unavailable");
++    let old_root = scratch.path().join("old");
++    let old = store(&old_root, BUILD, 1 << 20);
++    let cache = Store::new(
++        Directory::read_only(primary.clone(), BUILD, 1024).with_legacy(Some(old_root)),
++        None,
++        None,
++    );
++    let valid = name(&BUILD, 1);
++    let invalid = name(&BUILD, 2);
++    let oversized = name(&BUILD, 3);
++    put(&old, &valid, 1, b"legacy");
++    put(&old, &invalid, 2, b"wrong identity");
++    old.write_soon(&oversized, vec![0; 1025]).unwrap();
++    assert!(cache.holds(&valid));
++    assert_eq!(get(&cache, &valid, 1), Lookup::Hit(data(1, b"legacy")));
++    assert_eq!(get(&cache, &invalid, 1), Lookup::Absent);
++    assert_eq!(get(&cache, &oversized, 3), Lookup::Absent);
++    put(&cache, &valid, 1, b"discarded");
++    cache.sweep(&AtomicBool::new(false));
++    assert!(!primary.exists());
++    assert_eq!(get(&old, &valid, 1), Lookup::Hit(data(1, b"legacy")));
++    assert_eq!(
++        get(&old, &invalid, 2),
++        Lookup::Hit(data(2, b"wrong identity"))
++    );
++    assert_eq!(
++        fs::metadata(old.directory().entry_path(&oversized))
++            .unwrap()
++            .len(),
++        1025
++    );
++}
+--- a/adapter/bridge/NativeMetalObjects.rs
++++ b/adapter/bridge/NativeMetalObjects.rs
+@@ -199,15 +199,33 @@
+ /// `loader` and `cache` are C strings.
+ #[unsafe(no_mangle)]
+ pub unsafe extern "C" fn nmb_device_open(loader: *const c_char, cache: *const c_char) -> *mut NmbDevice {
++    if cache.is_null() {
++        return guard(std::ptr::null_mut(), || Err("loader and cache are required".into()));
++    }
++    // SAFETY: the caller's contract.
++    unsafe { nmb_device_open_with_legacy_cache(loader, cache, std::ptr::null()) }
++}
++
++/// # Safety
++/// `loader` is a C string. `cache` is a C string or null for memory-only writes.
++/// `legacy`, when non-null, is a C string for a read-only fallback.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn nmb_device_open_with_legacy_cache(
++    loader: *const c_char, cache: *const c_char, legacy: *const c_char,
++) -> *mut NmbDevice {
+     guard(std::ptr::null_mut(), || {
+-        if loader.is_null() || cache.is_null() {
++        if loader.is_null() {
+             return Err("loader and cache are required".into());
+         }
+         // SAFETY: the caller's contract.
+-        let (loader, cache) = unsafe { (CStr::from_ptr(loader), CStr::from_ptr(cache)) };
++        let path = |pointer: *const c_char| (!pointer.is_null()).then(|| {
++            PathBuf::from(unsafe { CStr::from_ptr(pointer) }.to_string_lossy().into_owned())
++        });
+         let mut options = DeviceOptions::default();
+-        options.loader = Some(PathBuf::from(loader.to_string_lossy().into_owned()));
+-        options.shader_cache = metal2vulkan_runtime::ShaderCacheOptions::in_directory(cache.to_string_lossy().into_owned());
++        options.loader = path(loader);
++        options.shader_cache.directory = path(cache);
++        options.shader_cache.legacy_directory = path(legacy);
++        options.shader_cache.read_only = cache.is_null();
+         options.messages = Some(MessageSink::new(observe_message));
+         // A texture over host pages or a buffer whose rows lie apart is an image over the bytes, rendered or written too: the window
+         // server's surfaces and padded framebuffers (3048x2032 BGRA8 at 12288-byte rows, int-251) were otherwise copied in and out of a
+@@ -219,8 +237,10 @@
+         options.policy.pipeline_waits = metal2vulkan::device::PipelineWaitPolicy::Exact;
+         // Every texture given a shadow image is announced with why no image aliases its bytes (`shadow.log`).
+         options.announce_each.insert(metal2vulkan_runtime::Degradation::ShadowedTexture);
+-        let _ = SHADOW_LOG.set(PathBuf::from(cache.to_string_lossy().into_owned()).join("shadow.log"));
+         let device = Device::system_default_with(&options).map_err(e("device"))?;
++        if let Some(directory) = &options.shader_cache.directory {
++            let _ = SHADOW_LOG.set(directory.join("shadow.log"));
++        }
+         // No caller moves or detaches the pages of a no-copy buffer (the frontend has no rebind or detach): the encoders log no calls
+         // to encode again and hold no surface's buffer per command, which every frame of the render server paid for.
+         device.refuse_rebinds();

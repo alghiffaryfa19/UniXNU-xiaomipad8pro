@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Build: c++ -std=c++20 -Wall -Wextra -Werror -g -fsanitize=address,undefined -fno-sanitize-recover=all -D_Static_assert=static_assert -I.. -I../../include -x c++ cp_safety_invariants_host.cpp ../ChargePolicy.c ../ChargePumpSession.c ../ChargeMipps.c -o /tmp/cp_safety_invariants_host && /tmp/cp_safety_invariants_host
+// Build: c++ -std=c++20 -Wall -Wextra -Werror -Wno-missing-field-initializers -g -fsanitize=address,undefined -fno-sanitize-recover=all -D_Static_assert=static_assert -I.. -I../../include -x c++ cp_safety_invariants_host.cpp ../ChargePolicy.c ../ChargePumpSession.c ../ChargeMipps.c -o /tmp/cp_safety_invariants_host && /tmp/cp_safety_invariants_host
 //
 // B4 offline check. Only the observations, firmware acknowledgements and SC8541 bus are modeled.
 // The owner-attended gate remains on hold. The host worker orders a CP pass before its buck pass.

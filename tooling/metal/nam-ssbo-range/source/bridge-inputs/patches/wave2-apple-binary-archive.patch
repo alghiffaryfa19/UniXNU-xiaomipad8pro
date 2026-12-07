@@ -1,0 +1,255 @@
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/binary_archive/apple.rs
+@@ -0,0 +1,117 @@
++//! Recognition of Apple binary archives. Compiled Apple GPU code stays opaque.
++
++const AIR: u32 = 0x0100_0017;
++const APPLE_GPU: u32 = 0x0100_0013;
++const MH_GPU_ARCHIVE: u32 = 13;
++const LC_SEGMENT_64: u32 = 0x19;
++
++pub(super) fn valid(bytes: &[u8]) -> bool {
++    let universal = match bytes.get(..4) {
++        Some([0xca, 0xfe, 0xba, 0xbe]) => false,
++        Some([0xcb, 0xfe, 0xba, 0xbe]) => true,
++        _ => return false,
++    };
++    slices(bytes, universal).unwrap_or(false)
++}
++
++fn slices(bytes: &[u8], universal: bool) -> Option<bool> {
++    let count = be32(bytes, 4)? as usize;
++    let table_end = 8usize.checked_add(count.checked_mul(20)?)?;
++    let table = bytes.get(8..table_end)?;
++    let mut ranges = Vec::new();
++    let mut has_native = false;
++    for record in table.chunks_exact(20) {
++        let cpu = be32(record, 0)?;
++        let start = be32(record, 8)? as usize;
++        let size = be32(record, 12)? as usize;
++        let end = start.checked_add(size)?;
++        let slice = bytes.get(start..end)?;
++        if start < table_end || slice.is_empty() {
++            return Some(false);
++        }
++        match cpu {
++            APPLE_GPU => {
++                native_slice(slice)?;
++                has_native = true;
++            }
++            AIR if universal => {
++                metallib(slice)?;
++            }
++            _ => return Some(false),
++        }
++        ranges.push((start, end));
++    }
++    ranges.sort_unstable();
++    Some(has_native && ranges.windows(2).all(|pair| pair[0].1 <= pair[1].0))
++}
++
++fn native_slice(bytes: &[u8]) -> Option<()> {
++    if bytes.get(..4)? != b"\xcf\xfa\xed\xfe"
++        || le32(bytes, 4)? != APPLE_GPU
++        || le32(bytes, 12)? != MH_GPU_ARCHIVE
++    {
++        return None;
++    }
++    let count = le32(bytes, 16)?;
++    let end = 32usize.checked_add(le32(bytes, 20)? as usize)?;
++    let mut commands = bytes.get(32..end)?;
++    let mut found = false;
++    for _ in 0..count {
++        let command = le32(commands, 0)?;
++        let size = le32(commands, 4)? as usize;
++        if size < 8 {
++            return None;
++        }
++        let body = commands.get(..size)?;
++        if command == LC_SEGMENT_64 {
++            let count = le32(body, 64)? as usize;
++            let sections = body.get(72..72usize.checked_add(count.checked_mul(80)?)?)?;
++            for section in sections.chunks_exact(80) {
++                if &section[..16] == b"__metallib\0\0\0\0\0\0"
++                    && &section[16..32] == b"__TEXT\0\0\0\0\0\0\0\0\0\0"
++                {
++                    let start = le32(section, 48)? as usize;
++                    let len = usize::try_from(le64(section, 40)?).ok()?;
++                    if start < end || found {
++                        return None;
++                    }
++                    metallib(bytes.get(start..start.checked_add(len)?)?)?;
++                    found = true;
++                }
++            }
++        }
++        commands = commands.get(size..)?;
++    }
++    (commands.is_empty() && found).then_some(())
++}
++
++fn metallib(bytes: &[u8]) -> Option<()> {
++    let header = bytes.get(..88)?;
++    if &header[..4] != b"MTLB" {
++        return None;
++    }
++    let size = usize::try_from(le64(header, 16)?).ok()?;
++    if size < header.len() || size > bytes.len() {
++        return None;
++    }
++    for field in [24, 40, 56, 72] {
++        let offset = le64(header, field)?;
++        let len = le64(header, field + 8)?;
++        if offset < header.len() as u64 || offset.checked_add(len)? > size as u64 {
++            return None;
++        }
++    }
++    Some(())
++}
++
++fn be32(bytes: &[u8], at: usize) -> Option<u32> {
++    Some(u32::from_be_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
++}
++
++fn le32(bytes: &[u8], at: usize) -> Option<u32> {
++    Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
++}
++
++fn le64(bytes: &[u8], at: usize) -> Option<u64> {
++    Some(u64::from_le_bytes(bytes.get(at..at + 8)?.try_into().ok()?))
++}
+--- a/crates/metal2vulkan-runtime/src/binary_archive/container.rs
++++ b/crates/metal2vulkan-runtime/src/binary_archive/container.rs
+@@ -179,12 +179,19 @@
+     }
+ }
+ 
+-/// The archive in the file `path`.
+-pub(crate) fn read(path: &Path) -> Result<Contents, Error> {
+-    std::fs::read(path)
+-        .ok()
+-        .and_then(|bytes| decode(&bytes))
+-        .ok_or_else(|| invalid_file(path))
++/// The archive in the file `path`. A foreign archive retains its original bytes, but cannot
++/// supply translated artifacts or satisfy a Metal archive key on this device.
++pub(crate) fn read(path: &Path) -> Result<(Contents, Option<Vec<u8>>), Error> {
++    let bytes = std::fs::read(path).map_err(|_| invalid_file(path))?;
++    if bytes.starts_with(MAGIC) {
++        return decode(&bytes)
++            .map(|contents| (contents, None))
++            .ok_or_else(|| invalid_file(path));
++    }
++    if super::apple::valid(&bytes) {
++        return Ok((Contents::default(), Some(bytes)));
++    }
++    Err(invalid_file(path))
+ }
+ 
+ /// Write `bytes`, an archive's encoding, to the file `url`, replacing what is there.
+--- a/crates/metal2vulkan-runtime/src/binary_archive/mod.rs
++++ b/crates/metal2vulkan-runtime/src/binary_archive/mod.rs
+@@ -20,32 +20,37 @@
+ //!   the archive keys of its stages. Adding twice keeps one copy.
+ //! - **Files.** An archive is read whole from its descriptor's file (`container.rs`) and written
+ //!   through a temporary file and a rename. An archive of another profile or build loads, and
+-//!   its entries miss, as Metal's archive of another device or OS does. Labels are not written,
++//!   its entries miss, as Metal's archive of another device or OS does. Apple device archives
++//!   also load as foreign caches. A cache miss follows the normal compilation path, and a
++//!   strict lookup still misses. Serialization preserves an unmodified Apple archive. After a
++//!   pipeline is added it writes the translated artifacts in the runtime's own format.
++//!   Labels are not written,
+ //!   as Metal's are not.
+ //! - **Differences from Metal**, accepted (docs/API.md §10): the file is read whole at load, so an
+ //!   archive serializes after its file was deleted, where Metal's fails; and a file is a path,
+ //!   so a URL that is not a file cannot be named, where Metal answers it as an invalid URL.
+ 
++mod apple;
+ pub(super) mod container;
+ pub(super) mod metal_key;
+ 
++use super::Device;
+ use super::device::lock;
+ use super::error::{
+-    invalid, ArchivedPipeline, BinaryArchiveError, BinaryArchiveMiss, Error, Problem,
++    ArchivedPipeline, BinaryArchiveError, BinaryArchiveMiss, Error, Problem, invalid,
+ };
+ use super::pipeline::{
+     ComputePipelineState, GraphicsState, PipelineOption, PipelineOptions, TileState,
+ };
+ use super::shader_cache::EntryKind;
+-use super::Device;
+ use container::{Contents, Place};
++use metal_key::VertexKind;
+ use metal2vulkan::cache::{Hash256, PipelineArtifact, PipelineKey};
+ use metal2vulkan::library::{CompiledFunction, FunctionCompileKey};
+ use metal2vulkan::pipeline::{
+     ComputePipeline, ComputePipelineDescriptor, RenderPipeline, RenderPipelineDescriptor,
+     StageSource, TileRenderPipelineDescriptor,
+ };
+-use metal_key::VertexKind;
+ use std::cell::RefCell;
+ use std::path::{Path, PathBuf};
+ use std::sync::{Arc, Mutex};
+@@ -73,6 +78,7 @@
+     device: Device,
+     label: Mutex<Option<String>>,
+     contents: Mutex<Contents>,
++    apple_archive: Option<Vec<u8>>,
+ }
+ 
+ impl std::fmt::Debug for BinaryArchive {
+@@ -104,14 +110,15 @@
+         &self,
+         descriptor: &BinaryArchiveDescriptor,
+     ) -> Result<BinaryArchive, Error> {
+-        let contents = match &descriptor.url {
+-            None => Contents::default(),
++        let (contents, apple_archive) = match &descriptor.url {
++            None => (Contents::default(), None),
+             Some(path) => container::read(path)?,
+         };
+         Ok(BinaryArchive(Arc::new(Shared {
+             device: self.clone(),
+             label: Mutex::new(None),
+             contents: Mutex::new(contents),
++            apple_archive,
+         })))
+     }
+ }
+@@ -218,13 +225,18 @@
+     /// `url`, for one) `BinaryArchive(Write)`, as Metal answers each (measured on an M3 Max and
+     /// an M4).
+     pub fn serialize_to_url(&self, url: &Path) -> Result<(), Error> {
+-        let bytes = {
+-            let contents = lock(&self.0.contents);
+-            if contents.is_empty() {
+-                return Err(Error::BinaryArchive(BinaryArchiveError::NothingToSerialize));
+-            }
+-            container::encode(&contents)
+-        };
++        let contents = lock(&self.0.contents);
++        if contents.is_empty() {
++            drop(contents);
++            let original = self
++                .0
++                .apple_archive
++                .as_deref()
++                .ok_or(Error::BinaryArchive(BinaryArchiveError::NothingToSerialize))?;
++            return container::write(original, url);
++        }
++        let bytes = container::encode(&contents);
++        drop(contents);
+         container::write(&bytes, url)
+     }
+ 
+--- a/crates/metal2vulkan-runtime/src/tests/binary_archive.rs
++++ b/crates/metal2vulkan-runtime/src/tests/binary_archive.rs
+@@ -193,7 +193,7 @@
+     fs::write(&path, b"an older file").unwrap();
+     let contents = contents();
+     container::write(&container::encode(&contents), &path).unwrap();
+-    assert_eq!(container::read(&path), Ok(contents));
++    assert_eq!(container::read(&path), Ok((contents, None)));
+     assert_eq!(
+         scratch.names(),
+         ["archive.bin"],

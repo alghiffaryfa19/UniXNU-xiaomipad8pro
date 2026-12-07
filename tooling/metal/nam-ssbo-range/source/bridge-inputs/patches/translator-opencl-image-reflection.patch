@@ -1,0 +1,24 @@
+--- a/crates/metal2vulkan/src/reflection/types.rs
++++ b/crates/metal2vulkan/src/reflection/types.rs
+@@ -86,7 +86,8 @@
+ ];
+ 
+ /// The texture an MSL texture type names (`texture2d<float, sample>`, `depth2d<float, read>`),
+-/// or `None` for any other spelling.
++/// or `None` for any other spelling. OpenCL's image arguments carry an
++/// `unknown` texel type because the read or write operation chooses it.
+ pub(super) fn texture(name: &str) -> Option<Texture> {
+     let (template, rest) = name.split_once('<')?;
+     let args = rest.strip_suffix('>')?;
+@@ -94,7 +95,10 @@
+     let (_, texture_type, depth) = TEXTURES.iter().find(|(t, _, _)| *t == template)?;
+     Some(Texture {
+         texture_type: *texture_type,
+-        data_type: data_type(component)?,
++        data_type: match component {
++            "unknown" => DataType::None,
++            _ => data_type(component)?,
++        },
+         depth: *depth,
+     })
+ }

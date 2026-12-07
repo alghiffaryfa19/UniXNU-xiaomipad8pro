@@ -1,0 +1,2113 @@
+--- a/crates/metal2vulkan-runtime/src/indirect_command_buffer.rs
++++ b/crates/metal2vulkan-runtime/src/indirect_command_buffer.rs
+@@ -291,7 +291,7 @@
+ 
+     /// Whether commands inherit every render state macOS 26 lets a buffer leave to them, and
+     /// every one Apple's private properties do.
+-    fn inherits_render_states(&self) -> bool {
++    pub(super) fn inherits_render_states(&self) -> bool {
+         self.inherit_depth_stencil_state
+             && self.inherit_depth_bias
+             && self.inherit_depth_clip_mode
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -5442,7 +5442,7 @@
+                     shadow: shadow.clone(),
+                 },
+                 (layout.clone(), bare.clone()),
+-                pass_shadows,
++                (pass_shadows, core.uses().tracked_in(PASS_DRAW_STAGES)),
+                 core.command_buffer().state().open_encoder_place(),
+             ));
+             // The steps' objects, held with the pass until the command buffer completes.
+--- a/crates/metal2vulkan-runtime/src/render/executions.rs
++++ b/crates/metal2vulkan-runtime/src/render/executions.rs
+@@ -60,12 +60,10 @@
+ //!   whose addresses resolve against the resources the command buffer's encoders made resident,
+ //!   every encoder's, before the call or after it (`residency.rs`), then against the device's live
+ //!   buffers Metal reaches unnamed (`live_buffers.rs`), as a compute command's do; its functions
+-//!   reach those resources too. Where the pass has a shadowed texture, an execution whose command
+-//!   buffer made resident, past what its encoder had at the call, a shadowed texture or a
+-//!   resource whose bytes or image meet the truth of a shadowed texture the pass copies is refused
+-//!   (`NotImplemented(IndirectRenderCommands)`): the copies around the pass's instances follow what
+-//!   the call gathered (`render/shadows.rs`). Others (the records of an indirect command buffer
+-//!   a kernel wrote, a buffer of other bytes) change no copy. An address in none of them (a
++//!   reach those resources too. The pass prepares copies of an independent, tracked private
++//!   shadow first declared by a later encoder when its draws read the shadow and its backing
++//!   stays unchanged throughout the pass. A late write to a shadow's backing still requires
++//!   merge planning by the encoder (`render/shadows.rs`). An address in none of them (a
+ //!   no-copy buffer or a heap's buffer no command buffer's commands used yet) misses (the slot
+ //!   unbound, reading zero, counted in the execution report), and an unset buffer reads zero, as
+ //!   Metal's did. A command with no draw, no pipeline state, no vertices, indices, patches or
+@@ -313,7 +311,7 @@
+ use crate::render_state::EncoderState;
+ use crate::render_target::{self, Feedback, PassShape, Position, RenderPassObject};
+ use crate::render_values::DrawPrimitiveType;
+-use crate::residency::{every_render_stage, Residency};
++use crate::residency::{every_render_stage, Residency, Used};
+ use crate::resource::ResourceKey;
+ use crate::sample_planes::{PlanesCommands, PlanesStep};
+ use crate::sampler::ArgumentSamplers;
+@@ -1992,15 +1990,19 @@
+         &self,
+         core: EncoderCore,
+         (command_buffer, residency): (&CommandBuffer, &Residency),
+-        (step, gpu): (bool, Option<&GpuForm>),
++        (step, gpu, late_reads): (bool, Option<&GpuForm>, &[ShadowUse]),
+         found: &mut Found,
+         (storage, rendered): (PassStorage, &mut Rendered),
+     ) -> Result<Recorded, Error> {
+         let snapshot = &self.snapshot;
+         let device = command_buffer.device().clone();
+         if let Some(form) = gpu {
+-            let encoder =
+-                self.record_gpu(core, (command_buffer, residency), form, (storage, rendered))?;
++            let encoder = self.record_gpu(
++                core,
++                (command_buffer, residency),
++                (form, late_reads),
++                (storage, rendered),
++            )?;
+             return self.finish(encoder, found, rendered, &device);
+         }
+         let (commands, faults) = self.commands(&device, step)?;
+@@ -2056,6 +2058,9 @@
+             (storage, layout, residency),
+             forms,
+         );
++        // A draw can only use a late shadow for reading. The ordinary draw coverage check
++        // still refuses any write through it, or a shadow that has no copy planned.
++        encoder.gathering().add(late_reads, &[]);
+         let inherited = self.icb.descriptor().inherit_buffers;
+         for (record, own) in commands.into_iter().flatten() {
+             // A command's barrier: its draw records into the execution's next run, which its
+@@ -2648,6 +2653,8 @@
+     /// or tile dispatches use (`render/shadows.rs`, `shadows::pass_shadows`): the copies around
+     /// its instances follow the bytes each execution's call gathered.
+     shadows: Vec<Arc<ShadowCopies>>,
++    /// Accesses of the pass's already-recorded draws, before execution replay adds its own.
++    encoded_draw_uses: Vec<Use<ResourceKey>>,
+     /// What the commit made ahead for the host step that records it (`ahead.rs`), once made.
+     ahead: OnceLock<Arc<Ahead>>,
+     /// The makings its executions' settle at commit handed to the device's pool
+@@ -2716,7 +2723,7 @@
+         (executions, pending): (Vec<RenderExecution>, Vec<PendingDraw>),
+         storage: PassStorage,
+         (layout, bare): (PassLayout, Option<PassLayout>),
+-        shadows: Vec<Arc<ShadowCopies>>,
++        (shadows, encoded_draw_uses): (Vec<Arc<ShadowCopies>>, Vec<Use<ResourceKey>>),
+         encoder: usize,
+     ) -> DeferredPass {
+         DeferredPass {
+@@ -2732,6 +2739,7 @@
+             layout,
+             bare,
+             shadows,
++            encoded_draw_uses,
+             ahead: OnceLock::new(),
+             settled: Mutex::new(Vec::new()),
+             on_gpu: Mutex::new(Vec::new()),
+@@ -2912,23 +2920,11 @@
+             *lock(&self.cause) = Some(cause);
+             Ok(None)
+         };
+-        if self.executions.iter().any(|e| e.range.indirect()) {
+-            let rule = "an execution of the pass reads its range from a buffer";
+-            return declined(HostStepCause::Rule(rule));
+-        }
+-        // A pass with a shadowed texture runs as any other, its copies around its instances
+-        // (`render/shadows.rs`), unless its commands may reach a shadow's truth past what their
+-        // calls gathered, which the host step refuses too (`record_forms`).
+         let residency = command_buffer.residency()?;
+-        if self.reaches_past_its_copies(command_buffer.device(), &residency) {
+-            let rule = "the command buffer made resident, past an execution's call, what meets \
+-                        the truth of a shadowed texture the pass copies";
+-            return declined(HostStepCause::Rule(rule));
+-        }
+         let mut core = EncoderCore::segment(command_buffer, false)?;
+         let mut forms = Vec::with_capacity(self.executions.len());
+         for execution in &self.executions {
+-            if !execution.icb.gpu_written() {
++            if !execution.icb.gpu_written() && !execution.range.indirect() {
+                 forms.push(None);
+                 continue;
+             }
+@@ -2945,7 +2941,15 @@
+             let rule = "a pipeline state the pass draws with is being made or failed to make";
+             return declined(HostStepCause::Rule(rule));
+         }
+-        let recorded = self.record_forms(command_buffer, false, &forms)?;
++        let recorded = match self.record_forms(command_buffer, false, &forms) {
++            Ok(recorded) => recorded,
++            Err(Error::NotImplemented(RuntimeGap::IndirectRenderCommands)) => {
++                return declined(HostStepCause::Rule(
++                    "the pass needs a late shadow or another render run",
++                ));
++            }
++            Err(error) => return Err(error),
++        };
+         let decided = (self.executions.iter().zip(&forms)).filter_map(|(execution, form)| {
+             Some((Arc::clone(execution.icb.written()), form.as_ref()?.decided))
+         });
+@@ -3016,9 +3020,8 @@
+         // encoder's resources then: one made resident beyond them that may touch a shadowed
+         // texture's truth is refused.
+         let residency = command_buffer.residency()?;
+-        if self.reaches_past_its_copies(command_buffer.device(), &residency) {
+-            return Err(Error::NotImplemented(RuntimeGap::IndirectRenderCommands));
+-        }
++        let (mut late_reads, late_storage) =
++            self.late_shadow_uses(command_buffer.device(), &residency);
+         // Its tile dispatches' pipelines, waiting for those being made; a failed one fails the
+         // command buffer (`render/pending_tile.rs`).
+         let tiles = self.steps.tiles_made(command_buffer)?;
+@@ -3040,7 +3043,7 @@
+             let back = execution.record(
+                 core,
+                 (command_buffer, &residency),
+-                (step, gpu),
++                (step, gpu, &late_reads),
+                 &mut found,
+                 (storage, &mut rendered),
+             )?;
+@@ -3245,6 +3248,48 @@
+         if let Some(held) = self.held {
+             core.cut_before(held)?;
+         }
++        // A shadow introduced by later residency can be prepared before the first instance
++        // if draws only read it and its backing stays stable. Use the recorded draws' accesses:
++        // a later heap declaration can cover a shadow's bytes without any draw writing them.
++        if !late_reads.is_empty() || !late_storage.is_empty() {
++            let replay_uses = core
++                .uses()
++                .tracked_in(vk::PipelineStageFlags2::from_raw(u64::MAX));
++            let writes = replay_uses
++                .iter()
++                .chain(&uses)
++                .chain(self.encoded_draw_uses.iter())
++                .filter(|used| !used.write.is_empty());
++            late_reads.retain(|read| {
++                replay_uses
++                    .iter()
++                    .any(|used| used.key == read.copies.shadow_key)
++            });
++            for read in &late_reads {
++                if writes
++                    .clone()
++                    .any(|used| used.key == read.copies.shadow_key || read.copies.meets(used))
++                {
++                    return Err(Error::NotImplemented(RuntimeGap::IndirectRenderCommands));
++                }
++            }
++            for late in &late_storage {
++                let conflict = self.shadows.iter().any(|known| {
++                    known.meets(late)
++                        && replay_uses.iter().any(|used| {
++                            used.key == late.key
++                                && !used.write.is_empty()
++                                && used.range.overlaps(&late.range)
++                                && known.meets(used)
++                        })
++                });
++                if conflict {
++                    return Err(Error::NotImplemented(RuntimeGap::IndirectRenderCommands));
++                }
++            }
++            let copies = core.plan_shadows(&late_reads, &[])?;
++            core.shadow_copies(&copies);
++        }
+         let steps = &self.steps;
+         let first = self.first;
+         let shadow_copies = shadow_copies.as_ref();
+@@ -3357,10 +3402,6 @@
+         let Ok(residency) = command_buffer.residency() else {
+             return made;
+         };
+-        // The step refuses such a pass (`record`).
+-        if self.reaches_past_its_copies(command_buffer.device(), &residency) {
+-            return made;
+-        }
+         let Ok(mut core) = EncoderCore::segment(command_buffer, false) else {
+             return made;
+         };
+@@ -3380,18 +3421,57 @@
+         made
+     }
+ 
+-    /// Whether an execution's commands may reach, through `residency` (the command buffer's), a
+-    /// resource its call did not gather that may touch the truth of a shadowed texture the pass
+-    /// copies around its instances (`shadows::meets_truths`): those copies follow what each call
+-    /// gathered (`render/shadows.rs`), so the pass is refused. A resource no shadow's truth shares
+-    /// (the records of an indirect command buffer a kernel wrote, a buffer of other bytes) changes
+-    /// none of them.
+-    fn reaches_past_its_copies(&self, device: &Device, residency: &Residency) -> bool {
+-        !self.shadows.is_empty()
+-            && self.executions.iter().any(|execution| {
+-                (residency.past(&execution.snapshot.residency))
+-                    .any(|used| super::shadows::meets_truths(device, &self.shadows, used))
+-            })
++    /// Late residency contributes two kinds of access to plan when the actual draws are known:
++    /// readable independent shadow images, and raw storage that might alias an existing shadow.
++    fn late_shadow_uses(
++        &self,
++        device: &Device,
++        residency: &Residency,
++    ) -> (Vec<ShadowUse>, Vec<Use<ResourceKey>>) {
++        let mut reads = Vec::new();
++        let mut storage = Vec::new();
++        if self.executions.is_empty() {
++            return (reads, storage);
++        }
++        for used in residency.resources() {
++            if !self
++                .executions
++                .iter()
++                .any(|execution| !execution.snapshot.residency.contains(used))
++            {
++                continue;
++            }
++            if let Used::Texture(texture) = used {
++                if let Some(copies) = texture.shadow() {
++                    let alias = self
++                        .shadows
++                        .iter()
++                        .any(|had| had.shadow_key != copies.shadow_key && had.shares_truth(copies));
++                    if !alias && copies.late_private_read() {
++                        shadow::join(
++                            &mut reads,
++                            &ShadowUse {
++                                copies: Arc::clone(copies),
++                                writes: false,
++                                overwrites: false,
++                                kept: false,
++                                area: None,
++                                loads: None,
++                            },
++                        );
++                    }
++                    continue;
++                }
++            }
++            if !self.shadows.is_empty() {
++                storage.extend(
++                    super::shadows::late_storage(device, used)
++                        .into_iter()
++                        .filter(|used| self.shadows.iter().any(|known| known.meets(used))),
++                );
++            }
++        }
++        (reads, storage)
+     }
+ 
+     /// Announce, once per device, that a host step records the pass, naming the rule that kept
+--- a/crates/metal2vulkan-runtime/src/render/executions/gpu.rs
++++ b/crates/metal2vulkan-runtime/src/render/executions/gpu.rs
+@@ -5,40 +5,18 @@
+ //! `render/executions.rs`), which the device announces (`Degradation::HostReplayedIndirectCommands`),
+ //! naming the first rule below that the pass broke ([`HostStepCause`]).
+ //!
+-//! - **What takes it** ([`RenderExecution::gpu_form`]), decided at commit from the call and from
+-//!   what the buffer's records may hold (`written_commands.rs`), never from the records: an
+-//!   execution of a range given at the call, not empty, with no visibility result mode set, whose
+-//!   caller's check, if it has one (`execute_commands_in_buffer_checked`), has nothing to see
+-//!   there (`IndirectCommandCheckNeeds`: no draw of points, a primitive type the writes do not
+-//!   state counting as one, where it looks for them; the encoder's state encodes no indirect
+-//!   commands, where it looks for such states), so it is never called; of a buffer of draws of
+-//!   primitives alone (`IndirectCommandType::DRAW`) that inherits the encoder's pipeline state
+-//!   and not its buffers, and whose records the CPU and every encoder that made it resident for
+-//!   writing may fill with draws of one primitive type, buffers, resets and cleared barriers
+-//!   alone; in a pass whose fragment stages wrote no bytes before the call (no copy of them is
+-//!   read, `render/pass_start_reads.rs`), with no tile threadgroup memory argument set, and where
+-//!   the pass has a shadowed texture, whose command buffer made resident past the call nothing
+-//!   that meets a shadowed texture's truth (`shadows::meets_truths`), as the host step's rule.
+-//!   The state is one the pass takes (`check_pipeline`), neither a tessellation nor a mesh one,
+-//!   whose fragment function writes no memory, nor its vertex function where it rasterizes (no
+-//!   command's draw waits on another's, `render_target::after_geometry_writes`), and whose vertex
+-//!   function fetches no attribute; its replay variant (`VariantKey::replay_bindings`) compiles
+-//!   and draws in the execution's instance as one indirect draw whose arguments the
+-//!   device reads (`DrawCommands::indirect_needs_arguments` clear): no amplification drawn apart,
+-//!   view, rate map, fragment imageblock, fetched or storage attachment, shader-side stencil or
+-//!   depth test, or color in another format. And the device has device addresses
+-//!   (`bind::draw_replay_preprocess`).
+-//! - **What runs.** Before the pass, the replay's preprocess (`bind::draw_replay_module`, an
+-//!   owned kernel) over the range: it reads each record where the GPU and the CPU left it, checks
+-//!   it as the host's decode does, and writes the command's vertex and fragment slot tables and
+-//!   its `VkDrawIndirectCommand` into the scratch, a region of the command buffer's upload arena;
+-//!   then a barrier from everything before to everything after. In the execution's instance, one
+-//!   draw per command, in order, of the inherited state's replay variant: the first command's
+-//!   draws through the encoder's draw (`RenderCommandEncoder::draw`, `BufferForms::Replay`), which
+-//!   binds the pipeline, the sets, the dynamic state and the push constants with its slot tables,
+-//!   and each later command's pushes its own slot tables and draws (`vkCmdDrawIndirect` of one
+-//!   draw at its arguments). Its `vertex_id`, `instance_id` and `base_instance` are the command's
+-//!   own, as Metal's.
++//! - **Eligibility.** The execution inherits its pipeline and the encoder's fixed render state.
++//!   The known writers restrict the commands to one primitive type, resets, buffer bindings and
++//!   cleared barriers. Visibility queries, observable command checks, and pass state requiring
++//!   separate draws retain host replay. An indexed list can merge when the device can load both
++//!   index widths by address. A range in a buffer is bounded by the ICB capacity and the scratch
++//!   budget. A nonmerged range from a buffer records one draw per slot and is limited to 256
++//!   slots. These bounds leave large or variable-state executions to the existing host replay.
++//! - **Preprocess.** The compute pass reads the execution range and the ICB words after their
++//!   producers. It validates the active slots, resolves buffer and index addresses, and writes
++//!   argument records and slot tables. Inherited buffers use one shared table per stage. The
++//!   consumer uses the recorded ordinary indirect draws or, for a merged list, two draws whose
++//!   counts the merge passes generate.
+ //! - **Shadowed textures.** In a pass with one, the pass's copies go around its instances as for
+ //!   the host step and any draw (`render/shadows.rs`): a shadow is copied in before the instance
+ //!   that reads it and copied back, or merged, after the pass where it writes it; the commands'
+@@ -95,13 +73,14 @@
+ use crate::Device;
+ use crate::RenderPipelineState;
+ use ash::vk;
++use metal2vulkan::bind::indirect_commands::{BufferBinding, BufferStage};
+ use metal2vulkan::bind::{
+     draw_replay_draw, draw_replay_merges, draw_replay_preprocess, draw_replay_primitive_type,
+     draw_replay_slots, draw_replay_state, BindState, DrawCall, DrawMergeModule, DrawReplay,
+     DrawReplayLayout, DrawReplayPreprocess, IndirectRef, MergePhase, NeutralResource, PushHole,
+     DRAW_ARGUMENT_BYTES,
+ };
+-use metal2vulkan::metal::PrimitiveType;
++use metal2vulkan::metal::{IndirectCommandType, PrimitiveType};
+ use metal2vulkan::pipeline::CommandWrites;
+ 
+ /// An execution's GPU form, decided at commit ([`RenderExecution::gpu_form`]).
+@@ -166,12 +145,9 @@
+             let PushHole::RootTableAddress { stages, offset } = *hole else {
+                 continue;
+             };
+-            if self.layout.merged.is_some() {
+-                return Err(internal("a merged draw's slot table at a hole"));
+-            }
+             let stages: vk::ShaderStageFlags = stages.into();
+             let table = match stages {
+-                vk::ShaderStageFlags::VERTEX => Table::Vertex,
++                vk::ShaderStageFlags::VERTEX if self.layout.merged.is_none() => Table::Vertex,
+                 vk::ShaderStageFlags::FRAGMENT => Table::Fragment,
+                 _ => return Err(internal("a replayed draw's slot table of several stages")),
+             };
+@@ -306,10 +282,20 @@
+                 commands.clone(),
+                 true,
+             );
++            if form.is_ok() || self.is_indexed() {
++                return (back, form);
++            }
+             core = back;
+-            if let Ok(form) = form {
+-                return (core, Ok(form));
+-            }
++        }
++        if self.range.indirect() && self.icb.size() > 256 {
++            // The fallback records one Vulkan draw for each slot. A GPU-provided length
++            // has no CPU upper bound beyond the buffer's capacity.
++            return (
++                core,
++                Err(HostStepCause::Rule(
++                    "a large indirect range needs a merged draw",
++                )),
++            );
+         }
+         self.form_of(core, inputs, (pipeline, state), commands, false)
+     }
+@@ -365,10 +351,13 @@
+             true => Ok(()),
+             false => Err(HostStepCause::Rule(rule)),
+         };
+-        let ExecutionRange::Fixed(range) = &self.range else {
+-            return Err(HostStepCause::Rule(
+-                "the execution reads its range from a buffer",
+-            ));
++        let range = match &self.range {
++            ExecutionRange::Fixed(range) => range.clone(),
++            ExecutionRange::Indirect(_) => {
++                let count = u32::try_from(self.icb.size())
++                    .map_err(|_| HostStepCause::Rule("the buffer holds 2^32 commands or more"))?;
++                0..count
++            }
+         };
+         let descriptor = self.icb.descriptor();
+         let written = self.icb.written().writes();
+@@ -378,16 +367,51 @@
+             descriptor.inherit_pipeline_state,
+             descriptor.inherit_buffers,
+         );
+-        let primitive_type =
+-            draw_replay_primitive_type(descriptor.command_types, inherits, written)
+-                .map_err(HostStepCause::Replay)?;
++        rule(
++            descriptor.inherits_render_states(),
++            "commands set their own render state",
++        )?;
++        let primitive_type = if self.is_indexed() {
++            rule(inherits.0, "commands set their own pipeline state")?;
++            let allowed = CommandWrites::DRAW_INDEXED
++                | CommandWrites::BUFFER
++                | CommandWrites::RESET
++                | CommandWrites::CLEAR_BARRIER;
++            rule(
++                written.operations & !allowed == 0,
++                "the indexed records may carry other operations",
++            )?;
++            rule(
++                written.may(CommandWrites::DRAW_INDEXED),
++                "the records have no indexed draws",
++            )?;
++            rule(
++                written.primitive_types.count_ones() == 1,
++                "indexed commands can draw several primitive types",
++            )?;
++            let primitive = PrimitiveType::try_from(written.primitive_types.trailing_zeros())
++                .map_err(|_| HostStepCause::Rule("an unknown indexed primitive type"))?;
++            rule(
++                draw_replay_merges(primitive),
++                "indexed commands may use primitive restart",
++            )?;
++            primitive
++        } else {
++            // Inherited buffers are kept in one table per stage rather than repeated per command.
++            draw_replay_primitive_type(descriptor.command_types, (inherits.0, false), written)
++                .map_err(HostStepCause::Replay)?
++        };
+         self.check_has_nothing_to_see(written)?;
+         rule(!self.reaches_tile_memory(), "the pass reaches tile memory")?;
+         rule(
+             !self.snapshot.pass_start.fragment_wrote(),
+             "the pass's fragment functions wrote memory before the execution",
+         )?;
+-        Ok((written, primitive_type, range.clone()))
++        Ok((written, primitive_type, range))
++    }
++
++    fn is_indexed(&self) -> bool {
++        self.icb.descriptor().command_types == IndirectCommandType::DRAW_INDEXED
+     }
+ 
+     /// Whether the caller's check, if any, has nothing to see among commands whose records may
+@@ -426,11 +450,69 @@
+         let mut replay =
+             DrawReplay::new(capacity, range.start, count, vec![primitive_type.as_raw()]);
+         replay.inheritance = self.icb.inheritance();
++        replay.indexed = self.is_indexed();
++        if replay.indexed {
++            use metal2vulkan::device::VkFeature;
++            let enabled = &device.enabled().features;
++            if !enabled.contains(&VkFeature::ShaderInt16)
++                || !enabled.contains(&VkFeature::StorageBuffer16BitAccess)
++            {
++                return Err(HostStepCause::Rule(
++                    "the device cannot fetch 16-bit indices by address",
++                ));
++            }
++        }
++        if let ExecutionRange::Indirect(copy) = &self.range {
++            replay.range_address = Some(copy.device_address().ok_or(HostStepCause::Rule(
++                "the copied range has no device address",
++            ))?);
++        }
++        if self.icb.descriptor().inherit_buffers {
++            for (stage, table) in [
++                (BufferStage::Vertex, &self.snapshot.vertex),
++                (BufferStage::Fragment, &self.snapshot.fragment),
++            ] {
++                if !table.bytes.is_empty()
++                    || !table.function_tables.is_empty()
++                    || !table.null_tables.is_empty()
++                {
++                    return Err(HostStepCause::Rule(
++                        "the commands inherit inline bytes or function tables",
++                    ));
++                }
++                for (&slot, (buffer, offset)) in &table.buffers {
++                    if buffer.device_address().is_none() {
++                        return Err(HostStepCause::Rule(
++                            "an inherited buffer has no device address",
++                        ));
++                    }
++                    replay.parent.buffers_mut(stage)[slot as usize] = Some(BufferBinding {
++                        address: buffer.metal_address().0 + offset,
++                        attribute_stride: None,
++                    });
++                    state
++                        .resident_ranges
++                        .extend(buffer.device_address().map(|address| {
++                            metal2vulkan::bind::ResidentRange::new(
++                                address,
++                                buffer.metal_address().0,
++                                buffer.length(),
++                            )
++                        }));
++                }
++            }
++        }
+         replay.vertex_slots = vertex_slots;
+         replay.fragment_slots = fragment_slots;
+         replay.merged = merged;
+         let pre = draw_replay_preprocess(device.compile_device(), &state, &replay)
+             .map_err(|error| HostStepCause::Refused(error.to_string()))?;
++        // Keep scratch bounded when the GPU can choose any range of a huge buffer.
++        if (self.range.indirect() || self.is_indexed()) && pre.layout.bytes > 32 * 1024 * 1024 {
++            return Err(HostStepCause::Rule(
++                "the replay would need more than 32 MiB of scratch",
++            ));
++        }
+         Ok(GpuForm {
+             decided,
+             primitive_type,
+@@ -447,7 +529,7 @@
+         &self,
+         mut core: EncoderCore,
+         (command_buffer, residency): (&CommandBuffer, &Residency),
+-        form: &GpuForm,
++        (form, late_reads): (&GpuForm, &[crate::shadow::ShadowUse]),
+         (storage, rendered): (PassStorage, &mut Rendered),
+     ) -> Result<RenderLowering, Error> {
+         let snapshot = &self.snapshot;
+@@ -497,7 +579,7 @@
+         // The preprocess reads the records and writes the scratch past what the host uploaded.
+         let compute = vk::PipelineStageFlags2::COMPUTE_SHADER;
+         let (chunk, at) = scratch.buffer();
+-        let uses = [
++        let mut uses = vec![
+             reads_by(
+                 records,
+                 0..records.length(),
+@@ -509,6 +591,13 @@
+                 Access::new(compute, vk::AccessFlags2::SHADER_STORAGE_WRITE),
+             ),
+         ];
++        if let ExecutionRange::Indirect(copy) = &self.range {
++            uses.push(reads_by(
++                copy,
++                0..crate::indirect_execute::RANGE_BYTES,
++                Access::new(compute, vk::AccessFlags2::SHADER_STORAGE_READ),
++            ));
++        }
+         let group_count = pre.group_count;
+         core.command(compute, &uses, |raw, command_buffer| {
+             // SAFETY: the segment's command buffer is recording outside a render pass; the kernel
+@@ -592,6 +681,7 @@
+             (storage, layout, residency),
+             forms,
+         );
++        encoder.gathering().add(late_reads, &[]);
+         // The first draw reads its arguments where the preprocess (or the last merge pass)
+         // wrote them.
+         let first = DrawSource::new(chunk, at + first_at, DRAW_ARGUMENT_BYTES, 4, false, false)?;
+--- a/crates/metal2vulkan-runtime/src/render/shadows.rs
++++ b/crates/metal2vulkan-runtime/src/render/shadows.rs
+@@ -46,8 +46,8 @@
+ //!   resident (writing where a use may write), and the bytes of the buffers they may reach, the
+ //!   resident buffers and heaps and, where the commands inherit the encoder's buffers, those it
+ //!   bound (writing where the usage may, an inherited one always). Refused
+-//!   (`NotImplemented(IndirectRenderCommands)`): a command's draw that uses a shadowed texture its
+-//!   call did not gather (none can: its tables and residency are the call's).
++//!   Copy planning also accepts a tracked private shadow introduced by later residency when the
++//!   replayed draws only read it and its backing is stable throughout the pass.
+ 
+ use crate::buffer::Buffer;
+ use crate::clear_reach::DrawnArea;
+@@ -270,25 +270,22 @@
+     shadows
+ }
+ 
+-/// Whether `used`, a resource an execution's commands may reach that its call did not gather (the
+-/// module docs), may touch the truth of one of `shadows` (a pass's, [`pass_shadows`]): it is a
+-/// shadowed texture, or a texture, buffer or heap whose image or bytes meet one's truth, the
+-/// device's host aliases joining bytes that share memory. An indirect command buffer's records lie
+-/// in no texture.
+-pub(super) fn meets_truths(device: &Device, shadows: &[Arc<ShadowCopies>], used: &Used) -> bool {
++/// The storage a late residency entry may touch, including host-page aliases. A shadowed
++/// texture has an image of its own. Its backing is handled separately by the shadow planner.
++pub(super) fn late_storage(device: &Device, used: &Used) -> Vec<Use<ResourceKey>> {
+     let reached = match used {
+-        Used::IndirectCommandBuffer(_) => return false,
+-        Used::Texture(texture) if texture.shadow().is_some() => return true,
++        Used::IndirectCommandBuffer(_) => return Vec::new(),
+         Used::Texture(texture) => texture.bound_use(Access::NONE, Access::NONE),
+         Used::Buffer(buffer) | Used::Heap { bytes: buffer, .. } => {
+             let (identity, range) = buffer.tracked(0..buffer.length());
+-            bytes_use(identity.key, true, range)
++            bytes_use(identity.key, false, range)
+         }
+     };
+-    let reached = [reached];
+-    let augmented = device.shared().aliases.augment(&reached);
+-    let reached = augmented.as_deref().unwrap_or(&reached);
+-    (reached.iter()).any(|used| shadows.iter().any(|shadow| shadow.meets(used)))
++    device
++        .shared()
++        .aliases
++        .augment(std::slice::from_ref(&reached))
++        .unwrap_or_else(|| vec![reached])
+ }
+ 
+ /// The copies before each of `instances` of a pass of `layout` (its render pass instances and
+--- a/crates/metal2vulkan-runtime/src/residency.rs
++++ b/crates/metal2vulkan-runtime/src/residency.rs
+@@ -374,11 +374,9 @@
+         self.heaps.iter().map(|used| &used.heap)
+     }
+ 
+-    /// The resources it holds that `other` does not.
+-    pub(super) fn past<'a>(&'a self, other: &'a Residency) -> impl Iterator<Item = &'a Used> {
+-        (self.used.iter())
+-            .map(|(used, ..)| used)
+-            .filter(|used| !other.tokens.contains_key(used))
++    /// Whether an encoder made this resource resident.
++    pub(super) fn contains(&self, used: &Used) -> bool {
++        self.tokens.contains_key(used)
+     }
+ 
+     /// `used` resident with `usage` in `stages`, joined to the usage and stages it had: `used`,
+--- a/crates/metal2vulkan-runtime/src/shadow.rs
++++ b/crates/metal2vulkan-runtime/src/shadow.rs
+@@ -817,8 +817,19 @@
+         bytes && other_writer && !self.drops_writes && self.unmerged().is_none()
+     }
+ 
++    /// A deferred render pass can prepare this backing before its first instance.
++    pub(super) fn late_private_read(&self) -> bool {
++        self.tracked
++            && self.backing == Backing::PrivateBuffer
++            && self.alias().is_none()
++            && matches!(
++                self.target(),
++                Some(ShadowTarget::Image { .. } | ShadowTarget::Tiled { .. })
++            )
++    }
++
+     /// Whether two shadowed textures copy some of the same truth.
+-    fn shares_truth(&self, other: &ShadowCopies) -> bool {
++    pub(super) fn shares_truth(&self, other: &ShadowCopies) -> bool {
+         let ((key, range), (other_key, other_range)) = (self.truth(), other.truth());
+         let mine = [Some(key), self.alias()];
+         let theirs = [Some(other_key), other.alias()];
+--- a/crates/metal2vulkan/src/bind/replay/draws.rs
++++ b/crates/metal2vulkan/src/bind/replay/draws.rs
+@@ -4,9 +4,9 @@
+ //!
+ //! - **What it runs.** Draws of primitives (`draw_primitives`) under the pipeline state the
+ //!   executing encoder set (the commands inherit it), each drawing with its own vertex and
+-//!   fragment buffers, or the encoder's where the commands inherit those. The state's vertex and
+-//!   fragment functions are its replay variant (`VariantKey::replay_bindings`): every buffer they
+-//!   read is the record's, through the slot table at their stage's `RootTableAddress`.
++//!   fragment buffers, or the encoder's where the commands inherit those. A merged replay also
++//!   handles indexed lists with a per-command index source. The replay variant reads the slot
++//!   table of the command or one shared table per stage for inherited bindings.
+ //! - **The primitive types** ([`DrawReplay::primitive_types`]). Vulkan fixes a pipeline's
+ //!   topology class, so the consumer records, for each command, one `vkCmdDrawIndirect` of one
+ //!   draw per primitive type the execution names (a type and its strip, of one class, under
+@@ -75,8 +75,9 @@
+ use crate::device::Device;
+ use crate::error::{BindError, Error, Feature, InternalError, InternalKind, Unsupported};
+ use crate::indirect_commands::{
+-    layout, Bindings, BufferBinding, BufferStage, CommandRecord, Inheritance, StateSource,
+-    BINDING_COUNT, COMMAND_BUFFER_HEADER_BYTES, COMMAND_BYTES, DRAW, DYNAMIC_STRIDE,
++    layout, Bindings, BufferBinding, BufferStage, CommandRecord, CompactDrawRecord, Inheritance,
++    StateSource, BINDING_COUNT, COMMAND_BUFFER_HEADER_BYTES, COMMAND_BYTES, COMPACT_DRAW, DRAW,
++    DRAW_INDEXED, DYNAMIC_STRIDE,
+ };
+ use crate::memory::roots;
+ use crate::pipeline::layout::{PipelineLayout, PushConstantRange};
+@@ -98,6 +99,8 @@
+ 
+ /// The action tag of a record's draw of primitives (`CommandRecord::encode_into`).
+ const DRAW_ACTION: u32 = 3;
++const DRAW_INDEXED_ACTION: u32 = 4;
++pub(super) const INDEX_SOURCE_BYTES: u64 = 16;
+ 
+ /// The parameters' words (`u32` each, from `resident - PARAMS_BYTES`).
+ const P_FIRST: u64 = 0;
+@@ -114,9 +117,13 @@
+ /// The primitive types named, then each (`MAX_DRAW_REPLAY_TYPES` words).
+ const P_TYPES: u64 = 32;
+ const P_TYPE: u64 = 36;
++const P_RANGE_ADDRESS: u64 = 48;
++const P_INDEX_SOURCES_AT: u64 = 56;
++const P_CAPACITY: u64 = 60;
+ 
+ /// The parameters' flag bit: the commands inherit the encoder's buffers.
+ const INHERIT_BUFFERS: u32 = 1;
++const INDEXED: u32 = 2;
+ 
+ /// What one device replay of GPU-encoded draws runs: commands `first .. first + count` of an
+ /// indirect command buffer of `capacity` commands, under the encoder's pipeline state, each
+@@ -136,11 +143,13 @@
+     pub primitive_types: Vec<u32>,
+     pub vertex_slots: u32,
+     pub fragment_slots: u32,
+-    /// Draw every command in one merged draw (`merged.rs`), its vertex function the merged
+-    /// variant (`VariantKey::merged_draws`), rather than one draw per command: for one list type
+-    /// or points (`primitive_types`), where no fragment function reads a command's buffers
+-    /// (`fragment_slots` 0).
++    /// Merge a list or points through the vertex variant (`VariantKey::merged_draws`).
++    /// Fragment buffers, when present, must be inherited so they share a single slot table.
+     pub merged: bool,
++    /// Replay indexed list draws through the merged vertex function's index fetch.
++    pub indexed: bool,
++    /// Optional device address of a GPU-read execution range (two `u32`s).
++    pub range_address: Option<u64>,
+ }
+ 
+ impl DrawReplay {
+@@ -163,6 +172,8 @@
+             vertex_slots: BINDING_COUNT as u32,
+             fragment_slots: BINDING_COUNT as u32,
+             merged: false,
++            indexed: false,
++            range_address: None,
+         }
+     }
+ }
+@@ -192,6 +203,10 @@
+     pub uploaded: u64,
+     /// The slot tables: each command's vertex table, then its fragment table.
+     pub tables_offset: u64,
++    /// Whether every draw shares the encoder's slot tables.
++    pub shared_tables: bool,
++    /// One index source address and extent per command of an indexed replay.
++    pub index_sources_offset: Option<u64>,
+     /// The arguments: `commands * types` `VkDrawIndirectCommand`s, which the preprocess writes.
+     pub arguments_offset: u64,
+     /// The scratch's size.
+@@ -214,7 +229,11 @@
+ 
+     /// Bytes of one command's two slot tables.
+     fn tables_bytes(&self) -> u64 {
+-        table_bytes(self.vertex_slots) + table_bytes(self.fragment_slots)
++        if self.shared_tables {
++            0
++        } else {
++            table_bytes(self.vertex_slots) + table_bytes(self.fragment_slots)
++        }
+     }
+ 
+     /// The `VkDrawIndirectCommand` of the `command`th command for its `type_index`th primitive
+@@ -292,12 +311,19 @@
+     if !one_class(&replay.primitive_types) {
+         return Err(refused(ReplayRefusal::DrawPrimitiveTypes));
+     }
++    if replay.indexed && !replay.merged {
++        return Err(refused(ReplayRefusal::DrawPrimitiveTypes));
++    }
+     let corners = match (replay.merged, replay.primitive_types.as_slice()) {
+         (false, _) => None,
+-        (true, &[t]) if replay.fragment_slots == 0 => match corners_per_primitive(t) {
+-            Some(c) => Some(c),
+-            None => return Err(refused(ReplayRefusal::DrawPrimitiveTypes)),
+-        },
++        (true, &[t])
++            if replay.fragment_slots == 0 || replay.inheritance.buffers == StateSource::Parent =>
++        {
++            match corners_per_primitive(t) {
++                Some(c) => Some(c),
++                None => return Err(refused(ReplayRefusal::DrawPrimitiveTypes)),
++            }
++        }
+         (true, _) => return Err(refused(ReplayRefusal::DrawPrimitiveTypes)),
+     };
+     let most = BINDING_COUNT as u32;
+@@ -331,8 +357,12 @@
+         None => parent_offset + COMMAND_BYTES as u64,
+     };
+     let tables_offset = section(uploaded);
+-    let arguments_offset = section(tables_offset + commands * tables);
++    let shared_tables = replay.inheritance.buffers == StateSource::Parent;
++    let table_count = if shared_tables { 1 } else { commands };
++    let arguments_offset = section(tables_offset + table_count * tables);
+     let arguments_end = section(arguments_offset + commands * types * DRAW_ARGUMENT_BYTES);
++    let index_sources_offset = replay.indexed.then_some(arguments_end);
++    let arguments_end = arguments_end + u64::from(replay.indexed) * commands * INDEX_SOURCE_BYTES;
+     let merged = corners.map(|_| {
+         let block_commands = block_commands(replay.count);
+         let blocks = replay.count.div_ceil(block_commands);
+@@ -371,6 +401,8 @@
+         parent_offset,
+         uploaded,
+         tables_offset,
++        shared_tables,
++        index_sources_offset,
+         arguments_offset,
+         bytes,
+         merged,
+@@ -379,11 +411,7 @@
+         (Some(m), Some(c)) => merged_header(replay, &layout, m, (c, MERGED_CHUNK)),
+         _ => Vec::new(),
+     };
+-    let flags = if replay.inheritance.buffers == StateSource::Parent {
+-        INHERIT_BUFFERS
+-    } else {
+-        0
+-    };
++    let flags = u32::from(shared_tables) * INHERIT_BUFFERS | u32::from(replay.indexed) * INDEXED;
+     let mut words = vec![
+         replay.first,
+         replay.count,
+@@ -400,6 +428,13 @@
+     for (w, out) in words.iter().zip(params.as_chunks_mut::<4>().0.iter_mut()) {
+         out.copy_from_slice(&w.to_le_bytes());
+     }
++    let at = P_RANGE_ADDRESS as usize;
++    params[at..at + 8].copy_from_slice(&replay.range_address.unwrap_or(0).to_le_bytes());
++    let at = P_INDEX_SOURCES_AT as usize;
++    let offset = index_sources_offset.map_or(Ok(0), |at| as_param(at - resident_offset))?;
++    params[at..at + 4].copy_from_slice(&offset.to_le_bytes());
++    let at = P_CAPACITY as usize;
++    params[at..at + 4].copy_from_slice(&replay.capacity.to_le_bytes());
+     let compute = vk::ShaderStageFlags::COMPUTE;
+     Ok(DrawReplayPreprocess {
+         layout,
+@@ -633,9 +668,56 @@
+     let rel = fb.binary(BinOp::IMul, s64, per_command)?;
+     let args = fb.binary(BinOp::IAdd, arguments, rel)?;
+ 
+-    // A command at or past the capacity the storage's header states is not read.
++    // Indirect ranges are read after the producer. Establish the live prefix before touching
++    // any record, including the overflow and exact-end cases of the host range decoder.
+     let capacity_at = at(fb, records, layout::CAPACITY)?;
+     let capacity = load32(fb, t, capacity_at)?;
++    let bound_capacity = param(fb, P_CAPACITY)?;
++    let below_storage = fb.binary(BinOp::ULessThan, capacity, bound_capacity)?;
++    let capacity = fb.select(below_storage, capacity, bound_capacity)?;
++    let range_at = at(fb, params, P_RANGE_ADDRESS)?;
++    let range = load64(fb, t, range_at)?;
++    let indirect = fb.binary(BinOp::INotEqual, range, zero64)?;
++    let first_slot = counter(fb, t, 0)?;
++    let count_slot = counter(fb, t, 0)?;
++    fb.store(first_slot, first, MemAccess::default())?;
++    fb.store(count_slot, count, MemAccess::default())?;
++    let read_range: ArmFn<'_, ()> = Box::new(move |fb, _| {
++        let start = load32(fb, t, range)?;
++        let length_at = at(fb, range, 4)?;
++        let length = load32(fb, t, length_at)?;
++        let end = fb.binary(BinOp::IAdd, start, length)?;
++        let overflow = fb.binary(BinOp::ULessThan, end, start)?;
++        let past = fb.binary(BinOp::UGreaterThan, start, capacity)?;
++        let invalid = fb.binary(BinOp::LogicalOr, overflow, past)?;
++        let available = fb.binary(BinOp::ISub, capacity, start)?;
++        let short = fb.binary(BinOp::ULessThan, available, length)?;
++        let length = fb.select(short, available, length)?;
++        let length = fb.select(invalid, zero32, length)?;
++        let short = fb.binary(BinOp::ULessThan, length, count)?;
++        let length = fb.select(short, length, count)?;
++        fb.store(first_slot, start, MemAccess::default())?;
++        fb.store(count_slot, length, MemAccess::default())?;
++        let leader = fb.binary(BinOp::IEqual, s, zero32)?;
++        let invalid = fb.binary(BinOp::LogicalAnd, leader, invalid)?;
++        let refused: ArmFn<'_, ()> = Box::new(move |fb, _| {
++            let range = k32(fb, ReplayFaults::RANGE.0)?;
++            report(fb, t, status, range)?;
++            Ok(ArmEnd::FallThrough(Vec::new()))
++        });
++        fb.if_(&mut (), invalid, refused, None)?;
++        Ok(ArmEnd::FallThrough(Vec::new()))
++    });
++    fb.if_(&mut (), indirect, read_range, None)?;
++    let first = fb.load(first_slot, MemAccess::default())?;
++    let live = fb.load(count_slot, MemAccess::default())?;
++    let inactive = fb.binary(BinOp::UGreaterThanEqual, s, live)?;
++    let skip: ArmFn<'_, ()> = Box::new(move |fb, _| {
++        zero_draws(fb, t, args, types)?;
++        fb.ret(None)?;
++        Ok(ArmEnd::Exits)
++    });
++    fb.if_(&mut (), inactive, skip, None)?;
+     let index32 = fb.binary(BinOp::IAdd, first, s)?;
+     let outside = fb.binary(BinOp::UGreaterThanEqual, index32, capacity)?;
+     let refuse: ArmFn<'_, ()> = Box::new(move |fb, _| {
+@@ -648,20 +730,29 @@
+     fb.if_(&mut (), outside, refuse, None)?;
+ 
+     let fault = counter(fb, t, 0)?;
+-    let first64 = wide(fb, t, first)?;
+-    let index = fb.binary(BinOp::IAdd, first64, s64)?;
+-    let record_bytes = k64(fb, layout::RECORD)?;
++    let policy_at = at(fb, records, layout::POLICY)?;
++    let policy = load32(fb, t, policy_at)?;
++    let compact_bit = k32(fb, COMPACT_DRAW)?;
++    let compact_bits = fb.binary(BinOp::BitwiseAnd, policy, compact_bit)?;
++    let compact = fb.binary(BinOp::INotEqual, compact_bits, zero32)?;
++    let full = fb.unary(UnOp::LogicalNot, compact)?;
++    let index = wide(fb, t, index32)?;
++    let full_bytes = k64(fb, layout::RECORD)?;
++    let compact_bytes = k64(fb, CompactDrawRecord::BYTES as u64)?;
++    let record_bytes = fb.select(compact, compact_bytes, full_bytes)?;
+     let rel = fb.binary(BinOp::IMul, index, record_bytes)?;
+     let rec = fb.binary(BinOp::IAdd, records, rel)?;
+     let rec = at(fb, rec, COMMAND_BUFFER_HEADER_BYTES as u64)?;
++    let regular_offset = k64(fb, layout::ARGUMENTS)?;
++    let compact_offset = k64(fb, CompactDrawRecord::SEGMENTS[0].1 as u64)?;
++    let arguments_offset = fb.select(compact, compact_offset, regular_offset)?;
++    let draw_words = fb.binary(BinOp::IAdd, rec, arguments_offset)?;
+ 
+     // The producers' sticky encoding fault refuses every command.
+     let fault_at = at(fb, records, layout::FAULT)?;
+     let header_fault = load32(fb, t, fault_at)?;
+     let encoding = fb.binary(BinOp::INotEqual, header_fault, zero32)?;
+     flag(fb, fault, encoding, ReplayFaults::ENCODING.0)?;
+-    let policy_at = at(fb, records, layout::POLICY)?;
+-    let policy = load32(fb, t, policy_at)?;
+     let counts_at = at(fb, records, layout::COUNTS)?;
+     let counts = load32(fb, t, counts_at)?;
+ 
+@@ -670,9 +761,16 @@
+     let action_at = at(fb, rec, layout::ACTION)?;
+     let action = load32(fb, t, action_at)?;
+     let empty = fb.binary(BinOp::IEqual, action, zero32)?;
+-    let draw_tag = k32(fb, DRAW_ACTION)?;
++    let indexed_bit = k32(fb, INDEXED)?;
++    let indexed_bits = fb.binary(BinOp::BitwiseAnd, flags, indexed_bit)?;
++    let indexed = fb.binary(BinOp::INotEqual, indexed_bits, zero32)?;
++    let plain_tag = k32(fb, DRAW_ACTION)?;
++    let indexed_tag = k32(fb, DRAW_INDEXED_ACTION)?;
++    let draw_tag = fb.select(indexed, indexed_tag, plain_tag)?;
+     let draw = fb.binary(BinOp::IEqual, action, draw_tag)?;
+-    let draw_bit = k32(fb, DRAW)?;
++    let plain_bit = k32(fb, DRAW)?;
++    let indexed_bit = k32(fb, DRAW_INDEXED)?;
++    let draw_bit = fb.select(indexed, indexed_bit, plain_bit)?;
+     let held_bits = fb.binary(BinOp::BitwiseAnd, policy, draw_bit)?;
+     let draws_held = fb.binary(BinOp::INotEqual, held_bits, zero32)?;
+     let draw = fb.binary(BinOp::LogicalAnd, draw, draws_held)?;
+@@ -687,15 +785,6 @@
+ 
+     // The pipeline is the encoder's: a command that sets one refuses. A state word other than 0
+     // is a compute command's retained pipeline, which no render record holds.
+-    let own_token_at = at(fb, rec, layout::PIPELINE)?;
+-    let own_token = load64(fb, t, own_token_at)?;
+-    let own_set = fb.binary(BinOp::INotEqual, own_token, zero64)?;
+-    flag(fb, fault, own_set, ReplayFaults::PIPELINE.0)?;
+-    let state_at = at(fb, rec, layout::STATE)?;
+-    let state = load32(fb, t, state_at)?;
+-    let bad_state = fb.binary(BinOp::INotEqual, state, zero32)?;
+-    malformed = fb.binary(BinOp::LogicalOr, malformed, bad_state)?;
+-
+     // Every binding the record holds, of each of its four stages (mesh, vertex, fragment,
+     // object): one past its stage's count (the header's byte 3, 1, 2 or 0), or one bound with a
+     // dynamic stride where the descriptor allows none or the stage takes none (fragment, object),
+@@ -712,97 +801,115 @@
+     let unresolved = counter(fb, t, 0)?;
+     let view = roots::resident_view(fb, resident)?;
+     let all = k32(fb, layout::ALL_BINDINGS as u32)?;
+-    count_loop(fb, t, all, |fb, n| {
+-        let n64 = wide(fb, t, n)?;
+-        let binding_bytes = k64(fb, layout::BINDING)?;
+-        let rel = fb.binary(BinOp::IMul, n64, binding_bytes)?;
+-        let first = k64(fb, layout::buffers(BufferStage::Kernel))?;
+-        let rel = fb.binary(BinOp::IAdd, rel, first)?;
+-        let own = fb.binary(BinOp::IAdd, rec, rel)?;
+-        let address = load64(fb, t, own)?;
+-        let stride_at = at(fb, own, layout::STRIDE)?;
+-        let stride = load64(fb, t, stride_at)?;
+-        let addressed = fb.binary(BinOp::INotEqual, address, zero64)?;
+-        let strided = fb.binary(BinOp::INotEqual, stride, zero64)?;
+-        let set = fb.binary(BinOp::LogicalOr, addressed, strided)?;
+-        let inherited = fb.binary(BinOp::LogicalAnd, inherit_buffers, set)?;
+-        flag(fb, fault, inherited, ReplayFaults::BUFFERS.0)?;
+-        let five = k32(fb, BINDING_COUNT.trailing_zeros())?;
+-        let stage = fb.binary(BinOp::ShiftRightLogical, n, five)?;
+-        let low = k32(fb, BINDING_COUNT as u32 - 1)?;
+-        let slot = fb.binary(BinOp::BitwiseAnd, n, low)?;
+-        // The header's byte of the stage's count: mesh 3, vertex 1, fragment 2, object 0.
+-        let mut byte = k32(fb, 0)?;
+-        for (stage_index, header_byte) in [(0u32, 3u32), (1, 1), (2, 2)] {
+-            let k = k32(fb, stage_index)?;
+-            let is = fb.binary(BinOp::IEqual, stage, k)?;
+-            let b = k32(fb, header_byte)?;
+-            byte = fb.select(is, b, byte)?;
+-        }
+-        let eight = k32(fb, 8)?;
+-        let shift = fb.binary(BinOp::IMul, byte, eight)?;
+-        let shifted = fb.binary(BinOp::ShiftRightLogical, counts, shift)?;
+-        let mask = k32(fb, 0xff)?;
+-        let stage_count = fb.binary(BinOp::BitwiseAnd, shifted, mask)?;
+-        let past = fb.binary(BinOp::UGreaterThanEqual, slot, stage_count)?;
+-        let past = fb.binary(BinOp::LogicalAnd, set, past)?;
+-        let dynamic = fb.binary(BinOp::INotEqual, stride, static_stride)?;
+-        let dynamic = fb.binary(BinOp::LogicalAnd, set, dynamic)?;
+-        let two = k32(fb, 2)?;
+-        let strideless = fb.binary(BinOp::UGreaterThanEqual, stage, two)?;
+-        let refused_stride = fb.unary(UnOp::LogicalNot, dynamic_allowed)?;
+-        let refused_stride = fb.binary(BinOp::LogicalOr, refused_stride, strideless)?;
+-        let bad_stride = fb.binary(BinOp::LogicalAnd, dynamic, refused_stride)?;
+-        let bad = fb.binary(BinOp::LogicalOr, past, bad_stride)?;
+-        flag(fb, bad_bindings, bad, 1)?;
+-        // A buffer of the command's own below its stage's count that no slot table holds (past
+-        // the slots its stage's function reads, or of another stage) is resolved too, so that its
+-        // miss counts as the host step's does.
+-        let first_address = k64(fb, BufferBinding::MIN_BUFFER_ADDRESS)?;
+-        let names = fb.binary(BinOp::UGreaterThanEqual, address, first_address)?;
+-        let below = fb.binary(BinOp::ULessThan, slot, stage_count)?;
+-        let mut held = [zero64; 2];
+-        for (h, (stage_index, slots)) in held
+-            .iter_mut()
+-            .zip([(1u32, vertex_slots), (2, fragment_slots)])
+-        {
+-            let k = k32(fb, stage_index)?;
+-            let is = fb.binary(BinOp::IEqual, stage, k)?;
+-            let inside = fb.binary(BinOp::ULessThan, slot, slots)?;
+-            *h = fb.binary(BinOp::LogicalAnd, is, inside)?;
+-        }
+-        let covered = fb.binary(BinOp::LogicalOr, held[0], held[1])?;
+-        let uncovered = fb.unary(UnOp::LogicalNot, covered)?;
+-        let own = fb.unary(UnOp::LogicalNot, inherit_buffers)?;
+-        let counted = fb.binary(BinOp::LogicalAnd, names, below)?;
+-        let counted = fb.binary(BinOp::LogicalAnd, counted, uncovered)?;
+-        let counted = fb.binary(BinOp::LogicalAnd, counted, own)?;
+-        let count: ArmFn<'_, ()> = Box::new(move |fb, _| {
+-            let (_, _, hit) = resolved(fb, (resident, &view), address)?;
+-            let missed = fb.unary(UnOp::LogicalNot, hit)?;
+-            let one = k32(fb, 1)?;
+-            let zero = k32(fb, 0)?;
+-            let add = fb.select(missed, one, zero)?;
+-            let u = fb.load(unresolved, MemAccess::default())?;
+-            let u = fb.binary(BinOp::IAdd, u, add)?;
+-            fb.store(unresolved, u, MemAccess::default())?;
+-            Ok(ArmEnd::FallThrough(Vec::new()))
+-        });
+-        fb.if_(&mut (), counted, count, None)?;
+-        Ok(())
+-    })?;
++    let validate: ArmFn<'_, ()> = Box::new(move |fb, _| {
++        let own_token_at = at(fb, rec, layout::PIPELINE)?;
++        let own_token = load64(fb, t, own_token_at)?;
++        let own_set = fb.binary(BinOp::INotEqual, own_token, zero64)?;
++        flag(fb, fault, own_set, ReplayFaults::PIPELINE.0)?;
++        let state_at = at(fb, rec, layout::STATE)?;
++        let state = load32(fb, t, state_at)?;
++        let bad_state = fb.binary(BinOp::INotEqual, state, zero32)?;
++        flag(fb, bad_bindings, bad_state, 1)?;
++        count_loop(fb, t, all, |fb, n| {
++            let n64 = wide(fb, t, n)?;
++            let binding_bytes = k64(fb, layout::BINDING)?;
++            let rel = fb.binary(BinOp::IMul, n64, binding_bytes)?;
++            let first = k64(fb, layout::buffers(BufferStage::Kernel))?;
++            let rel = fb.binary(BinOp::IAdd, rel, first)?;
++            let own = fb.binary(BinOp::IAdd, rec, rel)?;
++            let address = load64(fb, t, own)?;
++            let stride_at = at(fb, own, layout::STRIDE)?;
++            let stride = load64(fb, t, stride_at)?;
++            let addressed = fb.binary(BinOp::INotEqual, address, zero64)?;
++            let strided = fb.binary(BinOp::INotEqual, stride, zero64)?;
++            let set = fb.binary(BinOp::LogicalOr, addressed, strided)?;
++            let inherited = fb.binary(BinOp::LogicalAnd, inherit_buffers, set)?;
++            flag(fb, fault, inherited, ReplayFaults::BUFFERS.0)?;
++            let five = k32(fb, BINDING_COUNT.trailing_zeros())?;
++            let stage = fb.binary(BinOp::ShiftRightLogical, n, five)?;
++            let low = k32(fb, BINDING_COUNT as u32 - 1)?;
++            let slot = fb.binary(BinOp::BitwiseAnd, n, low)?;
++            // The header's byte of the stage's count: mesh 3, vertex 1, fragment 2, object 0.
++            let mut byte = k32(fb, 0)?;
++            for (stage_index, header_byte) in [(0u32, 3u32), (1, 1), (2, 2)] {
++                let k = k32(fb, stage_index)?;
++                let is = fb.binary(BinOp::IEqual, stage, k)?;
++                let b = k32(fb, header_byte)?;
++                byte = fb.select(is, b, byte)?;
++            }
++            let eight = k32(fb, 8)?;
++            let shift = fb.binary(BinOp::IMul, byte, eight)?;
++            let shifted = fb.binary(BinOp::ShiftRightLogical, counts, shift)?;
++            let mask = k32(fb, 0xff)?;
++            let stage_count = fb.binary(BinOp::BitwiseAnd, shifted, mask)?;
++            let past = fb.binary(BinOp::UGreaterThanEqual, slot, stage_count)?;
++            let past = fb.binary(BinOp::LogicalAnd, set, past)?;
++            let dynamic = fb.binary(BinOp::INotEqual, stride, static_stride)?;
++            let dynamic = fb.binary(BinOp::LogicalAnd, set, dynamic)?;
++            let two = k32(fb, 2)?;
++            let strideless = fb.binary(BinOp::UGreaterThanEqual, stage, two)?;
++            let refused_stride = fb.unary(UnOp::LogicalNot, dynamic_allowed)?;
++            let refused_stride = fb.binary(BinOp::LogicalOr, refused_stride, strideless)?;
++            let bad_stride = fb.binary(BinOp::LogicalAnd, dynamic, refused_stride)?;
++            let bad = fb.binary(BinOp::LogicalOr, past, bad_stride)?;
++            flag(fb, bad_bindings, bad, 1)?;
++            // A buffer of the command's own below its stage's count that no slot table holds (past
++            // the slots its stage's function reads, or of another stage) is resolved too, so that its
++            // miss counts as the host step's does.
++            let first_address = k64(fb, BufferBinding::MIN_BUFFER_ADDRESS)?;
++            let names = fb.binary(BinOp::UGreaterThanEqual, address, first_address)?;
++            let below = fb.binary(BinOp::ULessThan, slot, stage_count)?;
++            let mut held = [zero64; 2];
++            for (h, (stage_index, slots)) in held
++                .iter_mut()
++                .zip([(1u32, vertex_slots), (2, fragment_slots)])
++            {
++                let k = k32(fb, stage_index)?;
++                let is = fb.binary(BinOp::IEqual, stage, k)?;
++                let inside = fb.binary(BinOp::ULessThan, slot, slots)?;
++                *h = fb.binary(BinOp::LogicalAnd, is, inside)?;
++            }
++            let covered = fb.binary(BinOp::LogicalOr, held[0], held[1])?;
++            let uncovered = fb.unary(UnOp::LogicalNot, covered)?;
++            let own = fb.unary(UnOp::LogicalNot, inherit_buffers)?;
++            let counted = fb.binary(BinOp::LogicalAnd, names, below)?;
++            let counted = fb.binary(BinOp::LogicalAnd, counted, uncovered)?;
++            let counted = fb.binary(BinOp::LogicalAnd, counted, own)?;
++            let count: ArmFn<'_, ()> = Box::new(move |fb, _| {
++                let (_, _, hit) = resolved(fb, (resident, &view), address)?;
++                let missed = fb.unary(UnOp::LogicalNot, hit)?;
++                let one = k32(fb, 1)?;
++                let zero = k32(fb, 0)?;
++                let add = fb.select(missed, one, zero)?;
++                let u = fb.load(unresolved, MemAccess::default())?;
++                let u = fb.binary(BinOp::IAdd, u, add)?;
++                fb.store(unresolved, u, MemAccess::default())?;
++                Ok(ArmEnd::FallThrough(Vec::new()))
++            });
++            fb.if_(&mut (), counted, count, None)?;
++            Ok(())
++        })?;
++        Ok(ArmEnd::FallThrough(Vec::new()))
++    });
++    fb.if_(&mut (), full, validate, None)?;
+     let bad = fb.load(bad_bindings, MemAccess::default())?;
+     let bad = fb.binary(BinOp::INotEqual, bad, zero32)?;
+     malformed = fb.binary(BinOp::LogicalOr, malformed, bad)?;
+     flag(fb, fault, malformed, ReplayFaults::RECORD.0)?;
+ 
+     // The draw's arguments, and whether its primitive type is one the execution names.
+-    let mut word = [zero32; 5];
++    let mut word = [zero32; 8];
+     for (i, w) in word.iter_mut().enumerate() {
+-        let a = at(fb, rec, layout::ARGUMENTS + 4 * i as u64)?;
++        // Only the first five words are needed for an unindexed draw, but both record
++        // layouts have room for the eight indexed arguments.
++        let a = at(fb, draw_words, 4 * i as u64)?;
+         *w = load32(fb, t, a)?;
+     }
+-    let [primitive_type, vertex_start, vertex_count, instance_count, base_instance] = word;
++    let [primitive_type, start_or_count, count_or_type, instance_count, base_or_address, _, base_vertex, indexed_base] =
++        word;
++    let vertex_start = fb.select(indexed, base_vertex, start_or_count)?;
++    let vertex_count = fb.select(indexed, start_or_count, count_or_type)?;
++    let base_instance = fb.select(indexed, indexed_base, base_or_address)?;
+     let named = counter(fb, t, 0)?;
+     count_loop(fb, t, types, |fb, k| {
+         let k64_ = wide(fb, t, k)?;
+@@ -834,7 +941,8 @@
+     let fragment_entries = fb.binary(BinOp::IAdd, fragment_entries, two)?;
+     let fragment_bytes = fb.binary(BinOp::IMul, fragment_entries, entry_bytes)?;
+     let command_bytes = fb.binary(BinOp::IAdd, vertex_bytes, fragment_bytes)?;
+-    let table_rel = fb.binary(BinOp::IMul, s64, command_bytes)?;
++    let table_index = fb.select(inherit_buffers, zero64, s64)?;
++    let table_rel = fb.binary(BinOp::IMul, table_index, command_bytes)?;
+     let vertex_table = fb.binary(BinOp::IAdd, tables, table_rel)?;
+     let fragment_table = fb.binary(BinOp::IAdd, vertex_table, vertex_bytes)?;
+     let parent_off = wide(fb, t, parent_at)?;
+@@ -843,85 +951,144 @@
+     let runs = fb.load(fault, MemAccess::default())?;
+     let runs = fb.binary(BinOp::IEqual, runs, zero32)?;
+     let runs = fb.binary(BinOp::LogicalAnd, runs, draw)?;
++    let index_missed = counter(fb, t, 0)?;
++    let lowers_indices = fb.binary(BinOp::LogicalAnd, indexed, runs)?;
++    let index_sources_at = param(fb, P_INDEX_SOURCES_AT)?;
++    let lower_index: ArmFn<'_, ()> = Box::new(move |fb, _| {
++        let address_at = at(fb, draw_words, 16)?;
++        let guest = load64(fb, t, address_at)?;
++        let (root, offset, hit) = resolved(fb, (resident, &view), guest)?;
++        let bound = fb.binary(BinOp::INotEqual, guest, zero64)?;
++        let valid_type = fb.binary(BinOp::ULessThanEqual, count_or_type, one32)?;
++        let valid = fb.binary(BinOp::LogicalAnd, valid_type, bound)?;
++        let invalid = fb.unary(UnOp::LogicalNot, valid)?;
++        flag(fb, fault, invalid, ReplayFaults::RECORD.0)?;
++        let good = fb.binary(BinOp::LogicalAnd, hit, valid)?;
++        let absent = fb.unary(UnOp::LogicalNot, hit)?;
++        let absent = fb.binary(BinOp::LogicalAnd, absent, valid)?;
++        flag(fb, index_missed, absent, 1)?;
++        let host = roots::entry_field(fb, resident, root, roots::HOST)?;
++        let extent = roots::extent_of(fb, &view, root, hit)?;
++        let is_u16 = fb.binary(BinOp::IEqual, count_or_type, zero32)?;
++        let two = k64(fb, 2)?;
++        let four = k64(fb, 4)?;
++        let width = fb.select(is_u16, two, four)?;
++        let remainder = fb.binary(BinOp::UMod, offset, width)?;
++        let offset = fb.binary(BinOp::ISub, offset, remainder)?;
++        let host = fb.binary(BinOp::IAdd, host, offset)?;
++        let available = fb.binary(BinOp::ISub, extent, offset)?;
++        // A valid 16-bit source is at least two-aligned, leaving bit 0 for its type.
++        let one = k64(fb, 1)?;
++        let kind = fb.select(is_u16, one, zero64)?;
++        let host = fb.binary(BinOp::BitwiseOr, host, kind)?;
++        let host = fb.select(good, host, zero64)?;
++        let available = fb.select(good, available, zero64)?;
++        let index_off = wide(fb, t, index_sources_at)?;
++        let start = fb.binary(BinOp::IAdd, resident, index_off)?;
++        let size = k64(fb, INDEX_SOURCE_BYTES)?;
++        let offset = fb.binary(BinOp::IMul, s64, size)?;
++        let dst = fb.binary(BinOp::IAdd, start, offset)?;
++        store64(fb, t, dst, host)?;
++        let extent_at = at(fb, dst, 8)?;
++        store64(fb, t, extent_at, available)?;
++        Ok(ArmEnd::FallThrough(Vec::new()))
++    });
++    fb.if_(&mut (), lowers_indices, lower_index, None)?;
++    let failures = fb.load(fault, MemAccess::default())?;
++    let can_run = fb.binary(BinOp::IEqual, failures, zero32)?;
++    let no_index_miss = fb.load(index_missed, MemAccess::default())?;
++    let no_index_miss = fb.binary(BinOp::IEqual, no_index_miss, zero32)?;
++    let can_run = fb.binary(BinOp::LogicalAnd, can_run, no_index_miss)?;
++    let runs = fb.binary(BinOp::LogicalAnd, runs, can_run)?;
+     // The misses of a command that draws: those of the buffers no slot table holds, and below
+     // those of its tables'.
+     let misses = counter(fb, t, 0)?;
+     let unresolved = fb.load(unresolved, MemAccess::default())?;
+     let unresolved = fb.select(runs, unresolved, zero32)?;
++    let index_misses = fb.load(index_missed, MemAccess::default())?;
++    let unresolved = fb.binary(BinOp::IAdd, unresolved, index_misses)?;
+     fb.store(misses, unresolved, MemAccess::default())?;
+     let sink_entry = roots::SINK_ROOT * roots::ENTRY_BYTES;
+     let sink_at = at(fb, resident, sink_entry + roots::HOST)?;
+     let sink = load64(fb, t, sink_at)?;
+     let resident_count = view.count;
+-    for (stage, table, slots) in [
+-        (BufferStage::Vertex, vertex_table, vertex_slots),
+-        (BufferStage::Fragment, fragment_table, fragment_slots),
+-    ] {
+-        for field in [roots::HOST, roots::GUEST, roots::SIZE, roots::BIND_OFFSET] {
+-            let a = at(fb, table, roots::NULL_ROOT * roots::ENTRY_BYTES + field)?;
+-            store64(fb, t, a, zero64)?;
+-        }
+-        // `R0` of the slot table is the distance in entries from it to the resident set the
+-        // resident root table names, wherever it lies.
+-        let distance = fb.binary(BinOp::ISub, view.set, table)?;
+-        let entry_shift = k64(fb, roots::ENTRY_BYTES.trailing_zeros().into())?;
+-        let r0 = fb.binary(BinOp::ShiftRightLogical, distance, entry_shift)?;
+-        for (field, v) in [
+-            (roots::HOST, sink),
+-            (roots::RESIDENT_FIRST, r0),
+-            (roots::RESIDENT_COUNT, resident_count),
+-            (roots::BIND_OFFSET, zero64),
++    let leader = fb.binary(BinOp::IEqual, s, zero32)?;
++    let own = fb.unary(UnOp::LogicalNot, inherit_buffers)?;
++    let make_table = fb.binary(BinOp::LogicalOr, leader, own)?;
++    let table_live = fb.binary(BinOp::LogicalOr, inherit_buffers, runs)?;
++    let build_tables: ArmFn<'_, ()> = Box::new(move |fb, _| {
++        for (stage, table, slots) in [
++            (BufferStage::Vertex, vertex_table, vertex_slots),
++            (BufferStage::Fragment, fragment_table, fragment_slots),
+         ] {
+-            let a = at(fb, table, sink_entry + field)?;
+-            store64(fb, t, a, v)?;
+-        }
+-        count_loop(fb, t, slots, |fb, n| {
+-            let n64 = wide(fb, t, n)?;
+-            let binding_bytes = k64(fb, layout::BINDING)?;
+-            let rel = fb.binary(BinOp::IMul, n64, binding_bytes)?;
+-            let first = k64(fb, layout::buffers(stage))?;
+-            let rel = fb.binary(BinOp::IAdd, rel, first)?;
+-            let src = fb.binary(BinOp::IAdd, source, rel)?;
+-            let guest = load64(fb, t, src)?;
+-            // Below 2^32 an address names no buffer: a nil buffer's offset, or 0 unset.
+-            let first_address = k64(fb, BufferBinding::MIN_BUFFER_ADDRESS)?;
+-            let bound = fb.binary(BinOp::UGreaterThanEqual, guest, first_address)?;
+-            let live = fb.binary(BinOp::LogicalAnd, runs, bound)?;
+-            let (root, offset, hit) = resolved(fb, (resident, &view), guest)?;
+-            let size = roots::entry_field(fb, resident, root, roots::SIZE)?;
+-            let missed = fb.unary(UnOp::LogicalNot, hit)?;
+-            let miss = fb.binary(BinOp::LogicalAnd, live, missed)?;
+-            let one = k32(fb, 1)?;
+-            let zero = k32(fb, 0)?;
+-            let add = fb.select(miss, one, zero)?;
+-            let m = fb.load(misses, MemAccess::default())?;
+-            let m = fb.binary(BinOp::IAdd, m, add)?;
+-            fb.store(misses, m, MemAccess::default())?;
+-            let used = fb.binary(BinOp::LogicalAnd, live, hit)?;
+-            let host = roots::entry_field(fb, resident, root, roots::HOST)?;
+-            let base = roots::entry_field(fb, resident, root, roots::GUEST)?;
+-            let two = k64(fb, 2)?;
+-            let entry = fb.binary(BinOp::IAdd, n64, two)?;
+-            let entry_bytes = k64(fb, roots::ENTRY_BYTES)?;
+-            let entry = fb.binary(BinOp::IMul, entry, entry_bytes)?;
+-            let entry = fb.binary(BinOp::IAdd, table, entry)?;
+-            // An unbound slot holds a nil buffer's address word as its bind offset, so the
+-            // function sees the offset as the buffer's address, as Metal's does.
+-            let zero64 = k64(fb, 0)?;
+-            let nil_offset = fb.select(bound, zero64, guest)?;
+-            for (field, v, unused) in [
+-                (roots::HOST, host, zero64),
+-                (roots::GUEST, base, zero64),
+-                (roots::SIZE, size, zero64),
+-                (roots::BIND_OFFSET, offset, nil_offset),
++            for field in [roots::HOST, roots::GUEST, roots::SIZE, roots::BIND_OFFSET] {
++                let a = at(fb, table, roots::NULL_ROOT * roots::ENTRY_BYTES + field)?;
++                store64(fb, t, a, zero64)?;
++            }
++            // `R0` of the slot table is the distance in entries from it to the resident set the
++            // resident root table names, wherever it lies.
++            let distance = fb.binary(BinOp::ISub, view.set, table)?;
++            let entry_shift = k64(fb, roots::ENTRY_BYTES.trailing_zeros().into())?;
++            let r0 = fb.binary(BinOp::ShiftRightLogical, distance, entry_shift)?;
++            for (field, v) in [
++                (roots::HOST, sink),
++                (roots::RESIDENT_FIRST, r0),
++                (roots::RESIDENT_COUNT, resident_count),
++                (roots::BIND_OFFSET, zero64),
+             ] {
+-                let v = fb.select(used, v, unused)?;
+-                let a = at(fb, entry, field)?;
++                let a = at(fb, table, sink_entry + field)?;
+                 store64(fb, t, a, v)?;
+             }
+-            Ok(())
+-        })?;
+-    }
++            count_loop(fb, t, slots, |fb, n| {
++                let n64 = wide(fb, t, n)?;
++                let binding_bytes = k64(fb, layout::BINDING)?;
++                let rel = fb.binary(BinOp::IMul, n64, binding_bytes)?;
++                let first = k64(fb, layout::buffers(stage))?;
++                let rel = fb.binary(BinOp::IAdd, rel, first)?;
++                let src = fb.binary(BinOp::IAdd, source, rel)?;
++                let guest = load64(fb, t, src)?;
++                // Below 2^32 an address names no buffer: a nil buffer's offset, or 0 unset.
++                let first_address = k64(fb, BufferBinding::MIN_BUFFER_ADDRESS)?;
++                let bound = fb.binary(BinOp::UGreaterThanEqual, guest, first_address)?;
++                let live = fb.binary(BinOp::LogicalAnd, table_live, bound)?;
++                let (root, offset, hit) = resolved(fb, (resident, &view), guest)?;
++                let size = roots::entry_field(fb, resident, root, roots::SIZE)?;
++                let missed = fb.unary(UnOp::LogicalNot, hit)?;
++                let miss = fb.binary(BinOp::LogicalAnd, live, missed)?;
++                let one = k32(fb, 1)?;
++                let zero = k32(fb, 0)?;
++                let add = fb.select(miss, one, zero)?;
++                let m = fb.load(misses, MemAccess::default())?;
++                let m = fb.binary(BinOp::IAdd, m, add)?;
++                fb.store(misses, m, MemAccess::default())?;
++                let used = fb.binary(BinOp::LogicalAnd, live, hit)?;
++                let host = roots::entry_field(fb, resident, root, roots::HOST)?;
++                let base = roots::entry_field(fb, resident, root, roots::GUEST)?;
++                let two = k64(fb, 2)?;
++                let entry = fb.binary(BinOp::IAdd, n64, two)?;
++                let entry_bytes = k64(fb, roots::ENTRY_BYTES)?;
++                let entry = fb.binary(BinOp::IMul, entry, entry_bytes)?;
++                let entry = fb.binary(BinOp::IAdd, table, entry)?;
++                // An unbound slot holds a nil buffer's address word as its bind offset, so the
++                // function sees the offset as the buffer's address, as Metal's does.
++                let zero64 = k64(fb, 0)?;
++                let nil_offset = fb.select(bound, zero64, guest)?;
++                for (field, v, unused) in [
++                    (roots::HOST, host, zero64),
++                    (roots::GUEST, base, zero64),
++                    (roots::SIZE, size, zero64),
++                    (roots::BIND_OFFSET, offset, nil_offset),
++                ] {
++                    let v = fb.select(used, v, unused)?;
++                    let a = at(fb, entry, field)?;
++                    store64(fb, t, a, v)?;
++                }
++                Ok(())
++            })?;
++        }
++        Ok(ArmEnd::FallThrough(Vec::new()))
++    });
++    fb.if_(&mut (), make_table, build_tables, None)?;
+     // The misses, counted as a resident miss of the command buffer, as the host's step counts
+     // an address no resident allocation holds.
+     let missed = fb.load(misses, MemAccess::default())?;
+--- a/crates/metal2vulkan/src/bind/replay/draws/tests.rs
++++ b/crates/metal2vulkan/src/bind/replay/draws/tests.rs
+@@ -622,7 +622,7 @@
+     let vi = fb.load(vi, MemAccess::default()).expect("vi");
+     let ii = fb.module().global_value(instance_index).expect("ii");
+     let ii = fb.load(ii, MemAccess::default()).expect("ii");
+-    let v = merged_vertex(fb, header, (vi, ii)).expect("decode");
++    let v = merged_vertex(fb, header, (vi, ii), false).expect("decode");
+     let rest_first = k32(fb, MERGED_REST_FIRST).expect("k");
+     let second = fb
+         .binary(BinOp::UGreaterThanEqual, vi, rest_first)
+--- a/crates/metal2vulkan/src/bind/replay/merged.rs
++++ b/crates/metal2vulkan/src/bind/replay/merged.rs
+@@ -82,7 +82,7 @@
+ /// leave: a `VertexIndex` at or past it is the second draw's.
+ pub const MERGED_REST_FIRST: u32 = 1 << 31;
+ /// Bytes of a merged draw's header.
+-pub const MERGED_HEADER_BYTES: u64 = 48;
++pub const MERGED_HEADER_BYTES: u64 = 56;
+ 
+ // The header's words, in bytes from its start. The consumer writes all but `H_CHUNKS`, which the
+ // last pass writes; every `*_AT` is an offset from the header.
+@@ -109,6 +109,8 @@
+ const H_TABLE_STRIDE: u64 = 40;
+ /// The merged draw's two `VkDrawIndirectCommand`s.
+ const H_DRAWS_AT: u64 = 44;
++/// The index sources, or zero for a replay of non-indexed commands.
++const H_INDICES_AT: u64 = 48;
+ 
+ /// Where a merged draw replay's sections lie in the scratch, in bytes from its start.
+ #[non_exhaustive]
+@@ -175,6 +177,7 @@
+             .vertex_table_offset(1)
+             .wrapping_sub(layout.vertex_table_offset(0)) as u32,
+         rel(m.draws_offset),
++        layout.index_sources_offset.map_or(0, rel),
+     ];
+     let mut out = vec![0u8; MERGED_HEADER_BYTES as usize];
+     for (w, o) in words.iter().zip(out.as_chunks_mut::<4>().0.iter_mut()) {
+@@ -376,6 +379,7 @@
+     fb: &mut FunctionBuilder<'_>,
+     header: Value,
+     (vertex_index, instance_index): (Value, Value),
++    index_sources_supported: bool,
+ ) -> BResult<MergedVertex> {
+     let u32_ = fb.module().ty(Type::Int {
+         width: 32,
+@@ -472,6 +476,68 @@
+     let stride = wide(fb, t, stride)?;
+     let rel = fb.binary(BinOp::IMul, command64, stride)?;
+     let table = fb.binary(BinOp::IAdd, tables, rel)?;
++    let vertex = if index_sources_supported {
++        let indices_at = word(fb, H_INDICES_AT)?;
++        let zero = k32(fb, 0)?;
++        let indexed = fb.binary(BinOp::INotEqual, indices_at, zero)?;
++        let index = counter(fb, t, 0)?;
++        fb.store(index, vertex, MemAccess::default())?;
++        let fetch: ArmFn<'_, ()> = Box::new(move |fb, _| {
++            let indices = section(fb, H_INDICES_AT)?;
++            let size = k64(fb, super::draws::INDEX_SOURCE_BYTES)?;
++            let offset = fb.binary(BinOp::IMul, command64, size)?;
++            let source = fb.binary(BinOp::IAdd, indices, offset)?;
++            let tagged = load64(fb, t, source)?;
++            let extent_at = at(fb, source, 8)?;
++            let extent = load64(fb, t, extent_at)?;
++            let one = k64(fb, 1)?;
++            let kind = fb.binary(BinOp::BitwiseAnd, tagged, one)?;
++            let zero64 = k64(fb, 0)?;
++            let is_u16 = fb.binary(BinOp::INotEqual, kind, zero64)?;
++            let address = fb.binary(BinOp::ISub, tagged, kind)?;
++            let two = k64(fb, 2)?;
++            let four = k64(fb, 4)?;
++            let width = fb.select(is_u16, two, four)?;
++            let vertex = wide(fb, t, vertex)?;
++            let offset = fb.binary(BinOp::IMul, vertex, width)?;
++            let end = fb.binary(BinOp::IAdd, offset, width)?;
++            let valid = fb.binary(BinOp::ULessThanEqual, end, extent)?;
++            let address = fb.binary(BinOp::IAdd, address, offset)?;
++            fb.store(index, zero, MemAccess::default())?;
++            let load: ArmFn<'_, ()> = Box::new(move |fb, _| {
++                let narrow: ArmFn<'_, ()> = Box::new(move |fb, _| {
++                    let u16_ = fb.module().ty(Type::Int {
++                        width: 16,
++                        signed: false,
++                    })?;
++                    let ptr = fb.device_place(address, u16_)?;
++                    let value = fb.load(
++                        ptr,
++                        MemAccess {
++                            aligned: Some(2),
++                            ..MemAccess::default()
++                        },
++                    )?;
++                    let value = fb.convert(ConvOp::UConvert, value, u32_)?;
++                    fb.store(index, value, MemAccess::default())?;
++                    Ok(ArmEnd::FallThrough(Vec::new()))
++                });
++                let word: ArmFn<'_, ()> = Box::new(move |fb, _| {
++                    let value = load32(fb, t, address)?;
++                    fb.store(index, value, MemAccess::default())?;
++                    Ok(ArmEnd::FallThrough(Vec::new()))
++                });
++                fb.if_(&mut (), is_u16, narrow, Some(word))?;
++                Ok(ArmEnd::FallThrough(Vec::new()))
++            });
++            fb.if_(&mut (), valid, load, None)?;
++            Ok(ArmEnd::FallThrough(Vec::new()))
++        });
++        fb.if_(&mut (), indexed, fetch, None)?;
++        fb.load(index, MemAccess::default())?
++    } else {
++        vertex
++    };
+     Ok(MergedVertex {
+         vertex: fb.binary(BinOp::IAdd, vertex_start, vertex)?,
+         instance: fb.binary(BinOp::IAdd, base_instance, instance)?,
+--- a/crates/metal2vulkan/src/bind/replay/rules.rs
++++ b/crates/metal2vulkan/src/bind/replay/rules.rs
+@@ -246,7 +246,7 @@
+     let (vertex, fragment) = (vk::ShaderStageFlags::VERTEX, vk::ShaderStageFlags::FRAGMENT);
+     let one_function = commands.push_holes.iter().all(|hole| match *hole {
+         PushHole::RootTableAddress { stages, .. } => {
+-            !merged && (stages == vertex || stages == fragment)
++            stages == fragment || (!merged && stages == vertex)
+         }
+         PushHole::MergedDrawAddress { stages, .. } => merged && stages == vertex,
+         _ => true,
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -60,7 +60,7 @@
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 1929;
++pub const SEMANTICS_VERSION: u32 = 1930;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
+@@ -93,7 +93,7 @@
+ /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
+ /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
+ /// keeps no history.
+-pub const RUNTIME_VERSION: u32 = 1697;
++pub const RUNTIME_VERSION: u32 = 1698;
+ 
+ /// The digest of the sources this build of the crate was compiled from: SHA-256, as lowercase hex,
+ /// of the manifest, the build script, and exactly the files the crate roots' module tree compiles
+--- a/crates/metal2vulkan/src/lower/stage_io/mod.rs
++++ b/crates/metal2vulkan/src/lower/stage_io/mod.rs
+@@ -479,6 +479,7 @@
+ pub struct MergedRead {
+     pub vertex: usize,
+     pub instance: usize,
++    pub index_sources_supported: bool,
+ }
+ 
+ /// Which of a merged draw's command's values a vertex function reads ([`Source::Merged`]).
+@@ -1136,7 +1137,12 @@
+         let [Some(vertex), Some(instance)] = index else {
+             return Err(cx.fail("a merged draw's vertex without its index builtins"));
+         };
+-        cx.merged_draw = Some(crate::bind::merged_vertex(fb, header, (vertex, instance))?);
++        cx.merged_draw = Some(crate::bind::merged_vertex(
++            fb,
++            header,
++            (vertex, instance),
++            m.index_sources_supported,
++        )?);
+     }
+     let pulled: Vec<(u32, fetch::PulledRead)> = cx
+         .plan
+--- a/crates/metal2vulkan/src/lower/stage_io/plan.rs
++++ b/crates/metal2vulkan/src/lower/stage_io/plan.rs
+@@ -2644,7 +2644,12 @@
+         Shape::U32,
+         StageBuiltin::InstanceIndex,
+     );
+-    sp.merged = Some(MergedRead { vertex, instance });
++    let profile = &cx.profile.fields().leaf;
++    sp.merged = Some(MergedRead {
++        vertex,
++        instance,
++        index_sources_supported: profile.int16 && profile.storage_buffer_16bit,
++    });
+     sp.words = sp.words.saturating_add(super::MERGED_WORDS);
+     cx.push.insert(PushField::MergedDrawAddress);
+     cx.facts.insert(RuntimeFact::MergedDraws);
+@@ -2671,21 +2676,14 @@
+ 
+ /// The push fields of a function compiled under `LoweringInputs::merged_draws`, once every family
+ /// planned its own: a vertex function reads its command's slot table from the header
+-/// ([`MergedRead`]), so `RootTableAddress` is no push field of it; a fragment function reads no
+-/// command's buffer, which a merged draw does not keep per command, and one that does is
+-/// `Unsupported{GpuEncodedIndirectCommands, NotImplemented}`.
++/// ([`MergedRead`]), so `RootTableAddress` is no push field of it. The runtime can bind a
++/// fragment root table for a merged draw when all commands share the same fragment buffers.
+ pub(crate) fn finish_merged(cx: &mut SelectCx<'_>) -> Result<(), Error> {
+     if !cx.inputs.merged_draws {
+         return Ok(());
+     }
+-    match cx.stage {
+-        Stage::Vertex => {
+-            cx.push.remove(&PushField::RootTableAddress);
+-        }
+-        Stage::Fragment if cx.push.contains(&PushField::RootTableAddress) => {
+-            return Err(Unsupported::not_implemented(Feature::GpuEncodedIndirectCommands).into());
+-        }
+-        _ => {}
++    if cx.stage == Stage::Vertex {
++        cx.push.remove(&PushField::RootTableAddress);
+     }
+     Ok(())
+ }
+--- a/crates/metal2vulkan/src/pipeline/compile/tests.rs
++++ b/crates/metal2vulkan/src/pipeline/compile/tests.rs
+@@ -3144,9 +3144,9 @@
+ 
+ /// A merged draw replay's vertex function (`VariantKey::merged_draws`) reads its command's slot
+ /// table from the header at its `MergedDrawAddress`, a hole of the vertex stage, in place of a
+-/// `RootTableAddress`, and its plan states the variant. A fragment function that reads a buffer
+-/// or `[[primitive_id]]`, which a merged draw does not keep per command, is refused, as is a
+-/// merged key without replay bindings.
++/// `RootTableAddress`, and its plan states the variant. The fragment stage may take one
++/// root table for the whole merged draw. `[[primitive_id]]`, which Metal counts separately
++/// for each command, still requires separate draws.
+ #[test]
+ fn a_merged_draw_reads_its_command_s_table_from_its_header() {
+     use crate::cache::VariantKey;
+@@ -3214,27 +3214,27 @@
+         .fields
+         .iter()
+         .any(|f| f.field == PushField::MergedDrawAddress)));
+-    for (vertex, fragment) in [
+-        (
+-            ("primitive_ids", "pi_place"),
+-            ("primitive_ids", "pi_ids", metal::PixelFormat::RGBA32Uint),
+-        ),
+-        (
+-            ("a8r_targets", "a8r_vertex"),
+-            ("a8r_targets", "a8r_fill", metal::PixelFormat::RGBA8Unorm),
+-        ),
+-    ] {
+-        compile(vertex, Some(fragment), &VariantKey::new())
+-            .expect("fixture")
+-            .expect("plain");
+-        let refused = compile(vertex, Some(fragment), &key)
+-            .expect("fixture")
+-            .expect_err("a fragment's command values under a merged draw");
+-        assert!(
+-            format!("{refused:?}").contains("GpuEncodedIndirectCommands"),
+-            "{fragment:?}: {refused:?}"
+-        );
+-    }
++    let primitive = ("primitive_ids", "pi_ids", metal::PixelFormat::RGBA32Uint);
++    let refused = compile(("primitive_ids", "pi_place"), Some(primitive), &key)
++        .expect("fixture")
++        .expect_err("a fragment's primitive ID under a merged draw");
++    assert!(format!("{refused:?}").contains("GpuEncodedIndirectCommands"));
++
++    let buffer = ("a8r_targets", "a8r_fill", metal::PixelFormat::RGBA8Unorm);
++    let inherited = compile(("a8r_targets", "a8r_vertex"), Some(buffer), &key)
++        .expect("fixture")
++        .expect("merged draw with inherited fragment buffers");
++    let plan = inherited
++        .plan(&dev, &crate::bind::BindShape::default())
++        .expect("plan");
++    let roots: Vec<_> = plan
++        .push
++        .fields
++        .iter()
++        .filter(|f| f.field == PushField::RootTableAddress)
++        .map(|f| f.stage)
++        .collect();
++    assert_eq!(roots, [crate::pipeline::sym::Stage::Fragment]);
+ }
+ 
+ /// A render pipeline compiled as a device-replay variant (`VariantKey::replay_bindings`) reads
+--- a/crates/metal2vulkan/src/pipeline/lower_inputs.rs
++++ b/crates/metal2vulkan/src/pipeline/lower_inputs.rs
+@@ -119,11 +119,10 @@
+     /// corner (`InstanceIndex` and `VertexIndex`) falls in, and runs that command's vertex: its
+     /// `[[vertex_id]]`, `[[instance_id]]`, `[[base_vertex]]` and `[[base_instance]]` are the
+     /// command's draw's, and its buffers are in the command's vertex slot table. A fragment
+-    /// function under it reads no buffer and no `[[primitive_id]]`, which a merged draw does not
+-    /// keep per command: one that does is `Unsupported{GpuEncodedIndirectCommands,
+-    /// NotImplemented}`, and so is a vertex function that writes the primitive ID's varying or
+-    /// draws amplifications as draws of their own. The vertex function
+-    /// states `RuntimeFact::MergedDraws`. Any other stage compiles as without it.
++    /// function may read buffers through a root table shared by the merged draw. A fragment
++    /// function that reads `[[primitive_id]]` and a vertex function that writes the primitive ID
++    /// varying or draws amplifications separately are `Unsupported{GpuEncodedIndirectCommands,
++    /// NotImplemented}`. The vertex function states `RuntimeFact::MergedDraws`.
+     #[cfg_attr(feature = "serde", serde(default))]
+     pub merged_draws: bool,
+     /// The render pipeline state a fragment function's framebuffer fetch takes its form from, on
+--- a/crates/metal2vulkan/tests/api_signatures.tsv
++++ b/crates/metal2vulkan/tests/api_signatures.tsv
+@@ -1054,7 +1054,7 @@
+ const-value	metal2vulkan::bind::MAX_REPLAY_VARIANTS	64
+ const-value	metal2vulkan::bind::MAX_SCREEN_EXTENT	1 <<16
+ const-value	metal2vulkan::bind::MERGED_CHUNK	(1 <<31) - 2
+-const-value	metal2vulkan::bind::MERGED_HEADER_BYTES	48
++const-value	metal2vulkan::bind::MERGED_HEADER_BYTES	56
+ const-value	metal2vulkan::bind::MERGED_REST_FIRST	1 <<31
+ const-value	metal2vulkan::bind::METAL_MESH_GRID_AXIS	65_535
+ const-value	metal2vulkan::bind::METAL_MESH_GRID_TOTAL	1_048_575
+@@ -1296,6 +1296,7 @@
+ enum	metal2vulkan-runtime::VisibilityResultMode	#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)] #[non_exhaustive] pub enum VisibilityResultMode
+ enum	metal2vulkan-runtime::WrappedBufferProblem	#[derive(Clone, Copy, Debug, PartialEq, Eq)] #[non_exhaustive] pub enum WrappedBufferProblem
+ enum	metal2vulkan-runtime::WrappedImageProblem	#[derive(Clone, Copy, Debug, PartialEq, Eq)] #[non_exhaustive] pub enum WrappedImageProblem
++enum	metal2vulkan-runtime::stage_trace::Stage	#[derive(Clone, Copy, Debug, PartialEq, Eq)] #[repr(u16)] pub enum Stage
+ enum	metal2vulkan::bind::AccessClass	#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] #[non_exhaustive] pub enum AccessClass
+ enum	metal2vulkan::bind::ArgumentLayoutError	#[derive(Clone, Debug, PartialEq, Eq)] #[non_exhaustive] pub enum ArgumentLayoutError
+ enum	metal2vulkan::bind::ArgumentType	#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] #[non_exhaustive] pub enum ArgumentType
+@@ -1535,6 +1536,7 @@
+ field	metal2vulkan-air::LinkedName.constants	pub constants: Result<BTreeMap<u32, ConstValue>, Error>
+ field	metal2vulkan-air::LinkedName.handle	pub handle: Option<u32>
+ field	metal2vulkan-air::LinkedName.name	pub name: Box<[u8]>
++field	metal2vulkan-air::LinkedName.symbol	pub symbol: Box<[u8]>
+ field	metal2vulkan-air::LinkedSamplerGroup.kept	pub kept: usize
+ field	metal2vulkan-air::LinkedSamplerGroup.library	pub library: bool
+ field	metal2vulkan-air::LinkedSamplerGroup.states	pub states: Vec<SamplerState>
+@@ -1939,6 +1941,9 @@
+ field	metal2vulkan-air::tensor_ops::RunForm.v2	pub v2: bool
+ field	metal2vulkan-runtime::AddressRange.length	pub length: u64
+ field	metal2vulkan-runtime::AddressRange.start	pub start: GpuAddress
++field	metal2vulkan-runtime::AllocationSite.bytes	pub bytes: u64
++field	metal2vulkan-runtime::AllocationSite.count	pub count: u64
++field	metal2vulkan-runtime::AllocationSite.frames	pub frames: [usize; SITE_FRAMES]
+ field	metal2vulkan-runtime::BinaryArchiveDescriptor.url	pub url: Option<PathBuf>
+ field	metal2vulkan-runtime::BinaryArchiveMiss.function	pub function: String
+ field	metal2vulkan-runtime::BinaryArchiveMiss.pipeline	pub pipeline: ArchivedPipeline
+@@ -2300,7 +2305,9 @@
+ field	metal2vulkan-runtime::ShaderCacheError.path	pub path: Option<PathBuf>
+ field	metal2vulkan-runtime::ShaderCacheOptions.capacity	pub capacity: u64
+ field	metal2vulkan-runtime::ShaderCacheOptions.directory	pub directory: Option<PathBuf>
++field	metal2vulkan-runtime::ShaderCacheOptions.legacy_directory	pub legacy_directory: Option<PathBuf>
+ field	metal2vulkan-runtime::ShaderCacheOptions.memory_capacity	pub memory_capacity: u64
++field	metal2vulkan-runtime::ShaderCacheOptions.read_only	pub read_only: bool
+ field	metal2vulkan-runtime::ShaderCacheStatistics.compute_pipeline_hits	pub compute_pipeline_hits: u64
+ field	metal2vulkan-runtime::ShaderCacheStatistics.compute_pipeline_misses	pub compute_pipeline_misses: u64
+ field	metal2vulkan-runtime::ShaderCacheStatistics.driver_data_found	pub driver_data_found: u64
+@@ -2491,6 +2498,7 @@
+ field	metal2vulkan-runtime::WorkCounts.creation_render_pipelines_made	pub creation_render_pipelines_made: u64
+ field	metal2vulkan-runtime::WorkCounts.creations_left_making	pub creations_left_making: u64
+ field	metal2vulkan-runtime::WorkCounts.dedicated_memory_blocks_live	pub dedicated_memory_blocks_live: u64
++field	metal2vulkan-runtime::WorkCounts.dedicated_memory_bytes_live	pub dedicated_memory_bytes_live: u64
+ field	metal2vulkan-runtime::WorkCounts.depth_attachments_moved	pub depth_attachments_moved: u64
+ field	metal2vulkan-runtime::WorkCounts.depth_instances_held	pub depth_instances_held: u64
+ field	metal2vulkan-runtime::WorkCounts.descriptor_keys_built	pub descriptor_keys_built: u64
+@@ -2528,6 +2536,7 @@
+ field	metal2vulkan-runtime::WorkCounts.draws_settled	pub draws_settled: u64
+ field	metal2vulkan-runtime::WorkCounts.driver_diagnostics_withheld	pub driver_diagnostics_withheld: u64
+ field	metal2vulkan-runtime::WorkCounts.empty_memory_blocks_live	pub empty_memory_blocks_live: u64
++field	metal2vulkan-runtime::WorkCounts.empty_memory_bytes_live	pub empty_memory_bytes_live: u64
+ field	metal2vulkan-runtime::WorkCounts.encoder_command_buffers_begun	pub encoder_command_buffers_begun: u64
+ field	metal2vulkan-runtime::WorkCounts.encoder_primaries_begun_ahead	pub encoder_primaries_begun_ahead: u64
+ field	metal2vulkan-runtime::WorkCounts.encoders_reencoded	pub encoders_reencoded: u64
+@@ -2641,6 +2650,7 @@
+ field	metal2vulkan-runtime::WorkCounts.idle_submits	pub idle_submits: u64
+ field	metal2vulkan-runtime::WorkCounts.image_blits_recorded	pub image_blits_recorded: u64
+ field	metal2vulkan-runtime::WorkCounts.images_started_on_the_host	pub images_started_on_the_host: u64
++field	metal2vulkan-runtime::WorkCounts.imported_memory_bytes_live	pub imported_memory_bytes_live: u64
+ field	metal2vulkan-runtime::WorkCounts.in_place_checks_failed	pub in_place_checks_failed: u64
+ field	metal2vulkan-runtime::WorkCounts.in_place_checks_passed	pub in_place_checks_passed: u64
+ field	metal2vulkan-runtime::WorkCounts.in_place_checks_recalled	pub in_place_checks_recalled: u64
+@@ -2708,6 +2718,8 @@
+ field	metal2vulkan-runtime::WorkCounts.pooled_backings_made	pub pooled_backings_made: u64
+ field	metal2vulkan-runtime::WorkCounts.pooled_memory_blocks_freed	pub pooled_memory_blocks_freed: u64
+ field	metal2vulkan-runtime::WorkCounts.pooled_memory_blocks_made	pub pooled_memory_blocks_made: u64
++field	metal2vulkan-runtime::WorkCounts.pooled_memory_bytes_live	pub pooled_memory_bytes_live: u64
++field	metal2vulkan-runtime::WorkCounts.pooled_memory_bytes_used	pub pooled_memory_bytes_used: u64
+ field	metal2vulkan-runtime::WorkCounts.predicated_loop_runs_again	pub predicated_loop_runs_again: u64
+ field	metal2vulkan-runtime::WorkCounts.prefixed_starts	pub prefixed_starts: u64
+ field	metal2vulkan-runtime::WorkCounts.primaries_begun_ahead	pub primaries_begun_ahead: u64
+@@ -2909,6 +2921,11 @@
+ field	metal2vulkan-runtime::WorkCounts.ycbcr_refreshes	pub ycbcr_refreshes: u64
+ field	metal2vulkan-runtime::WorkCounts.ycbcr_textures_in_place	pub ycbcr_textures_in_place: u64
+ field	metal2vulkan-runtime::WorkCounts.ycbcr_whole_conversions	pub ycbcr_whole_conversions: u64
++field	metal2vulkan-runtime::stage_trace::StageRecord.arg	pub arg: u16
++field	metal2vulkan-runtime::stage_trace::StageRecord.id	pub id: u64
++field	metal2vulkan-runtime::stage_trace::StageRecord.sequence	pub sequence: u32
++field	metal2vulkan-runtime::stage_trace::StageRecord.stage	pub stage: u16
++field	metal2vulkan-runtime::stage_trace::StageRecord.when	pub when: u64
+ field	metal2vulkan::Budget.cancel	pub cancel: Option<CancelToken>
+ field	metal2vulkan::Budget.deadline	pub deadline: Option<Instant>
+ field	metal2vulkan::bind::ArgumentBufferLayout.alignment	pub alignment: u64
+@@ -3110,19 +3127,23 @@
+ field	metal2vulkan::bind::DrawReplay.count	pub count: u32
+ field	metal2vulkan::bind::DrawReplay.first	pub first: u32
+ field	metal2vulkan::bind::DrawReplay.fragment_slots	pub fragment_slots: u32
++field	metal2vulkan::bind::DrawReplay.indexed	pub indexed: bool
+ field	metal2vulkan::bind::DrawReplay.inheritance	pub inheritance: Inheritance
+ field	metal2vulkan::bind::DrawReplay.merged	pub merged: bool
+ field	metal2vulkan::bind::DrawReplay.parent	pub parent: Bindings
+ field	metal2vulkan::bind::DrawReplay.primitive_types	pub primitive_types: Vec<u32>
++field	metal2vulkan::bind::DrawReplay.range_address	pub range_address: Option<u64>
+ field	metal2vulkan::bind::DrawReplay.vertex_slots	pub vertex_slots: u32
+ field	metal2vulkan::bind::DrawReplayLayout.arguments_offset	pub arguments_offset: u64
+ field	metal2vulkan::bind::DrawReplayLayout.bytes	pub bytes: u64
+ field	metal2vulkan::bind::DrawReplayLayout.commands	pub commands: u32
+ field	metal2vulkan::bind::DrawReplayLayout.extents_offset	pub extents_offset: u64
+ field	metal2vulkan::bind::DrawReplayLayout.fragment_slots	pub fragment_slots: u32
++field	metal2vulkan::bind::DrawReplayLayout.index_sources_offset	pub index_sources_offset: Option<u64>
+ field	metal2vulkan::bind::DrawReplayLayout.merged	pub merged: Option<MergedLayout>
+ field	metal2vulkan::bind::DrawReplayLayout.parent_offset	pub parent_offset: u64
+ field	metal2vulkan::bind::DrawReplayLayout.resident_offset	pub resident_offset: u64
++field	metal2vulkan::bind::DrawReplayLayout.shared_tables	pub shared_tables: bool
+ field	metal2vulkan::bind::DrawReplayLayout.tables_offset	pub tables_offset: u64
+ field	metal2vulkan::bind::DrawReplayLayout.types	pub types: u32
+ field	metal2vulkan::bind::DrawReplayLayout.uploaded	pub uploaded: u64
+@@ -4109,6 +4130,7 @@
+ field	metal2vulkan::pipeline::LinkedFunction.constants	pub constants: FunctionConstantValues
+ field	metal2vulkan::pipeline::LinkedFunction.function	pub function: Function
+ field	metal2vulkan::pipeline::LinkedFunction.precompiled	pub precompiled: bool
++field	metal2vulkan::pipeline::LinkedFunction.specialized_name	pub specialized_name: Option<String>
+ field	metal2vulkan::pipeline::LinkedFunctions.binary_functions	pub binary_functions: Vec<LinkedFunction>
+ field	metal2vulkan::pipeline::LinkedFunctions.functions	pub functions: Vec<LinkedFunction>
+ field	metal2vulkan::pipeline::LinkedFunctions.groups	pub groups: BTreeMap<String, Vec<LinkedFunction>>
+@@ -4169,6 +4191,7 @@
+ field	metal2vulkan::pipeline::LoweringInputs.threadgroup_size_matches_tile_size	pub threadgroup_size_matches_tile_size: bool
+ field	metal2vulkan::pipeline::LoweringInputs.tile_attachments	pub tile_attachments: Option<BTreeMap<u32, metal::PixelFormat>>
+ field	metal2vulkan::pipeline::LoweringInputs.unattached_colors	pub unattached_colors: BTreeSet<u32>
++field	metal2vulkan::pipeline::LoweringInputs.unattached_reads	pub unattached_reads: BTreeSet<u32>
+ field	metal2vulkan::pipeline::LoweringInputs.uniform_varyings	pub uniform_varyings: BTreeSet<VaryingKey>
+ field	metal2vulkan::pipeline::LoweringInputs.vertex_fetch	pub vertex_fetch: Option<VertexFetchProjection>
+ field	metal2vulkan::pipeline::LoweringInputs.viewport_compensation	pub viewport_compensation: Option<ViewportCompensation>
+@@ -4493,9 +4516,12 @@
+ fn	metal2vulkan-air::specialize	pub fn specialize(d: Decoded, r: &SpecRequest, m: &mut Meter) -> Result<Entry, Error>
+ fn	metal2vulkan-air::specialize_dynamic	pub fn specialize_dynamic(d: Decoded, r: &SpecRequest, (linked, dynamic): (&[LinkedModule], &DynamicLinks), m: &mut Meter) -> Result<Entry, Error>
+ fn	metal2vulkan-air::specialize_linked	pub fn specialize_linked(d: Decoded, r: &SpecRequest, linked: &[LinkedModule], m: &mut Meter) -> Result<Entry, Error>
++fn	metal2vulkan-runtime::allocation_sites	pub fn allocation_sites() -> Vec<AllocationSite>
+ fn	metal2vulkan-runtime::host_time	pub fn host_time() -> f64
+ fn	metal2vulkan-runtime::process_exiting	pub fn process_exiting() -> bool
+ fn	metal2vulkan-runtime::sampler_border_color	pub fn sampler_border_color(raw: u64) -> SamplerBorderColor
++fn	metal2vulkan-runtime::stage_trace::now_nanos	pub fn now_nanos() -> u64
++fn	metal2vulkan-runtime::stage_trace::read	pub fn read(from: u64, out: &mut [StageRecord]) -> (usize, u64)
+ fn	metal2vulkan::ash_interop::sampler_create_info	pub fn sampler_create_info<'a>(desc: &vk::SamplerDesc, reduction: &'a mut ash::vk::SamplerReductionModeCreateInfo<'static>, border: &'a mut ash::vk::SamplerBorderColorComponentMappingCreateInfoEXT<'static>) -> ash::vk::SamplerCreateInfo<'a>
+ fn	metal2vulkan::bind::astc_decode_module	pub fn astc_decode_module(device: &Device, decode: AstcDecode, texels: AstcTexels) -> Result<BlockDecodeModule, Error>
+ fn	metal2vulkan::bind::chroma_decode_module	pub fn chroma_decode_module(device: &Device, decode: ChromaDecode) -> Result<BlockDecodeModule, Error>
+@@ -7011,7 +7037,7 @@
+ macro-template	metal2vulkan-air::vk_bit!	( $(#[$meta:meta])* $name:ident($raw:ty) = $vk:literal in $flags:ident { $($konst:ident = $value:literal, $vkname:literal;)* } aliases { $($alias:literal => $target:ident;)* } ) => { $(#[$meta])* #[repr(transparent)] #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)] #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))] #[cfg_attr(feature = "serde", serde(try_from = "u32", into = "u32"))] pub struct $name($raw); impl $name { $( #[doc = concat!("`", $vkname, "`.")] pub const $konst: $name = $name($value); )* pub const VK_NAME: &'static str = $vk; pub const KNOWN: &'static [$name] = &[$($name::$konst),*]; const NAMES: &'static [($name, &'static str)] = &[$(($name::$konst, $vkname)),*]; const ALIASES: &'static [(&'static str, $name)] = &[$(($alias, $name::$target)),*]; pub const fn from_raw(raw: $raw) -> Option<$name> { let mut i = 0; while i < Self::KNOWN.len() { if Self::KNOWN[i].0 == raw { return Some(Self::KNOWN[i]); } i += 1; } None } pub const fn from_flags(flags: $flags) -> Option<$name> { Self::from_raw(flags.as_raw()) } pub const fn as_raw(self) -> $raw { self.0 } pub const fn flags(self) -> $flags { $flags::from_raw(self.0) } pub fn name(self) -> &'static str { Self::NAMES .iter() .find(|(v, _)| *v == self) .map(|(_, n)| *n) .expect("a single-bit value is always a named bit") } pub fn from_name(name: &str) -> Option<$name> { Self::NAMES .iter() .find(|(_, n)| *n == name) .map(|(v, _)| *v) .or_else(|| Self::ALIASES.iter().find(|(n, _)| *n == name).map(|(_, v)| *v)) } } impl ::std::convert::TryFrom<$raw> for $name { type Error = $raw; fn try_from(raw: $raw) -> Result<$name, $raw> { $name::from_raw(raw).ok_or(raw) } } impl From<$name> for $raw { fn from(bit: $name) -> $raw { bit.0 } } impl From<$name> for $flags { fn from(bit: $name) -> $flags { bit.flags() } } impl ::std::fmt::Debug for $name { fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result { f.write_str(self.name()) } } };
+ macro-template	metal2vulkan-air::vk_enum!	( $(#[$meta:meta])* $name:ident($raw:ty) = $vk:literal { $($konst:ident = $value:literal, $vkname:literal;)* } aliases { $($alias:literal => $target:ident;)* } ) => { $(#[$meta])* #[repr(transparent)] #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)] #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))] #[cfg_attr(feature = "serde", serde(transparent))] pub struct $name($raw); impl $name { $( #[doc = concat!("`", $vkname, "`.")] pub const $konst: $name = $name($value); )* pub const VK_NAME: &'static str = $vk; pub const KNOWN: &'static [$name] = &[$($name::$konst),*]; const NAMES: &'static [($name, &'static str)] = &[$(($name::$konst, $vkname)),*]; const ALIASES: &'static [(&'static str, $name)] = &[$(($alias, $name::$target)),*]; pub const fn from_raw(raw: $raw) -> $name { $name(raw) } pub const fn as_raw(self) -> $raw { self.0 } pub fn name(self) -> Option<&'static str> { Self::NAMES.iter().find(|(v, _)| *v == self).map(|(_, n)| *n) } pub fn is_known(self) -> bool { self.name().is_some() } pub fn from_name(name: &str) -> Option<$name> { Self::NAMES .iter() .find(|(_, n)| *n == name) .map(|(v, _)| *v) .or_else(|| Self::ALIASES.iter().find(|(n, _)| *n == name).map(|(_, v)| *v)) } } impl ::std::fmt::Debug for $name { fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result { match self.name() { Some(name) => f.write_str(name), None => write!(f, "{}({})", $vk, self.0), } } } };
+ macro-template	metal2vulkan-air::vk_flags!	( $(#[$meta:meta])* $name:ident($raw:ty) = $vk:literal { $($konst:ident = $value:literal, $vkname:literal;)* } aliases { $($alias:literal => $target:ident;)* } ) => { $(#[$meta])* #[repr(transparent)] #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)] #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))] #[cfg_attr(feature = "serde", serde(transparent))] pub struct $name($raw); impl $name { $( #[doc = concat!("`", $vkname, "`.")] pub const $konst: $name = $name($value); )* pub const VK_NAME: &'static str = $vk; pub const KNOWN: &'static [($name, &'static str)] = &[$(($name::$konst, $vkname)),*]; const ALIASES: &'static [(&'static str, $name)] = &[$(($alias, $name::$target)),*]; pub const fn empty() -> $name { $name(0) } pub const fn from_raw(raw: $raw) -> $name { $name(raw) } pub const fn as_raw(self) -> $raw { self.0 } pub const fn is_empty(self) -> bool { self.0 == 0 } pub const fn contains(self, other: $name) -> bool { self.0 & other.0 == other.0 } pub const fn intersects(self, other: $name) -> bool { self.0 & other.0 != 0 } pub const fn union(self, other: $name) -> $name { $name(self.0 | other.0) } pub const fn intersection(self, other: $name) -> $name { $name(self.0 & other.0) } pub const fn difference(self, other: $name) -> $name { $name(self.0 & !other.0) } pub const fn known_bits() -> $name { let mut bits: $raw = 0; let mut i = 0; while i < Self::KNOWN.len() { let v = Self::KNOWN[i].0 .0; if v.count_ones() == 1 { bits |= v; } i += 1; } $name(bits) } pub fn name(self) -> Option<&'static str> { Self::KNOWN.iter().find(|(v, _)| *v == self).map(|(_, n)| *n) } pub fn from_name(name: &str) -> Option<$name> { Self::KNOWN .iter() .find(|(_, n)| *n == name) .map(|(v, _)| *v) .or_else(|| Self::ALIASES.iter().find(|(n, _)| *n == name).map(|(_, v)| *v)) } } impl ::std::ops::BitOr for $name { type Output = $name; fn bitor(self, rhs: $name) -> $name { self.union(rhs) } } impl ::std::ops::BitOrAssign for $name { fn bitor_assign(&mut self, rhs: $name) { *self = self.union(rhs); } } impl ::std::ops::BitAnd for $name { type Output = $name; fn bitand(self, rhs: $name) -> $name { self.intersection(rhs) } } impl ::std::ops::BitAndAssign for $name { fn bitand_assign(&mut self, rhs: $name) { *self = self.intersection(rhs); } } impl ::std::fmt::Debug for $name { fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result { if let Some(name) = self.name() { return f.write_str(name); } let mut rest = self.0; let mut first = true; for (v, n) in Self::KNOWN { if v.0.count_ones() == 1 && rest & v.0 != 0 { if !first { f.write_str(" | ")?; } f.write_str(n)?; rest &= !v.0; first = false; } } if rest != 0 || first { if !first { f.write_str(" | ")?; } write!(f, "{:#x}", rest)?; } Ok(()) } } };
+-macro-template	metal2vulkan-runtime::commands!	( v1_0 { $($v0:ident $f0:ident $n0:literal ($($a0:ident: $t0:ty),*) $(-> $r0:ty)?;)* } v1_3 { $($v3:ident $f3:ident $n3:literal ($($a3:ident: $t3:ty),*) $(-> $r3:ty)?;)* } extension { $($ve:ident $fe:ident $ne:literal ($($ae:ident: $te:ty),*) $(-> $re:ty)?;)* } ) => { #[derive(Clone, Copy, PartialEq, Eq, Debug)] pub(crate) enum Command { $($v0,)* $($v3,)* $($ve,)* } impl Command { pub(crate) const ALL: &'static [Command] = &[ $(Command::$v0,)* $(Command::$v3,)* $(Command::$ve,)* ]; pub(crate) const COUNT: usize = Command::ALL.len(); pub(crate) fn name(self) -> &'static CStr { match self { $(Command::$v0 => $n0,)* $(Command::$v3 => $n3,)* $(Command::$ve => $ne,)* } } } #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)] pub struct CommandsReplayed { $( #[doc = concat!("The calls of `", stringify!($v0), "`.")] pub $f0: u64, )* $( #[doc = concat!("The calls of `", stringify!($v3), "`.")] pub $f3: u64, )* $( #[doc = concat!("The calls of `", stringify!($ve), "`.")] pub $fe: u64, )* } impl CommandsReplayed { fn read(counts: &[AtomicU64; Command::COUNT]) -> CommandsReplayed { CommandsReplayed { $($f0: counts[Command::$v0 as usize].load(Ordering::Relaxed),)* $($f3: counts[Command::$v3 as usize].load(Ordering::Relaxed),)* $($fe: counts[Command::$ve as usize].load(Ordering::Relaxed),)* } } } struct Real { $($f0: [AtomicPtr<c_void>; SLOTS],)* $($f3: [AtomicPtr<c_void>; SLOTS],)* $($fe: [AtomicPtr<c_void>; SLOTS],)* } static REAL: Real = Real { $($f0: [const { AtomicPtr::new(std::ptr::null_mut()) }; SLOTS],)* $($f3: [const { AtomicPtr::new(std::ptr::null_mut()) }; SLOTS],)* $($fe: [const { AtomicPtr::new(std::ptr::null_mut()) }; SLOTS],)* }; commands!(@thunks $($v0 $f0 $n0 ($($a0: $t0),*) $(-> $r0)?;)*); commands!(@thunks $($v3 $f3 $n3 ($($a3: $t3),*) $(-> $r3)?;)*); commands!(@thunks $($ve $fe $ne ($($ae: $te),*) $(-> $re)?;)*); pub(super) fn thunk<const S: usize>(command: Command) -> *const c_void { match command { $(Command::$v0 => $f0::<S> as *const c_void,)* $(Command::$v3 => $f3::<S> as *const c_void,)* $(Command::$ve => $fe::<S> as *const c_void,)* } } pub(super) fn store(index: usize, command: Command, real: *const c_void) { let real = real.cast_mut(); match command { $(Command::$v0 => REAL.$f0[index].store(real, Ordering::Release),)* $(Command::$v3 => REAL.$f3[index].store(real, Ordering::Release),)* $(Command::$ve => REAL.$fe[index].store(real, Ordering::Release),)* } } pub(super) fn clear(index: usize) { $(REAL.$f0[index].store(std::ptr::null_mut(), Ordering::Release);)* $(REAL.$f3[index].store(std::ptr::null_mut(), Ordering::Release);)* $(REAL.$fe[index].store(std::ptr::null_mut(), Ordering::Release);)* } pub(super) fn route_tables<const S: usize>( v1_0: &mut ash::DeviceFnV1_0, v1_3: &mut ash::DeviceFnV1_3, ) { $( store(S, Command::$v0, v1_0.$f0 as *const c_void); v1_0.$f0 = $f0::<S>; )* $( store(S, Command::$v3, v1_3.$f3 as *const c_void); v1_3.$f3 = $f3::<S>; )* } }; (@thunks $($v:ident $f:ident $n:literal ($($a:ident: $t:ty),*) $(-> $r:ty)?;)*) => { $( unsafe extern "system" fn $f<const S: usize>( command_buffer: vk::CommandBuffer, $($a: $t,)* ) $(-> $r)? { COUNTS[S][Command::$v as usize].fetch_add(1, Ordering::Relaxed); let real = REAL.$f[S].load(Ordering::Acquire); if real.is_null() { missing($n); } unsafe { let real = std::mem::transmute::< *mut c_void, unsafe extern "system" fn(vk::CommandBuffer, $($t,)*) $(-> $r)?, >(real); real(command_buffer, $($a,)*) } } )* };
++macro-template	metal2vulkan-runtime::commands!	( v1_0 { $($v0:ident $f0:ident $n0:literal ($($a0:ident: $t0:ty),*) $(-> $r0:ty)?;)* } v1_3 { $($v3:ident $f3:ident $n3:literal ($($a3:ident: $t3:ty),*) $(-> $r3:ty)?;)* } extension { $($ve:ident $fe:ident $ne:literal ($($ae:ident: $te:ty),*) $(-> $re:ty)?;)* } ) => { #[derive(Clone, Copy, PartialEq, Eq, Debug)] pub(crate) enum Command { $($v0,)* $($v3,)* $($ve,)* } impl Command { pub(crate) const ALL: &'static [Command] = &[ $(Command::$v0,)* $(Command::$v3,)* $(Command::$ve,)* ]; pub(crate) const COUNT: usize = Command::ALL.len(); pub(crate) fn name(self) -> &'static CStr { match self { $(Command::$v0 => $n0,)* $(Command::$v3 => $n3,)* $(Command::$ve => $ne,)* } } } #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)] pub struct CommandsReplayed { $( #[doc = concat!("The calls of `", stringify!($v0), "`.")] pub $f0: u64, )* $( #[doc = concat!("The calls of `", stringify!($v3), "`.")] pub $f3: u64, )* $( #[doc = concat!("The calls of `", stringify!($ve), "`.")] pub $fe: u64, )* } impl CommandsReplayed { fn read(counts: &[AtomicU64; Command::COUNT]) -> CommandsReplayed { CommandsReplayed { $($f0: counts[Command::$v0 as usize].load(Ordering::Relaxed),)* $($f3: counts[Command::$v3 as usize].load(Ordering::Relaxed),)* $($fe: counts[Command::$ve as usize].load(Ordering::Relaxed),)* } } } struct Real { $($f0: [AtomicPtr<c_void>; SLOTS],)* $($f3: [AtomicPtr<c_void>; SLOTS],)* $($fe: [AtomicPtr<c_void>; SLOTS],)* } static REAL: Real = Real { $($f0: [const { AtomicPtr::new(std::ptr::null_mut()) }; SLOTS],)* $($f3: [const { AtomicPtr::new(std::ptr::null_mut()) }; SLOTS],)* $($fe: [const { AtomicPtr::new(std::ptr::null_mut()) }; SLOTS],)* }; commands!(@thunks $($v0 $f0 $n0 ($($a0: $t0),*) $(-> $r0)?;)*); commands!(@thunks $($v3 $f3 $n3 ($($a3: $t3),*) $(-> $r3)?;)*); commands!(@thunks $($ve $fe $ne ($($ae: $te),*) $(-> $re)?;)*); pub(super) fn thunk<const S: usize>(command: Command) -> *const c_void { match command { $(Command::$v0 => $f0::<S> as *const c_void,)* $(Command::$v3 => $f3::<S> as *const c_void,)* $(Command::$ve => $fe::<S> as *const c_void,)* } } pub(super) fn store(index: usize, command: Command, real: *const c_void) { let real = real.cast_mut(); match command { $(Command::$v0 => REAL.$f0[index].store(real, Ordering::Release),)* $(Command::$v3 => REAL.$f3[index].store(real, Ordering::Release),)* $(Command::$ve => REAL.$fe[index].store(real, Ordering::Release),)* } } pub(super) fn clear(index: usize) { $(REAL.$f0[index].store(std::ptr::null_mut(), Ordering::Release);)* $(REAL.$f3[index].store(std::ptr::null_mut(), Ordering::Release);)* $(REAL.$fe[index].store(std::ptr::null_mut(), Ordering::Release);)* } pub(super) fn route_tables<const S: usize>( v1_0: &mut ash::DeviceFnV1_0, v1_3: &mut ash::DeviceFnV1_3, ) { $( store(S, Command::$v0, v1_0.$f0 as *const c_void); v1_0.$f0 = $f0::<S>; )* $( store(S, Command::$v3, v1_3.$f3 as *const c_void); v1_3.$f3 = $f3::<S>; )* } }; (@thunks $($v:ident $f:ident $n:literal ($($a:ident: $t:ty),*) $(-> $r:ty)?;)*) => { $( unsafe extern "system" fn $f<const S: usize>( command_buffer: vk::CommandBuffer, $($a: $t,)* ) $(-> $r)? { COUNTS[S][Command::$v as usize].fetch_add(1, Ordering::Relaxed); if *FULL_BARRIERS && barriered(Command::$v) { unsafe { full_barrier::<S>(command_buffer) }; } let real = REAL.$f[S].load(Ordering::Acquire); if real.is_null() { missing($n); } unsafe { let real = std::mem::transmute::< *mut c_void, unsafe extern "system" fn(vk::CommandBuffer, $($t,)*) $(-> $r)?, >(real); real(command_buffer, $($a,)*) } } )* };
+ macro-template	metal2vulkan-runtime::degradations!	( runtime { $( $(#[doc = $doc:literal])* $kind:ident = $code:literal, $category:ident, $cost:literal; )* } notes { $( $(#[doc = $note_doc:literal])* $note:ident = $note_code:literal; )* } ) => { #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)] pub enum Degradation { $($(#[doc = $doc])* $kind,)* $( #[doc = concat!( "A pipeline stage records [`PrecisionNote::", stringify!($note), "`](metal2vulkan::pipeline::PrecisionNote::", stringify!($note), ")." )] $(#[doc = $note_doc])* $note, )* } impl Degradation { pub const ALL: &'static [Degradation] = &[$(Degradation::$kind,)* $(Degradation::$note,)*]; pub const fn code(self) -> &'static str { match self { $(Degradation::$kind => concat!("metal2vulkan-degrade-", $code),)* $(Degradation::$note => concat!("metal2vulkan-degrade-", $note_code),)* } } pub const fn category(self) -> DegradationCategory { match self { $(Degradation::$kind => DegradationCategory::$category,)* $(Degradation::$note => DegradationCategory::Precision,)* } } pub const fn cost(self) -> &'static str { match self { $(Degradation::$kind => $cost,)* $(Degradation::$note => NOTE_COST,)* } } pub const fn precision_note(self) -> Option<PrecisionNote> { match self { $(Degradation::$kind => None,)* $(Degradation::$note => Some(PrecisionNote::$note),)* } } pub const fn from_precision_note(note: PrecisionNote) -> Degradation { match note { $(PrecisionNote::$note => Degradation::$note,)* } } } };
+ macro-template	metal2vulkan-runtime::exposures!	($($exposure:expr => [$($feature:ident),* $(,)?];)*) => { impl VkFeature { pub const ALL: &'static [VkFeature] = &[$($(VkFeature::$feature),*),*]; pub fn exposure(self) -> Exposure { match self { $($(VkFeature::$feature)|* => $exposure,)* } } } };
+ macro-template	metal2vulkan-runtime::flag_set!	( $(#[$doc:meta])* $name:ident { $($(#[$fdoc:meta])* $flag:ident = $bit:expr),* $(,)? } $(#[$all:meta])* ALL ) => { $(#[$doc])* #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)] pub struct $name(u8); impl $name { pub const NONE: $name = $name(0); $($(#[$fdoc])* pub const $flag: $name = $name($bit);)* $(#[$all])* pub const ALL: &'static [($name, &'static str)] = &[$(($name::$flag, stringify!($flag))),*]; pub const fn union(self, other: $name) -> $name { $name(self.0 | other.0) } pub const fn contains(self, other: $name) -> bool { self.0 & other.0 == other.0 } #[cfg(test)] pub const fn bits(self) -> u8 { self.0 } } };
+@@ -7671,8 +7697,10 @@
+ method	metal2vulkan-runtime::Device::private_properties	pub fn private_properties(&self) -> PrivateProperties
+ method	metal2vulkan-runtime::Device::properties	pub fn properties(&self) -> &DeviceProperties
+ method	metal2vulkan-runtime::Device::raw	pub unsafe fn raw(&self) -> DeviceHandles<'_>
++method	metal2vulkan-runtime::Device::refuse_rebinds	pub fn refuse_rebinds(&self)
+ method	metal2vulkan-runtime::Device::registry_id	pub fn registry_id(&self) -> u64
+ method	metal2vulkan-runtime::Device::registry_ids_with	pub fn registry_ids_with(options: &DeviceOptions) -> Result<Vec<u64>, Error>
++method	metal2vulkan-runtime::Device::release_kept_memory	pub fn release_kept_memory(&self) -> usize
+ method	metal2vulkan-runtime::Device::reserve_address_pool	pub fn reserve_address_pool(&self, placement: AddressPlacement, length: u64) -> Result<AddressPool, Error>
+ method	metal2vulkan-runtime::Device::reserve_resource_ids	pub fn reserve_resource_ids(&self, kind: ResourceIdKind, ids: &[ResourceId]) -> Result<(), Error>
+ method	metal2vulkan-runtime::Device::sampler_id_pool_size	pub fn sampler_id_pool_size(&self) -> u64
+@@ -7743,6 +7771,7 @@
+ method	metal2vulkan-runtime::Function::options	pub fn options(&self) -> FunctionOptions
+ method	metal2vulkan-runtime::Function::patch_control_point_count	pub fn patch_control_point_count(&self) -> Result<Option<u32>, Error>
+ method	metal2vulkan-runtime::Function::patch_type	pub fn patch_type(&self) -> Result<PatchType, Error>
++method	metal2vulkan-runtime::Function::set_specialized_name	pub fn set_specialized_name(&mut self, name: Option<String>)
+ method	metal2vulkan-runtime::Function::stage_input_attributes	pub fn stage_input_attributes(&self) -> Result<Option<Vec<Attribute>>, Error>
+ method	metal2vulkan-runtime::Function::vertex_attributes	pub fn vertex_attributes(&self) -> Result<Option<Vec<Attribute>>, Error>
+ method	metal2vulkan-runtime::FunctionDescriptor::new	pub fn new(name: &str) -> FunctionDescriptor
+@@ -8198,6 +8227,8 @@
+ method	metal2vulkan-runtime::TextureSwizzleChannels::is_default	pub fn is_default(self) -> bool
+ method	metal2vulkan-runtime::TextureSwizzleChannels::new	pub fn new(red: TextureSwizzle, green: TextureSwizzle, blue: TextureSwizzle, alpha: TextureSwizzle) -> TextureSwizzleChannels
+ method	metal2vulkan-runtime::Unproven::new	pub fn new(call: &'static str, problem: Problem) -> Unproven
++method	metal2vulkan-runtime::UsedResources::references_heap	pub fn references_heap(&self, heap: &Heap) -> bool
++method	metal2vulkan-runtime::UsedResources::references_resource	pub fn references_resource(&self, resource: super::resource::ResourceRef<'_>) -> bool
+ method	metal2vulkan-runtime::VertexAmplificationViewMapping::new	pub fn new(viewport_array_index_offset: u32, render_target_array_index_offset: u32) -> VertexAmplificationViewMapping
+ method	metal2vulkan-runtime::Viewport::new	pub fn new(origin_x: f64, origin_y: f64, width: f64, height: f64, znear: f64, zfar: f64) -> Viewport
+ method	metal2vulkan-runtime::VisibilityResultMode::from_raw	pub fn from_raw(raw: u64) -> Result<VisibilityResultMode, Error>
+@@ -8900,6 +8931,7 @@
+ method	metal2vulkan::pipeline::LinkedFunction::new	pub fn new(function: Function) -> LinkedFunction
+ method	metal2vulkan::pipeline::LinkedFunction::with_constants	pub fn with_constants(mut self, constants: FunctionConstantValues) -> LinkedFunction
+ method	metal2vulkan::pipeline::LinkedFunction::with_precompiled	pub fn with_precompiled(mut self, precompiled: bool) -> LinkedFunction
++method	metal2vulkan::pipeline::LinkedFunction::with_specialized_name	pub fn with_specialized_name(mut self, name: Option<String>) -> LinkedFunction
+ method	metal2vulkan::pipeline::LinkedFunctions::function_handle	pub fn function_handle(&self, f: &LinkedFunction) -> Option<FunctionHandle>
+ method	metal2vulkan::pipeline::LinkedFunctions::is_empty	pub fn is_empty(&self) -> bool
+ method	metal2vulkan::pipeline::LinkedFunctions::new	pub fn new() -> LinkedFunctions
+@@ -9211,6 +9243,7 @@
+ struct	metal2vulkan-runtime::AddressModeMap	#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))] #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)] pub struct AddressModeMap
+ struct	metal2vulkan-runtime::AddressPool	pub struct AddressPool
+ struct	metal2vulkan-runtime::AddressRange	#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] #[non_exhaustive] pub struct AddressRange
++struct	metal2vulkan-runtime::AllocationSite	#[derive(Clone, Copy, Debug, Default)] pub struct AllocationSite
+ struct	metal2vulkan-runtime::ArgumentEncoder	#[derive(Clone, Debug)] pub struct ArgumentEncoder
+ struct	metal2vulkan-runtime::BinaryArchive	#[derive(Clone)] pub struct BinaryArchive(Arc<Shared>)
+ struct	metal2vulkan-runtime::BinaryArchiveDescriptor	#[derive(Clone, Debug, Default, PartialEq, Eq)] #[non_exhaustive] pub struct BinaryArchiveDescriptor
+@@ -9335,6 +9368,7 @@
+ struct	metal2vulkan-runtime::VkImageLayouts	#[derive(Clone, Copy, Debug, PartialEq, Eq)] #[non_exhaustive] pub struct VkImageLayouts
+ struct	metal2vulkan-runtime::VkResultCode	#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub struct VkResultCode(pub i32)
+ struct	metal2vulkan-runtime::WorkCounts	#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)] pub struct WorkCounts
++struct	metal2vulkan-runtime::stage_trace::StageRecord	#[derive(Clone, Copy, Debug, Default)] #[repr(C)] pub struct StageRecord
+ struct	metal2vulkan::Budget	#[derive(Clone, Debug, Default)] #[non_exhaustive] pub struct Budget
+ struct	metal2vulkan::CancelToken	#[derive(Clone, Debug, Default)] pub struct CancelToken(Arc<AtomicBool>)
+ struct	metal2vulkan::bind::ArgumentBufferLayout	#[derive(Clone, Debug, PartialEq, Eq, Hash)] #[non_exhaustive] pub struct ArgumentBufferLayout
+@@ -10484,6 +10518,7 @@
+ variant	metal2vulkan-air::intrinsics::LlvmFloatOp::MaxNum	MaxNum
+ variant	metal2vulkan-air::intrinsics::LlvmFloatOp::MinNum	MinNum
+ variant	metal2vulkan-air::intrinsics::LlvmFloatOp::Sqrt	Sqrt
++variant	metal2vulkan-air::intrinsics::LlvmIntOp::Bitreverse	Bitreverse
+ variant	metal2vulkan-air::intrinsics::LlvmIntOp::Bswap	Bswap
+ variant	metal2vulkan-air::intrinsics::LlvmIntOp::Ctpop	Ctpop
+ variant	metal2vulkan-air::intrinsics::LlvmIntOp::Fshl	Fshl
+@@ -11668,6 +11703,7 @@
+ variant	metal2vulkan-runtime::RateMapProblem::ScreenSize	ScreenSize { width: u32, height: u32 }
+ variant	metal2vulkan-runtime::RebindProblem::EncodedUses	EncodedUses
+ variant	metal2vulkan-runtime::RebindProblem::NotHostMemory	NotHostMemory
++variant	metal2vulkan-runtime::RebindProblem::Refused	Refused
+ variant	metal2vulkan-runtime::RecordsRead::Commit	Commit
+ variant	metal2vulkan-runtime::RecordsRead::Gpu	Gpu
+ variant	metal2vulkan-runtime::RecordsRead::HostStep	HostStep
+@@ -11888,6 +11924,27 @@
+ variant	metal2vulkan-runtime::WrappedImageProblem::Tiling	Tiling { image: ImageTiling }
+ variant	metal2vulkan-runtime::WrappedImageProblem::Untracked	Untracked
+ variant	metal2vulkan-runtime::WrappedImageProblem::Usage	Usage { missing: ImageUsageFlags }
++variant	metal2vulkan-runtime::stage_trace::Stage::CommitCall	CommitCall = 1
++variant	metal2vulkan-runtime::stage_trace::Stage::CommitQueued	CommitQueued = 2
++variant	metal2vulkan-runtime::stage_trace::Stage::CommitRun	CommitRun = 3
++variant	metal2vulkan-runtime::stage_trace::Stage::Finished	Finished = 15
++variant	metal2vulkan-runtime::stage_trace::Stage::Handed	Handed = 5
++variant	metal2vulkan-runtime::stage_trace::Stage::Held	Held = 7
++variant	metal2vulkan-runtime::stage_trace::Stage::PassBegin	PassBegin = 23
++variant	metal2vulkan-runtime::stage_trace::Stage::PassEnd	PassEnd = 24
++variant	metal2vulkan-runtime::stage_trace::Stage::PollArmed	PollArmed = 12
++variant	metal2vulkan-runtime::stage_trace::Stage::PollDone	PollDone = 13
++variant	metal2vulkan-runtime::stage_trace::Stage::Prepared	Prepared = 4
++variant	metal2vulkan-runtime::stage_trace::Stage::SchedulerResumed	SchedulerResumed = 22
++variant	metal2vulkan-runtime::stage_trace::Stage::SchedulerSleep	SchedulerSleep = 20
++variant	metal2vulkan-runtime::stage_trace::Stage::SchedulerWake	SchedulerWake = 21
++variant	metal2vulkan-runtime::stage_trace::Stage::Seen	Seen = 14
++variant	metal2vulkan-runtime::stage_trace::Stage::StepBegin	StepBegin = 10
++variant	metal2vulkan-runtime::stage_trace::Stage::StepEnd	StepEnd = 11
++variant	metal2vulkan-runtime::stage_trace::Stage::SubmitBegin	SubmitBegin = 8
++variant	metal2vulkan-runtime::stage_trace::Stage::SubmitEnd	SubmitEnd = 9
++variant	metal2vulkan-runtime::stage_trace::Stage::SubmitStep	SubmitStep = 16
++variant	metal2vulkan-runtime::stage_trace::Stage::Taken	Taken = 6
+ variant	metal2vulkan::bind::AccessClass::Attachment	Attachment
+ variant	metal2vulkan::bind::AccessClass::Index	Index
+ variant	metal2vulkan::bind::AccessClass::Indirect	Indirect
+@@ -12381,6 +12438,7 @@
+ variant	metal2vulkan::device::HeapCompressionPolicy::Compressed	Compressed
+ variant	metal2vulkan::device::HeapCompressionPolicy::Uncompressed	Uncompressed
+ variant	metal2vulkan::device::HostPageTexturePolicy::InPlace	InPlace
++variant	metal2vulkan::device::HostPageTexturePolicy::InPlaceWrites	InPlaceWrites
+ variant	metal2vulkan::device::HostPageTexturePolicy::Shadow	Shadow
+ variant	metal2vulkan::device::Independence::All	All
+ variant	metal2vulkan::device::Independence::None	None
+--- a/docs/API.md
++++ b/docs/API.md
+@@ -1642,7 +1642,10 @@
+   records such an execution on the CPU then where the GPU cannot run it alone. A render execution:
+   where its records may hold, at the commit or as its batch is ready, more than draws of one
+   primitive type under the encoder's state, or what its check looks for; its notice names the first
+-  rule that kept it from the GPU alone. A compute execution: with a caller's check
++  rule that kept it from the GPU alone. Eligible indexed lists use a merged indirect draw and
++  read each command's index source in the vertex function. The preprocess reads GPU ranges at
++  execution time. Indexed lists with per-command fragment buffers and executions whose scratch
++  exceeds the GPU path's limit retain host recording. A compute execution: with a caller's check
+   (`execute_commands_in_buffer_checked`) that may see what it looks for
+   (`IndirectCommandCheckNeeds`: a state that may encode indirect commands, the encoder's where the
+   buffer inherits it, else one its records may name), at the commit or as its batch is ready; with
+--- a/docs/REFUSALS.md
++++ b/docs/REFUSALS.md
+@@ -35,7 +35,7 @@
+ | Rate maps the compile layer does not compile | 5 | 5 | 0 | 0 | 4 | 1 | 0 |
+ | The translation deadline | 1 | 1 | 0 | 0 | 0 | 1 | 0 |
+ | What a call did wrong | 63 | 63 | 0 | 0 | 0 | 0 | 0 |
+-| What a call did wrong, in detail | 164 | 149 | 0 | 0 | 0 | 0 | 0 |
++| What a call did wrong, in detail | 165 | 150 | 0 | 0 | 0 | 0 | 0 |
+ 
+ ## Totals by basis
+ 
+@@ -49,7 +49,7 @@
+ | Rate maps the compile layer does not compile | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 5 |
+ | The translation deadline | 0 | 0 | 0 | 0 | 1 | 0 | 0 | 0 |
+ | What a call did wrong | 20 | 3 | 5 | 0 | 10 | 8 | 17 | 0 |
+-| What a call did wrong, in detail | 57 | 27 | 23 | 0 | 31 | 26 | 0 | 0 |
++| What a call did wrong, in detail | 57 | 27 | 23 | 0 | 32 | 26 | 0 | 0 |
+ 
+ ## 1. Translator and front-end refusals (`Unsupported`: a `Feature` and its `Needs`)
+ 
+@@ -59,7 +59,7 @@
+ | `Stage` | A function stage the model does not cover | - | `-` | via a helper: 2: `crates/metal2vulkan-air/src/abi/check.rs (unsupported_stage)`, `crates/metal2vulkan/src/error/mod.rs (from)` | `none`: a stage outside AIR's public stages |
+ | `AddressSpace` | An LLVM address space the typed model does not define (it defines AIR's `thread` 0 through `threadgroup_imageblock` 4, `object_data` 6 and the... | every device (not implemented) | `ours` | 2: `crates/metal2vulkan-air/src/ir/types.rs (from_raw)`, `crates/metal2vulkan/src/memory/plan.rs (reprs)` | `none`: Apple's AGX library address spaces |
+ | `ModuleRecord` | A module-level record outside the accepted subset (alias, ifunc, comdat, …) | - | `-` | via a helper: 4: `crates/metal2vulkan-air/src/bitcode/module.rs (function)`, `crates/metal2vulkan-air/src/bitcode/module.rs (global)` (+2) | `none`: LLVM constructs AIR does not emit |
+-| `Instruction` | An instruction record outside the closed instruction set | - | `-` | via a helper: 11: `crates/metal2vulkan-air/src/bitcode/function.rs (call, 2 sites)`, `crates/metal2vulkan-air/src/bitcode/function.rs (record, 8 sites)` (+1) | `none`: LLVM instructions AIR does not emit |
++| `Instruction` | An instruction record outside the closed instruction set | - | `-` | via a helper: 14: `crates/metal2vulkan-air/src/bitcode/function.rs (call, 3 sites)`, `crates/metal2vulkan-air/src/bitcode/function.rs (legacy_pointee)` (+2) | `none`: LLVM instructions AIR does not emit |
+ | `Type` | A type outside the typed model | - | `-` | via a helper: 4: `crates/metal2vulkan-air/src/bitcode/types.rs (decode, 3 sites)`, `crates/metal2vulkan/src/error/mod.rs (from)` | `none`: LLVM types AIR does not emit |
+ | `CallingConvention` | A calling convention other than AIR's | - | `-` | via a helper: 3: `crates/metal2vulkan-air/src/bitcode/function.rs (call)`, `crates/metal2vulkan-air/src/bitcode/module.rs (function)` (+1) | `none`: LLVM calling conventions AIR does not use |
+ | `UnknownIntrinsic` | An intrinsic outside the closed set | every device (not implemented) | `ours` | 2: `crates/metal2vulkan-air/src/error.rs (from)`, `crates/metal2vulkan/src/lower/select.rs (route)` | `rare`: AIR from a newer compiler (macOS 27 AIR 2.9) |
+@@ -129,11 +129,11 @@
+ | `RayTracing` |  | devices without a capability the site computes (`missing`); every device (no Vulkan mechanism); every device (not implemented) | `ours` | 12: `crates/metal2vulkan/src/bind/acceleration.rs (instance_record, 2 sites)`, `crates/metal2vulkan/src/lower/raytracing/mod.rs (instance_count)` (+5) | `rare`: ray tracing (out of scope by ruling) |
+ | `Tensors` |  | every device (not implemented) | `ours` | 2: `crates/metal2vulkan-air/src/canon/matmul2d/synth.rs (refuse)`, `crates/metal2vulkan/src/lower/select.rs (route_air)` | `rare`: shader tensors |
+ | `RasterizationRateMap` |  | every device (not implemented) | `ours` | 1: `crates/metal2vulkan/src/lower/fragment/mod.rs (select)` | `rare`: rasterization rate maps |
+-| `GpuEncodedIndirectCommands` |  | devices short of a Vulkan feature the site names; devices without buffer device addresses (`addressed_needs`); every device (no Vulkan mechanism); every device (not implemented) | `ours` | 17: `crates/metal2vulkan/src/bind/replay.rs (preprocess)`, `crates/metal2vulkan/src/bind/replay.rs (replay_preprocess_module)` (+11) | `rare`: indirect command buffers encoded by a kernel |
++| `GpuEncodedIndirectCommands` |  | devices short of a Vulkan feature the site names; devices without buffer device addresses (`addressed_needs`); every device (no Vulkan mechanism); every device (not implemented) | `ours` | 16: `crates/metal2vulkan/src/bind/replay.rs (preprocess)`, `crates/metal2vulkan/src/bind/replay.rs (replay_preprocess_module)` (+10) | `rare`: indirect command buffers encoded by a kernel |
+ | `VulkanVersion` | The device's Vulkan version is below the 1.2 floor | devices without ApiVersion::V1_2 | `device` | 2: `crates/metal2vulkan/src/ash_interop/query.rs (query)`, `crates/metal2vulkan/src/device/derive.rs (with_deviations)` | `none`: a device below Vulkan 1.2 |
+ | `Constant` | A bitcode constant record outside the typed model (block address, inline asm, `select` and other constant expressions the IR has no form for) | - | `-` | via a helper: 3: `crates/metal2vulkan-air/src/bitcode/constants.rs (record, 2 sites)`, `crates/metal2vulkan/src/error/mod.rs (from)` | `none`: LLVM constant forms AIR does not emit |
+ | `Attribute` | An LLVM attribute kind that changes the calling ABI and that AIR does not use (`inalloca`, `preallocated`, `byref`, `nest`, the `swift*` kinds) | - | `-` | via a helper: 2: `crates/metal2vulkan-air/src/bitcode/attrs.rs (known)`, `crates/metal2vulkan/src/error/mod.rs (from)` | `none`: LLVM ABI attributes AIR does not use |
+-| `BitcodeRecord` | A bitcode record LLVM defines in `block` that the typed model does not cover and that has no more specific variant (legacy spellings predating... | - | `-` | via a helper: 7: `crates/metal2vulkan-air/src/bitcode/attrs.rs (decode_lists)`, `crates/metal2vulkan-air/src/bitcode/function.rs (symtab)` (+4) | `none`: bitcode records AIR does not emit |
++| `BitcodeRecord` | A bitcode record LLVM defines in `block` that the typed model does not cover and that has no more specific variant (legacy spellings predating... | - | `-` | via a helper: 11: `crates/metal2vulkan-air/src/bitcode/attrs.rs (decode_lists)`, `crates/metal2vulkan-air/src/bitcode/function.rs (metadata)` (+8) | `none`: bitcode records AIR does not emit |
+ | `SyncScope` | An atomic access or fence in a synchronization scope other than LLVM's built-in `singlethread` and system scopes | - | `-` | via a helper: 2: `crates/metal2vulkan-air/src/bitcode/function.rs (atomic)`, `crates/metal2vulkan/src/error/mod.rs (from)` | `none`: synchronization scopes AIR does not use |
+ | `SubgroupOperations` | Simdgroup operations of a class the stage's subgroups do not support (the stage is not in `subgroupSupportedStages`, or an operation class is... | devices without VkFeature::ShaderQuadControl; devices without VkFeature::ShaderSubgroupExtendedTypes; devices without VkProperty::SubgroupStage | `device` | 4: `crates/metal2vulkan-runtime/src/families/features.rs (simd)`, `crates/metal2vulkan/src/lower/simd/mod.rs (finish)` (+2) | `app`: simdgroup functions in a stage a device's subgroups do not support |
+ | `DirectCall` | A call to a defined function the inliner cannot take | every device (not implemented) | `ours` | 1: `crates/metal2vulkan-air/src/canon/mod.rs (post_check)` | `rare`: variadic or byval calls the inliner cannot take |
+@@ -194,7 +194,7 @@
+ | `HeapTextureMemory` | A heap texture whose image the heap's memory type does not take | every device (runtime piece not built) | `ours` | 3: `crates/metal2vulkan-runtime/src/texture/heap.rs (heap_plan)`, `crates/metal2vulkan-runtime/src/texture/heap.rs (memory_refusal)` (+1) | `app`: a heap texture the heap's memory type does not take |
+ | `FunctionTablePastMaxBufferLength` | A visible-function table of more entries than one buffer of the device's `max_buffer_length` holds words for, or than its size word holds | every device (runtime piece not built) | `ours` | 1: `crates/metal2vulkan-runtime/src/function_table.rs (past_limit)` | `none`: a function table past one buffer |
+ | `IndirectCommandBufferPastMaxBufferLength` | An indirect command buffer of more commands than one buffer of the device's `max_buffer_length` holds the records of | every device (runtime piece not built) | `ours` | 1: `crates/metal2vulkan-runtime/src/indirect_command_buffer.rs (new_indirect_command_buffer)` | `none`: an ICB past one buffer |
+-| `IndirectRenderCommands` | What indirect command buffers lack of their render commands | every device (runtime piece not built) | `ours` | 16: `crates/metal2vulkan-runtime/src/compute.rs (execute_indirect_range)`, `crates/metal2vulkan-runtime/src/compute.rs (execute_range)` (+9) | `rare`: indirect render commands' remaining pieces |
++| `IndirectRenderCommands` | What indirect command buffers lack of their render commands | every device (runtime piece not built) | `ours` | 18: `crates/metal2vulkan-runtime/src/compute.rs (execute_indirect_range)`, `crates/metal2vulkan-runtime/src/compute.rs (execute_range)` (+10) | `rare`: indirect render commands' remaining pieces |
+ | `IndirectImageblockSize` | An indirect compute command's imageblock side past 65535, which Metal keeps | every device (runtime piece not built) | `ours` | 1: `crates/metal2vulkan-runtime/src/indirect_command_buffer.rs (set_imageblock_size)` | `none`: an imageblock side past 65535 |
+ | `CommandReplay` | The device replay of indirect command buffers; and an executed compute command of a buffer that inherits the encoder's buffers whose kernel... | every device (runtime piece not built) | `ours` | 3: `crates/metal2vulkan-runtime/src/binding.rs (bind_into, 2 sites)`, `crates/metal2vulkan-runtime/src/indirect_execute.rs (tables)` | `rare`: the device replay of indirect command buffers |
+ | `RenderAttachments` | Render attachments and their binding forms | every device (runtime piece not built) | `ours` | 1: `crates/metal2vulkan-runtime/src/binding.rs (unexpected)` | `rare`: render attachment forms not built |
+@@ -291,9 +291,9 @@
+ | `WorkUnits` | Deterministic work units of one attempt | every device (a deterministic cap) | `ours` | 1: `crates/metal2vulkan-air/src/budget/mod.rs (tick)` | `rare`: very large shaders |
+ | `LedgerBytes` | Ledger bytes of one attempt | every device (a deterministic cap) | `ours` | 9: `crates/metal2vulkan-air/src/bitstream/mod.rs (count)`, `crates/metal2vulkan-air/src/budget/mod.rs (charge)` (+5) | `rare`: very large shaders |
+ | `TypeCount` | Types in the bitcode type table | every device (a deterministic cap) | `ours` | 2: `crates/metal2vulkan-air/src/bitcode/types.rs (decode)`, `crates/metal2vulkan-air/src/ir/types.rs (intern)` | `none`: a type table past the cap |
+-| `MetadataNodes` | Metadata nodes | every device (a deterministic cap) | `ours` | 3: `crates/metal2vulkan-air/src/bitcode/function.rs (metadata)`, `crates/metal2vulkan-air/src/bitcode/metadata.rs (push)` (+1) | `none`: metadata past the cap |
++| `MetadataNodes` | Metadata nodes | every device (a deterministic cap) | `ours` | 5: `crates/metal2vulkan-air/src/bitcode/function.rs (metadata)`, `crates/metal2vulkan-air/src/bitcode/metadata.rs (finish)` (+3) | `none`: metadata past the cap |
+ | `BitstreamNesting` | Bitstream block nesting | every device (a deterministic cap) | `ours` | 1: `crates/metal2vulkan-air/src/bitstream/mod.rs (enter_block)` | `none`: malformed nesting |
+-| `InstructionCount` | Instructions of the decoded module | every device (a deterministic cap) | `ours` | 8: `crates/metal2vulkan-air/src/bitcode/function.rs (call)`, `crates/metal2vulkan-air/src/bitcode/function.rs (constants)` (+4) | `rare`: very large modules |
++| `InstructionCount` | Instructions of the decoded module | every device (a deterministic cap) | `ours` | 9: `crates/metal2vulkan-air/src/bitcode/function.rs (call)`, `crates/metal2vulkan-air/src/bitcode/function.rs (constants)` (+4) | `rare`: very large modules |
+ | `LayoutNesting` | Nesting depth of `air.struct_type_info` layouts and the argument-buffer members inside them | every device (a deterministic cap) | `ours` | 3: `crates/metal2vulkan-air/src/abi/structs.rs (finish)`, `crates/metal2vulkan-air/src/abi/structs.rs (open)` (+1) | `none`: argument-buffer layouts nested past the cap |
+ | `ConstructNesting` | Nesting depth of structured constructs the structurizer emits (P8 recurses once per level) | every device (a deterministic cap) | `ours` | 2: `crates/metal2vulkan/src/structurize/emit.rs (check_tree)`, `crates/metal2vulkan/src/structurize/emit/predicate.rs (facts)` | `none`: control flow nested past the cap |
+ | `PrivateArenaBytes` | Bytes of a function's private arena, whose pointers are `u32` byte offsets | every device (a deterministic cap) | `ours` | 3: `crates/metal2vulkan/src/lower/access/local.rs (use_arena)`, `crates/metal2vulkan/src/memory/plan.rs (place_allocas, 2 sites)` | `none`: a private arena past 4 GiB |
+@@ -372,7 +372,7 @@
+ | `RequiredThreads` | A pipeline's `requiredThreadsPerThreadgroup` that Metal refuses at creation, or a dispatch whose threadgroup size is not it | every device (a public call's own check of its arguments) | `delegated`: RequiredThreadsProblem, section 9 | 1: `crates/metal2vulkan-runtime/src/pipeline/additions.rs (check_kernel)` | `-` |
+ | `BinaryFunctions` | A pipeline's binary functions that Metal refuses | every device (a public call's own check of its arguments) | `delegated`: BinaryFunctionProblem, section 9 | 4: `crates/metal2vulkan-runtime/src/pipeline/additions.rs (added, 2 sites)`, `crates/metal2vulkan-runtime/src/pipeline/additions.rs (new_compute_pipeline_state_with_additional_binary_functions)` (+1) | `-` |
+ | `DynamicLibraryFunction` | A function made by name from a dynamic library (`newFunctionWithName:` and its forms) | every device (a public call's own check of its arguments) | `metal-measured`: an M3 Max and an M4, plain and under API validation: Metal asserts "type is not a valid MTLFunctionType" | 1: `crates/metal2vulkan-runtime/src/library.rs (function)` | `-` |
+-| `Rebind` | `rebind_bytes_no_copy` of a buffer or heap the runtime cannot rebind as asked (a runtime extension; `rebind.rs`) | every device (a public call's own check of its arguments) | `ours`: a runtime extension: Metal rebinds no bytes under a buffer | 5: `crates/metal2vulkan-runtime/src/buffer_descriptor.rs (rebind_host_pages)`, `crates/metal2vulkan-runtime/src/detach.rs (detach_backing, 2 sites)` (+1) | `-` |
++| `Rebind` | `rebind_bytes_no_copy` of a buffer or heap the runtime cannot rebind as asked (a runtime extension; `rebind.rs`) | every device (a public call's own check of its arguments) | `ours`: a runtime extension: Metal rebinds no bytes under a buffer | 7: `crates/metal2vulkan-runtime/src/buffer_descriptor.rs (rebind_host_pages)`, `crates/metal2vulkan-runtime/src/detach.rs (detach_backing, 2 sites)` (+1) | `-` |
+ | `IndirectCommandsDirectArgument` | `new_render_pipeline_state`, `new_mesh_render_pipeline_state` or `new_compute_pipeline_state` of a descriptor with `supportIndirectCommandBuffers`... | every device (a public call's own check of its arguments) | `metal-measured`: an M3 Max under macOS 26.7 and an M4 under 27.0.1: plain Metal answers nil with an NSError | 1: `crates/metal2vulkan-runtime/src/pipeline/indirect_arguments.rs (refusal)` | `-` |
+ | `UnrasterizedVertexReturn` | `new_render_pipeline_state` of a descriptor with rasterization disabled whose vertex function's return type is not `void` | every device (a public call's own check of its arguments) | `metal-measured`: an M4, macOS 27.0.1: plain Metal answers nil with an NSError | 1: `crates/metal2vulkan-runtime/src/pipeline/unrasterized.rs (check)` | `-` |
+ | `IndirectCommandsDirectArgumentUnproven` | `new_render_pipeline_state` (a render or mesh state) of a descriptor with `supportIndirectCommandBuffers` whose function of `stage`, the first in... | every device (a public call's own check of its arguments) | `unknown`: Metal's answer for a use only this rule keeps is unmeasured, so the state is refused as unproven | 1: `crates/metal2vulkan-runtime/src/pipeline/indirect_arguments.rs (check_render)` | `-` |
+@@ -551,6 +551,7 @@
+ | `BinaryFunctionProblem::CompiledStage` | Functions added to a stage the compile layer already compiled (`StageSource::Compiled`), whose linked functions are fixed | every device (a public call's own check of its arguments) | `ours`: this crate's already-compiled stage: Metal's descriptor takes a function, so it has no such call | 1: `crates/metal2vulkan-runtime/src/pipeline/additions.rs (added)` | `-` |
+ | `RebindProblem::NotHostMemory` | The buffer is not a no-copy buffer of its own (a buffer of the runtime's memory, one over the caller's `VkBuffer`, or a heap's buffer, whose heap... | every device (a public call's own check of its arguments) | `ours`: from `Problem::Rebind` | 4: `crates/metal2vulkan-runtime/src/detach.rs (detach_backing, 2 sites)`, `crates/metal2vulkan-runtime/src/rebind.rs (rebind_bytes_no_copy, 2 sites)` | `-` |
+ | `RebindProblem::EncodedUses` | A command buffer that is not yet committed has encoded a use of the buffer or heap, or of a resource placed in it, or has an encoder open that... | every device (a public call's own check of its arguments) | `ours`: from `Problem::Rebind` | 1: `crates/metal2vulkan-runtime/src/buffer_descriptor.rs (rebind_host_pages)` | `-` |
++| `RebindProblem::Refused` | The device refuses every rebind (`Device::refuse_rebinds`) | every device (a public call's own check of its arguments) | `ours`: from `Problem::Rebind` | 2: `crates/metal2vulkan-runtime/src/rebind.rs (rebind_bytes_no_copy, 2 sites)` | `-` |
+ 
+ ## Appendix: every site
+ 
+@@ -560,7 +561,7 @@
+ - `feature::Stage`: `crates/metal2vulkan-air/src/abi/check.rs (unsupported_stage)`; `crates/metal2vulkan/src/error/mod.rs (from)`
+ - `feature::AddressSpace`: `crates/metal2vulkan-air/src/ir/types.rs (from_raw)`; `crates/metal2vulkan/src/memory/plan.rs (reprs)`
+ - `feature::ModuleRecord`: `crates/metal2vulkan-air/src/bitcode/module.rs (function)`; `crates/metal2vulkan-air/src/bitcode/module.rs (global)`; `crates/metal2vulkan-air/src/bitcode/module.rs (record)`; `crates/metal2vulkan/src/error/mod.rs (from)`
+-- `feature::Instruction`: `crates/metal2vulkan-air/src/bitcode/function.rs (call, 2 sites)`; `crates/metal2vulkan-air/src/bitcode/function.rs (record, 8 sites)`; `crates/metal2vulkan/src/error/mod.rs (from)`
++- `feature::Instruction`: `crates/metal2vulkan-air/src/bitcode/function.rs (call, 3 sites)`; `crates/metal2vulkan-air/src/bitcode/function.rs (legacy_pointee)`; `crates/metal2vulkan-air/src/bitcode/function.rs (record, 9 sites)`; `crates/metal2vulkan/src/error/mod.rs (from)`
+ - `feature::Type`: `crates/metal2vulkan-air/src/bitcode/types.rs (decode, 3 sites)`; `crates/metal2vulkan/src/error/mod.rs (from)`
+ - `feature::CallingConvention`: `crates/metal2vulkan-air/src/bitcode/function.rs (call)`; `crates/metal2vulkan-air/src/bitcode/module.rs (function)`; `crates/metal2vulkan/src/error/mod.rs (from)`
+ - `feature::UnknownIntrinsic`: `crates/metal2vulkan-air/src/error.rs (from)`; `crates/metal2vulkan/src/lower/select.rs (route)`
+@@ -630,11 +631,11 @@
+ - `feature::RayTracing`: `crates/metal2vulkan/src/bind/acceleration.rs (instance_record, 2 sites)`; `crates/metal2vulkan/src/lower/raytracing/mod.rs (instance_count)`; `crates/metal2vulkan/src/lower/raytracing/mod.rs (intersect, 5 sites)`; `crates/metal2vulkan/src/lower/raytracing/mod.rs (primitive_data_read)`; `crates/metal2vulkan/src/lower/raytracing/mod.rs (select_param)`; `crates/metal2vulkan/src/lower/raytracing/mod.rs (slot_of)`; `crates/metal2vulkan/src/lower/select.rs (route_air)`
+ - `feature::Tensors`: `crates/metal2vulkan-air/src/canon/matmul2d/synth.rs (refuse)`; `crates/metal2vulkan/src/lower/select.rs (route_air)`
+ - `feature::RasterizationRateMap`: `crates/metal2vulkan/src/lower/fragment/mod.rs (select)`
+-- `feature::GpuEncodedIndirectCommands`: `crates/metal2vulkan/src/bind/replay.rs (preprocess)`; `crates/metal2vulkan/src/bind/replay.rs (replay_preprocess_module)`; `crates/metal2vulkan/src/bind/replay/draws.rs (draw_replay_module)`; `crates/metal2vulkan/src/bind/replay/draws.rs (draw_replay_preprocess)`; `crates/metal2vulkan/src/bind/replay/flat.rs (flat_dispatch_module)`; `crates/metal2vulkan/src/bind/replay/merged.rs (draw_merge_module)`; `crates/metal2vulkan/src/lower/access/encode.rs (needs, 2 sites)`; `crates/metal2vulkan/src/lower/access/encode.rs (select_command)`; `crates/metal2vulkan/src/lower/access/mod.rs (plan_replay, 3 sites)`; `crates/metal2vulkan/src/lower/stage_io/plan.rs (finish_merged)`; `crates/metal2vulkan/src/lower/stage_io/plan.rs (merged)`; `crates/metal2vulkan/src/lower/stage_io/plan.rs (param)`; `crates/metal2vulkan/src/pipeline/compile.rs (plan_one, 2 sites)`
++- `feature::GpuEncodedIndirectCommands`: `crates/metal2vulkan/src/bind/replay.rs (preprocess)`; `crates/metal2vulkan/src/bind/replay.rs (replay_preprocess_module)`; `crates/metal2vulkan/src/bind/replay/draws.rs (draw_replay_module)`; `crates/metal2vulkan/src/bind/replay/draws.rs (draw_replay_preprocess)`; `crates/metal2vulkan/src/bind/replay/flat.rs (flat_dispatch_module)`; `crates/metal2vulkan/src/bind/replay/merged.rs (draw_merge_module)`; `crates/metal2vulkan/src/lower/access/encode.rs (needs, 2 sites)`; `crates/metal2vulkan/src/lower/access/encode.rs (select_command)`; `crates/metal2vulkan/src/lower/access/mod.rs (plan_replay, 3 sites)`; `crates/metal2vulkan/src/lower/stage_io/plan.rs (merged)`; `crates/metal2vulkan/src/lower/stage_io/plan.rs (param)`; `crates/metal2vulkan/src/pipeline/compile.rs (plan_one, 2 sites)`
+ - `feature::VulkanVersion`: `crates/metal2vulkan/src/ash_interop/query.rs (query)`; `crates/metal2vulkan/src/device/derive.rs (with_deviations)`
+ - `feature::Constant`: `crates/metal2vulkan-air/src/bitcode/constants.rs (record, 2 sites)`; `crates/metal2vulkan/src/error/mod.rs (from)`
+ - `feature::Attribute`: `crates/metal2vulkan-air/src/bitcode/attrs.rs (known)`; `crates/metal2vulkan/src/error/mod.rs (from)`
+-- `feature::BitcodeRecord`: `crates/metal2vulkan-air/src/bitcode/attrs.rs (decode_lists)`; `crates/metal2vulkan-air/src/bitcode/function.rs (symtab)`; `crates/metal2vulkan-air/src/bitcode/metadata.rs (decode, 2 sites)`; `crates/metal2vulkan-air/src/bitcode/module.rs (check_bodies)`; `crates/metal2vulkan-air/src/bitcode/module.rs (symtab)`; `crates/metal2vulkan/src/error/mod.rs (from)`
++- `feature::BitcodeRecord`: `crates/metal2vulkan-air/src/bitcode/attrs.rs (decode_lists)`; `crates/metal2vulkan-air/src/bitcode/function.rs (metadata)`; `crates/metal2vulkan-air/src/bitcode/function.rs (symtab)`; `crates/metal2vulkan-air/src/bitcode/metadata.rs (decode, 2 sites)`; `crates/metal2vulkan-air/src/bitcode/metadata.rs (legacy_node)`; `crates/metal2vulkan-air/src/bitcode/module.rs (check_bodies)`; `crates/metal2vulkan-air/src/bitcode/module.rs (function_block)`; `crates/metal2vulkan-air/src/bitcode/module.rs (sub_block)`; `crates/metal2vulkan-air/src/bitcode/module.rs (symtab)`; `crates/metal2vulkan/src/error/mod.rs (from)`
+ - `feature::SyncScope`: `crates/metal2vulkan-air/src/bitcode/function.rs (atomic)`; `crates/metal2vulkan/src/error/mod.rs (from)`
+ - `feature::SubgroupOperations`: `crates/metal2vulkan-runtime/src/families/features.rs (simd)`; `crates/metal2vulkan/src/lower/simd/mod.rs (finish)`; `crates/metal2vulkan/src/lower/simd/mod.rs (full_quads)`; `crates/metal2vulkan/src/lower/simd/mod.rs (select_group)`
+ - `feature::DirectCall`: `crates/metal2vulkan-air/src/canon/mod.rs (post_check)`
+@@ -690,7 +691,7 @@
+ - `gap::HeapTextureMemory`: `crates/metal2vulkan-runtime/src/texture/heap.rs (heap_plan)`; `crates/metal2vulkan-runtime/src/texture/heap.rs (memory_refusal)`; `crates/metal2vulkan-runtime/src/texture/heap.rs (memory_shadow)`
+ - `gap::FunctionTablePastMaxBufferLength`: `crates/metal2vulkan-runtime/src/function_table.rs (past_limit)`
+ - `gap::IndirectCommandBufferPastMaxBufferLength`: `crates/metal2vulkan-runtime/src/indirect_command_buffer.rs (new_indirect_command_buffer)`
+-- `gap::IndirectRenderCommands`: `crates/metal2vulkan-runtime/src/compute.rs (execute_indirect_range)`; `crates/metal2vulkan-runtime/src/compute.rs (execute_range)`; `crates/metal2vulkan-runtime/src/depth_stencil.rs (gpu_resource_id)`; `crates/metal2vulkan-runtime/src/indirect_command_buffer.rs (new_indirect_command_buffer)`; `crates/metal2vulkan-runtime/src/indirect_command_buffer.rs (render_state)`; `crates/metal2vulkan-runtime/src/pipeline/mod.rs (compile_error)`; `crates/metal2vulkan-runtime/src/render.rs (draw_resident, 5 sites)`; `crates/metal2vulkan-runtime/src/render/executions.rs (back_memoryless)`; `crates/metal2vulkan-runtime/src/render/executions.rs (execute_indirect_range, 2 sites)`; `crates/metal2vulkan-runtime/src/render/executions.rs (execute_range)`; `crates/metal2vulkan-runtime/src/render/executions.rs (record_forms)`
++- `gap::IndirectRenderCommands`: `crates/metal2vulkan-runtime/src/compute.rs (execute_indirect_range)`; `crates/metal2vulkan-runtime/src/compute.rs (execute_range)`; `crates/metal2vulkan-runtime/src/depth_stencil.rs (gpu_resource_id)`; `crates/metal2vulkan-runtime/src/indirect_command_buffer.rs (new_indirect_command_buffer)`; `crates/metal2vulkan-runtime/src/indirect_command_buffer.rs (render_state)`; `crates/metal2vulkan-runtime/src/pipeline/mod.rs (compile_error)`; `crates/metal2vulkan-runtime/src/render.rs (draw_resident, 5 sites)`; `crates/metal2vulkan-runtime/src/render/executions.rs (back_memoryless)`; `crates/metal2vulkan-runtime/src/render/executions.rs (execute_indirect_range, 2 sites)`; `crates/metal2vulkan-runtime/src/render/executions.rs (execute_range)`; `crates/metal2vulkan-runtime/src/render/executions.rs (record_forms, 2 sites)`; `crates/metal2vulkan-runtime/src/render/executions.rs (record_on_gpu)`
+ - `gap::IndirectImageblockSize`: `crates/metal2vulkan-runtime/src/indirect_command_buffer.rs (set_imageblock_size)`
+ - `gap::CommandReplay`: `crates/metal2vulkan-runtime/src/binding.rs (bind_into, 2 sites)`; `crates/metal2vulkan-runtime/src/indirect_execute.rs (tables)`
+ - `gap::RenderAttachments`: `crates/metal2vulkan-runtime/src/binding.rs (unexpected)`
+@@ -772,9 +773,9 @@
+ - `limit::WorkUnits`: `crates/metal2vulkan-air/src/budget/mod.rs (tick)`
+ - `limit::LedgerBytes`: `crates/metal2vulkan-air/src/bitstream/mod.rs (count)`; `crates/metal2vulkan-air/src/budget/mod.rs (charge)`; `crates/metal2vulkan-air/src/budget/mod.rs (grow, 2 sites)`; `crates/metal2vulkan-air/src/budget/mod.rs (reserve)`; `crates/metal2vulkan-air/src/budget/mod.rs (reserve_exact, 2 sites)`; `crates/metal2vulkan-air/src/graph/mod.rs (grow)`; `crates/metal2vulkan/src/spirv/verify/mod.rs (with_capacity)`
+ - `limit::TypeCount`: `crates/metal2vulkan-air/src/bitcode/types.rs (decode)`; `crates/metal2vulkan-air/src/ir/types.rs (intern)`
+-- `limit::MetadataNodes`: `crates/metal2vulkan-air/src/bitcode/function.rs (metadata)`; `crates/metal2vulkan-air/src/bitcode/metadata.rs (push)`; `crates/metal2vulkan-air/src/bitcode/metadata.rs (strings)`
++- `limit::MetadataNodes`: `crates/metal2vulkan-air/src/bitcode/function.rs (metadata)`; `crates/metal2vulkan-air/src/bitcode/metadata.rs (finish)`; `crates/metal2vulkan-air/src/bitcode/metadata.rs (legacy_node)`; `crates/metal2vulkan-air/src/bitcode/metadata.rs (push)`; `crates/metal2vulkan-air/src/bitcode/metadata.rs (strings)`
+ - `limit::BitstreamNesting`: `crates/metal2vulkan-air/src/bitstream/mod.rs (enter_block)`
+-- `limit::InstructionCount`: `crates/metal2vulkan-air/src/bitcode/function.rs (call)`; `crates/metal2vulkan-air/src/bitcode/function.rs (constants)`; `crates/metal2vulkan-air/src/bitcode/function.rs (count_record, 2 sites)`; `crates/metal2vulkan-air/src/bitcode/function.rs (decode)`; `crates/metal2vulkan-air/src/bitcode/function.rs (forward)`; `crates/metal2vulkan-air/src/bitcode/function.rs (push, 2 sites)`
++- `limit::InstructionCount`: `crates/metal2vulkan-air/src/bitcode/function.rs (call)`; `crates/metal2vulkan-air/src/bitcode/function.rs (constants)`; `crates/metal2vulkan-air/src/bitcode/function.rs (count_record, 2 sites)`; `crates/metal2vulkan-air/src/bitcode/function.rs (decode, 2 sites)`; `crates/metal2vulkan-air/src/bitcode/function.rs (forward)`; `crates/metal2vulkan-air/src/bitcode/function.rs (push, 2 sites)`
+ - `limit::LayoutNesting`: `crates/metal2vulkan-air/src/abi/structs.rs (finish)`; `crates/metal2vulkan-air/src/abi/structs.rs (open)`; `crates/metal2vulkan/src/bind/argument_buffer.rs (layout)`
+ - `limit::ConstructNesting`: `crates/metal2vulkan/src/structurize/emit.rs (check_tree)`; `crates/metal2vulkan/src/structurize/emit/predicate.rs (facts)`
+ - `limit::PrivateArenaBytes`: `crates/metal2vulkan/src/lower/access/local.rs (use_arena)`; `crates/metal2vulkan/src/memory/plan.rs (place_allocas, 2 sites)`
+@@ -838,7 +839,7 @@
+ - `invalid::RequiredThreads`: `crates/metal2vulkan-runtime/src/pipeline/additions.rs (check_kernel)`
+ - `invalid::BinaryFunctions`: `crates/metal2vulkan-runtime/src/pipeline/additions.rs (added, 2 sites)`; `crates/metal2vulkan-runtime/src/pipeline/additions.rs (new_compute_pipeline_state_with_additional_binary_functions)`; `crates/metal2vulkan-runtime/src/pipeline/additions.rs (not_precompiled)`
+ - `invalid::DynamicLibraryFunction`: `crates/metal2vulkan-runtime/src/library.rs (function)`
+-- `invalid::Rebind`: `crates/metal2vulkan-runtime/src/buffer_descriptor.rs (rebind_host_pages)`; `crates/metal2vulkan-runtime/src/detach.rs (detach_backing, 2 sites)`; `crates/metal2vulkan-runtime/src/rebind.rs (rebind_bytes_no_copy, 2 sites)`
++- `invalid::Rebind`: `crates/metal2vulkan-runtime/src/buffer_descriptor.rs (rebind_host_pages)`; `crates/metal2vulkan-runtime/src/detach.rs (detach_backing, 2 sites)`; `crates/metal2vulkan-runtime/src/rebind.rs (rebind_bytes_no_copy, 4 sites)`
+ - `invalid::IndirectCommandsDirectArgument`: `crates/metal2vulkan-runtime/src/pipeline/indirect_arguments.rs (refusal)`
+ - `invalid::UnrasterizedVertexReturn`: `crates/metal2vulkan-runtime/src/pipeline/unrasterized.rs (check)`
+ - `invalid::IndirectCommandsDirectArgumentUnproven`: `crates/metal2vulkan-runtime/src/pipeline/indirect_arguments.rs (check_render)`
+@@ -997,4 +998,5 @@
+ - `subproblem::BinaryFunctionProblem::CompiledStage`: `crates/metal2vulkan-runtime/src/pipeline/additions.rs (added)`
+ - `subproblem::RebindProblem::NotHostMemory`: `crates/metal2vulkan-runtime/src/detach.rs (detach_backing, 2 sites)`; `crates/metal2vulkan-runtime/src/rebind.rs (rebind_bytes_no_copy, 2 sites)`
+ - `subproblem::RebindProblem::EncodedUses`: `crates/metal2vulkan-runtime/src/buffer_descriptor.rs (rebind_host_pages)`
+-
++- `subproblem::RebindProblem::Refused`: `crates/metal2vulkan-runtime/src/rebind.rs (rebind_bytes_no_copy, 2 sites)`
++

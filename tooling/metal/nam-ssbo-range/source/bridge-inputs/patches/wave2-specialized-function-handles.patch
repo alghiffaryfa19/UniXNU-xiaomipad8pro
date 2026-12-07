@@ -1,0 +1,29 @@
+--- a/crates/metal2vulkan/src/pipeline/table.rs
++++ b/crates/metal2vulkan/src/pipeline/table.rs
+@@ -94,7 +94,8 @@
+         let at = keys.iter().position(|k| {
+             callable(k.list)
+                 && k.air_hash == info.air_hash
+-                && k.name == info.name
++                && k.name == f.specialized_name.as_deref().unwrap_or(info.name)
++                && k.symbol == info.name
+                 && *k.constants == f.constants
+         })?;
+         handles(&keys).get(at).copied().flatten()
+--- a/crates/metal2vulkan-runtime/src/pipeline/additions.rs
++++ b/crates/metal2vulkan-runtime/src/pipeline/additions.rs
+@@ -294,8 +294,12 @@
+             return Err(not_precompiled(call, &linked));
+         }
+         let same = |f: &LinkedFunction| {
+-            f.function.info().name == linked.function.info().name
+-                && f.function.info().air_hash == linked.function.info().air_hash
++            let existing = f.function.info();
++            let added = linked.function.info();
++            existing.name == added.name
++                && f.specialized_name.as_deref().unwrap_or(existing.name)
++                    == linked.specialized_name.as_deref().unwrap_or(added.name)
++                && existing.air_hash == added.air_hash
+                 && f.constants == linked.constants
+         };
+         let held = descriptor.linked.functions.iter().any(same)

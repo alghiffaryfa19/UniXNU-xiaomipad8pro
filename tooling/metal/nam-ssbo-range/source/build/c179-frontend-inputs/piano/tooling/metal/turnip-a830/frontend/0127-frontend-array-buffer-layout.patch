@@ -1,0 +1,26 @@
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -8932,14 +8932,21 @@
+  }
+ }
+ 
+-extern "C" NmbDevice *nmb_device_open_with_legacy_cache(const char *,const char *,const char *);
++extern "C" NmbDevice *nmb_device_open_with_legacy_cache(const char *,const char *,const char *,bool);
++static bool arrayBufferElementLayout() {
++ const char *value=getenv("NAM_ARRAY_BUFFER_ELEMENT_LAYOUT");
++ if(value)return strcmp(value,"0")!=0;
++ NSUserDefaults *defaults=[NSUserDefaults standardUserDefaults];
++ NSString *key=@"NAM_ARRAY_BUFFER_ELEMENT_LAYOUT";
++ return ![defaults objectForKey:key] || [defaults boolForKey:key];
++}
+ __attribute__((visibility("hidden")))
+ id nativeBridgeOpenWithLegacyCache(const char *loader,const char *cache,const char *legacy,
+                                   uint64_t registryID,void (*missing)(const char *,const char *)) {
+  if(gDeviceObject)return gDeviceObject;
+  gMissing=missing;gInFlight=[NSMutableSet set];
+  nmb_set_panic_note([](const char *what){NBLOG(@"native-metal: %s",what);});
+- gDevice=nmb_device_open_with_legacy_cache(loader,cache,legacy);
++ gDevice=nmb_device_open_with_legacy_cache(loader,cache,legacy,arrayBufferElementLayout());
+  if(loader)gLoaderPath=loader;
+  if(!gDevice){NBLOG(@"native-metal: device refused: %s",nmb_last_error());return nil;}
+  watchImportPressure();watchIdleMemory();

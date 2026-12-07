@@ -1,0 +1,1101 @@
+diff --git a/crates/metal2vulkan-air/src/bitcode/codes.rs b/crates/metal2vulkan-air/src/bitcode/codes.rs
+index de88d0b1a3b6cab6264faddca1a6882334d4066c..da9e65d380ffccf2285a3606634c04a6b2eece35 100644
+--- a/crates/metal2vulkan-air/src/bitcode/codes.rs
++++ b/crates/metal2vulkan-air/src/bitcode/codes.rs
+@@ -91,14 +91,15 @@ pub(crate) const CST_CE_INBOUNDS_GEP: u32 = 20;
+ pub(crate) const CST_DATA: u32 = 22;
+ pub(crate) const CST_CE_GEP_WITH_INRANGE_INDEX_OLD: u32 = 24;
+ pub(crate) const CST_POISON: u32 = 26;
++pub(crate) const CST_INLINEASM: u32 = 30;
+ pub(crate) const CST_CE_GEP: u32 = 32;
+ /// Constant codes LLVM defines that the typed model refuses: CE_SELECT, CE_EXTRACTELT,
+ /// CE_INSERTELT, CE_SHUFFLEVEC, CE_CMP, INLINEASM_OLD, CE_SHUFVEC_EX, BLOCKADDRESS,
+-/// INLINEASM_OLD2, CE_UNOP, DSO_LOCAL_EQUIVALENT, INLINEASM_OLD3, NO_CFI_VALUE, INLINEASM,
++/// INLINEASM_OLD2, CE_UNOP, DSO_LOCAL_EQUIVALENT, INLINEASM_OLD3, NO_CFI_VALUE,
+ /// CE_GEP_WITH_INRANGE, PTRAUTH, PTRAUTH2, BYTE and WIDE_BYTE (LLVM 23: constants of the
+ /// refused byte type).
+ pub(crate) const CST_UNSUPPORTED: &[u32] = &[
+-    13, 14, 15, 16, 17, 18, 19, 21, 23, 25, 27, 28, 29, 30, 31, 33, 34, 35, 36,
++    13, 14, 15, 16, 17, 18, 19, 21, 23, 25, 27, 28, 29, 31, 33, 34, 35, 36,
+ ];
+ 
+ // ---- METADATA ----
+diff --git a/crates/metal2vulkan-air/src/bitcode/constants.rs b/crates/metal2vulkan-air/src/bitcode/constants.rs
+index a1bfdc310c06bdb8c936c7d6b0f5a0f4f0300ee5..e82672a5c7959bab06b288a3e3b51f2bdc597916 100644
+--- a/crates/metal2vulkan-air/src/bitcode/constants.rs
++++ b/crates/metal2vulkan-air/src/bitcode/constants.rs
+@@ -12,14 +12,14 @@
+ //! decoder serves the module-level block and a function's local block.
+ 
+ use super::codes::*;
+-use super::stream::{signed_vbr, Stream};
++use super::stream::{chars, signed_vbr, Stream};
+ use super::types::{grow, BitcodeTypes};
+ use crate::budget::Meter;
+ use crate::error::{BitcodeError, InputError, InputErrorKind, Location};
+ use crate::error::{Error, Feature};
+ use crate::ir::{
+-    BinOp, CastOp, Const, ConstExpr, ConstId, ConstTable, Constant, IntFlags, Type, TypeId,
+-    TypeTable,
++    BinOp, CastOp, Const, ConstExpr, ConstId, ConstTable, Constant, InlineAsm, IntFlags, Type,
++    TypeId, TypeTable,
+ };
+ 
+ /// One decoded constant: its id and the bitcode type index it was declared with.
+@@ -96,7 +96,7 @@ pub(crate) fn decode(
+     let mut cur: Option<(u32, TypeId)> = None;
+     let bc_types = cx.bc_types;
+     let types = cx.types;
+-    s.records(m, B, |s, code, _, m| {
++    s.records(m, B, |s, code, blob, m| {
+         if code == CST_SETTYPE {
+             let idx = s.op32(B, code, 0)?;
+             let ty = bc_types
+@@ -106,7 +106,14 @@ pub(crate) fn decode(
+             return Ok(());
+         }
+         let (bc, ty) = cur.ok_or_else(|| s.malformed(B, code))?;
+-        let entry = record(s, cx.consts, bc_types, types, code, ty, m)?;
++        let entry = match code {
++            CST_INLINEASM if !inline_asm_enabled() => {
++                return Err(s.unsupported(Feature::Constant { code }));
++            }
++            CST_INLINEASM if blob.is_some() => return Err(s.malformed(B, code)),
++            CST_INLINEASM => inline_asm(s, bc_types, types, ty, m)?,
++            _ => record(s, cx.consts, bc_types, types, code, ty, m)?,
++        };
+         grow(m, &mut raw)?;
+         raw.push((entry, bc));
+         Ok(())
+@@ -124,7 +131,7 @@ pub(crate) fn decode(
+     Ok(out)
+ }
+ 
+-/// Decode one constant record of type `ty` (not `SETTYPE`).
++/// Decode any non-assembly constant record of type `ty`.
+ fn record(
+     s: &Stream<'_>,
+     consts: &mut ConstTable,
+@@ -270,6 +277,78 @@ fn record(
+     }
+ }
+ 
++/// The bridge can disable record 30 before its first device open. The unit-test harness
++/// exercises the same reader branch in separate processes.
++pub(super) fn inline_asm_enabled() -> bool {
++    *super::AIR_INLINE_ASM.get_or_init(|| {
++        #[cfg(test)]
++        if std::env::var_os("NAM_AIR_INLINE_ASM").is_some_and(|v| v == "0") {
++            return false;
++        }
++        true
++    })
++}
++
++/// LLVM record 30 stores `[fnty, flags, asmlen, asm..., conslen, cons...]`.
++/// Each byte is an operand. The four defined flag bits are sideeffect, alignstack,
++/// inteldialect and unwind, in that order.
++fn inline_asm(
++    s: &Stream<'_>,
++    bc_types: &BitcodeTypes,
++    types: &TypeTable,
++    ty: TypeId,
++    m: &mut Meter,
++) -> Result<Raw, Error> {
++    let bad = || s.malformed(CONSTANTS_BLOCK, CST_INLINEASM);
++    let (&fn_bc, rest) = s.ops().split_first().ok_or_else(bad)?;
++    let fn_ty = bc_types.ty(fn_bc).ok_or_else(bad)?;
++    if !matches!(types.get(fn_ty), Some(Type::Function { .. }))
++        || !matches!(types.get(ty), Some(Type::Ptr { .. }))
++    {
++        return Err(bad());
++    }
++    let (&flags, rest) = rest.split_first().ok_or_else(bad)?;
++    if flags & !0b1111 != 0 {
++        return Err(bad());
++    }
++    let (template, rest) = asm_bytes(rest, &bad, m)?;
++    let (constraints, rest) = asm_bytes(rest, &bad, m)?;
++    if !rest.is_empty() {
++        return Err(bad());
++    }
++    let asm = InlineAsm {
++        fn_ty,
++        template,
++        constraints,
++        side_effects: flags & 1 != 0,
++        align_stack: flags & 2 != 0,
++        intel_dialect: flags & 4 != 0,
++        can_throw: flags & 8 != 0,
++    };
++    m.charge(std::mem::size_of::<InlineAsm>())?;
++    Ok(Raw::Ready(Constant {
++        ty,
++        value: Const::InlineAsm(Box::new(asm)),
++    }))
++}
++
++/// A length-prefixed string of one byte per operand at the front of `ops`, and the operands after
++/// it; `bad()` when the length runs past the record or a byte is above 255.
++fn asm_bytes<'o>(
++    ops: &'o [u64],
++    bad: &dyn Fn() -> Error,
++    m: &mut Meter,
++) -> Result<(Box<[u8]>, &'o [u64]), Error> {
++    let (&len, rest) = ops.split_first().ok_or_else(bad)?;
++    let len = usize::try_from(len)
++        .ok()
++        .filter(|&n| n <= rest.len())
++        .ok_or_else(bad)?;
++    let (text, rest) = rest.split_at(len);
++    let bytes = chars(text, m)?.ok_or_else(bad)?;
++    Ok((bytes.into_boxed_slice(), rest))
++}
++
+ /// The scalar constant `value` of type `ty`, or, for a vector `ty`, the aggregate holding
+ /// `value` in every lane (the vector `INTEGER`/`FLOAT` splat spelling).
+ fn splat(
+diff --git a/crates/metal2vulkan-air/src/bitcode/function.rs b/crates/metal2vulkan-air/src/bitcode/function.rs
+index 7601842962f16decbd8c1b2b1a5370db8047c509..0ba96525b0880c47ca59a9a7ca18d2adb2f60468 100644
+--- a/crates/metal2vulkan-air/src/bitcode/function.rs
++++ b/crates/metal2vulkan-air/src/bitcode/function.rs
+@@ -42,7 +42,10 @@
+ //! body calls it, so the report says which spelling of the operation was read and where. Calls to the markers `llvm.lifetime.*`, `llvm.assume`, and
+ //! `llvm.experimental.noalias.scope.decl` are dropped: their operands are read and checked (the
+ //! last one's `metadata` operand must name metadata), they take a record number, which
+-//! attachments refer to, but no instruction. Metadata operands of any other call are refused.
++//! attachments refer to, but no instruction. So is a call of the one inline assembly MSL accepts,
++//! `asm sideeffect "", ""` of type `void ()`, which assembles to nothing (`executes_nothing`); a
++//! call of any other inline assembly stays an indirect call through its constant. Metadata
++//! operands of any other call are refused.
+ //!
+ //! # Metadata
+ //!
+@@ -1495,8 +1498,14 @@ impl FnDecoder {
+             _ => return Err(bad()),
+         };
+         let (callee, _) = self.pair(s, cx, r, m)?;
++        let asm = cx.consts.inline_asm(callee);
++        if asm.is_some_and(|asm| asm.fn_ty != fn_ty) {
++            return Err(bad());
++        }
+         let target = self.callee(cx, callee, fn_ty);
+-        let dropped = matches!(target, Target::Intrinsic(_, DeclClass::Drop(_)));
++        let dropped = matches!(target, Target::Intrinsic(_, DeclClass::Drop(_)))
++            || (tail != TailKind::MustTail
++                && asm.is_some_and(|asm| executes_nothing(asm, cx.types)));
+         let mut args = Vec::new();
+         m.reserve(&mut args, params.len())?;
+         for &p in params.iter() {
+@@ -1748,6 +1757,20 @@ enum Target {
+     Intrinsic(FuncId, DeclClass),
+ }
+ 
++/// Apple's empty asm assembles to no instruction and names no operands, results or
++/// clobbers. Its side-effect flag prevents the source optimizer from moving accesses
++/// across it. A race-free shader cannot observe its removal after that optimization.
++fn executes_nothing(asm: &crate::ir::InlineAsm, types: &TypeTable) -> bool {
++    matches!(types.get(asm.fn_ty), Some(Type::Function { ret, params, vararg: false })
++        if params.is_empty() && matches!(types.get(*ret), Some(Type::Void)))
++        && asm.template.is_empty()
++        && asm.constraints.is_empty()
++        && asm.side_effects
++        && !asm.align_stack
++        && !asm.intel_dialect
++        && !asm.can_throw
++}
++
+ /// The value numbered `id` and its type: a module value below `module_count`, else a local one.
+ fn lookup(
+     values: &[ModuleValue],
+diff --git a/crates/metal2vulkan-air/src/bitcode/markers.rs b/crates/metal2vulkan-air/src/bitcode/markers.rs
+index a3bf1c832e043711ad9b680e55626ebdaf0b2bf2..44fc8700747a604883296e8a6d64fb0eb490b76d 100644
+--- a/crates/metal2vulkan-air/src/bitcode/markers.rs
++++ b/crates/metal2vulkan-air/src/bitcode/markers.rs
+@@ -261,8 +261,10 @@ impl Plan {
+                 &mut kept
+             };
+             put(to, c.ty.index(), true);
+-            if let Const::Expr(ConstExpr::Gep { src_ty, .. }) = &c.value {
+-                put(to, src_ty.index(), true);
++            match &c.value {
++                Const::Expr(ConstExpr::Gep { src_ty, .. }) => put(to, src_ty.index(), true),
++                Const::InlineAsm(asm) => put(to, asm.fn_ty.index(), true),
++                _ => {}
+             }
+         }
+         for g in p.globals.values() {
+@@ -477,6 +479,11 @@ impl Plan {
+             | Const::Undef
+             | Const::Poison
+             | Const::GlobalAddr(_) => c.value.clone(),
++            Const::InlineAsm(asm) => {
++                let mut asm = asm.clone();
++                asm.fn_ty = self.ty(asm.fn_ty)?;
++                Const::InlineAsm(asm)
++            }
+         };
+         Ok(Constant {
+             ty: self.ty(c.ty)?,
+diff --git a/crates/metal2vulkan-air/src/bitcode/mod.rs b/crates/metal2vulkan-air/src/bitcode/mod.rs
+index b7569b2fb67ca3909c72266147b42f926559484e..8e66a422e7f9fb511fd34ff8fe796570bec66402 100644
+--- a/crates/metal2vulkan-air/src/bitcode/mod.rs
++++ b/crates/metal2vulkan-air/src/bitcode/mod.rs
+@@ -51,6 +51,10 @@ use crate::budget::Meter;
+ use crate::error::Error;
+ use crate::ir::{ConstId, FuncId, ModuleParts, SyncScope};
+ 
++/// Process-wide permission to decode AIR record 30. The NAM bridge sets it before opening
++/// its device. Standalone decoders default to true.
++pub static AIR_INLINE_ASM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++
+ /// One module-level value (global, function, or module constant) in bitcode value-id order.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+ pub struct ModuleValue {
+diff --git a/crates/metal2vulkan-air/src/bitcode/tests.rs b/crates/metal2vulkan-air/src/bitcode/tests.rs
+index 1543c110ec4fc146c6324b14b2a0be461caf6e08..4c3641a2a137972aca04d966119d4dc9f546706d 100644
+--- a/crates/metal2vulkan-air/src/bitcode/tests.rs
++++ b/crates/metal2vulkan-air/src/bitcode/tests.rs
+@@ -1025,7 +1025,7 @@ fn constant_errors_are_typed() {
+     ));
+     // Block addresses, `select` expressions, and LLVM 23's byte constants are valid LLVM outside
+     // the typed model.
+-    for code in [21u32, 13, 35, 36] {
++    for code in [21u32, 13, 18, 23, 28, 35, 36] {
+         let e = constants(&[(1, vec![0]), (u64::from(code), vec![0, 0, 0])]).unwrap_err();
+         assert_eq!(unsupported_feature(&e), Some(&Feature::Constant { code }));
+     }
+@@ -1039,6 +1039,127 @@ fn constant_errors_are_typed() {
+     );
+ }
+ 
++/// `records` in a module-level constants block over [`good_types`] and three more: 6 `void ()`,
++/// 7 `void ()*` (a typed pointer in address space 0), 8 `ptr` (opaque, address space 0).
++fn asm_constants(records: &[(u64, Vec<u64>)]) -> Result<ModuleTables, Error> {
++    let mut types = good_types();
++    types[0] = (1, vec![9]);
++    types.extend([(21, vec![0, 3]), (8, vec![6, 0]), (25, vec![0])]);
++    decode(&stream(2, 0, b"", |w| {
++        block(w, codes::TYPE_BLOCK, &types);
++        block(w, codes::CONSTANTS_BLOCK, records);
++    }))
++}
++
++/// `[len, bytes...]`: an inline assembly string's operands.
++fn asm_text(s: &str) -> Vec<u64> {
++    [vec![s.len() as u64], chars(s)].concat()
++}
++
++/// Record 30 accepts both pointer spellings and preserves the named function type and flags.
++#[test]
++fn inline_asm_record_decodes_text_type_and_flags() {
++    let text = [asm_text("nop \"x\""), asm_text("~{memory}")].concat();
++    let result = asm_constants(&[
++        (1, vec![8]),
++        (30, vec![6, 1, 0, 0]),
++        (1, vec![7]),
++        (30, [vec![6, 0b1111], text].concat()),
++    ]);
++    if !super::constants::inline_asm_enabled() {
++        assert_eq!(
++            unsupported_feature(&result.unwrap_err()),
++            Some(&Feature::Constant { code: 30 })
++        );
++        return;
++    }
++    let tables = result.unwrap();
++    let constant = |i| tables.parts.consts.get(tables.value(i).unwrap()).unwrap();
++    let asm = |i| match &constant(i).value {
++        Const::InlineAsm(asm) => asm,
++        other => panic!("value {i}: {other:?}"),
++    };
++    let flags =
++        |a: &crate::ir::InlineAsm| [a.side_effects, a.align_stack, a.intel_dialect, a.can_throw];
++    assert_eq!(asm(0).spelling(), r#"asm sideeffect "", """#);
++    assert_eq!(flags(asm(0)), [true, false, false, false]);
++    assert_eq!(&*asm(1).template, b"nop \"x\"");
++    assert_eq!(&*asm(1).constraints, b"~{memory}");
++    assert_eq!(
++        asm(1).spelling(),
++        r#"asm sideeffect alignstack inteldialect unwind "nop \22x\22", "~{memory}""#
++    );
++    assert_eq!(flags(asm(1)), [true, true, true, true]);
++    assert_eq!(Some(asm(0).fn_ty), tables.types.ty(6));
++    assert_eq!(asm(0).fn_ty, asm(1).fn_ty);
++    assert_eq!(constant(0).ty, constant(1).ty);
++    verify_module_level(&tables).unwrap();
++}
++
++#[test]
++fn malformed_inline_asm_records_are_typed() {
++    let empty = vec![0, 0];
++    for records in [
++        vec![(1, vec![8]), (30, vec![6, 1 << 4, 0, 0])],
++        vec![(1, vec![8]), (30, vec![0, 1, 0, 0])],
++        vec![(1, vec![8]), (30, vec![u64::MAX, 1, 0, 0])],
++        vec![(1, vec![8]), (30, vec![6, 1, 3, 1, 2])],
++        vec![(1, vec![8]), (30, vec![6, 1, 1, 256, 0])],
++        vec![(1, vec![8]), (30, vec![6, 1, 0, 0, 0])],
++        vec![(1, vec![8]), (30, vec![6, 1, 0])],
++        vec![(1, vec![0]), (30, vec![6, 1, 0, 0])],
++    ] {
++        let e = asm_constants(&records).unwrap_err();
++        if super::constants::inline_asm_enabled() {
++            assert_eq!(
++                bitcode_kind(&e),
++                Some(&BitcodeError::MalformedRecord {
++                    block: codes::CONSTANTS_BLOCK,
++                    code: 30
++                }),
++                "{records:?}: {e:?}"
++            );
++        } else {
++            assert_eq!(
++                unsupported_feature(&e),
++                Some(&Feature::Constant { code: 30 })
++            );
++        }
++    }
++    if !super::constants::inline_asm_enabled() {
++        return;
++    }
++    // A struct `{ ptr }` (type 9) holding an inline assembly expression.
++    let mut types = good_types();
++    types[0] = (1, vec![10]);
++    types.extend([
++        (21, vec![0, 3]),
++        (8, vec![6, 0]),
++        (25, vec![0]),
++        (18, vec![0, 8]),
++    ]);
++    let t = decode(&stream(2, 0, b"", |w| {
++        block(w, codes::TYPE_BLOCK, &types);
++        block(
++            w,
++            codes::CONSTANTS_BLOCK,
++            &[
++                (1, vec![8]),
++                (30, [vec![6, 1], empty.clone()].concat()),
++                (1, vec![9]),
++                (7, vec![0]),
++            ],
++        );
++    }))
++    .unwrap();
++    let e = verify_module_level(&t).unwrap_err();
++    assert!(
++        matches!(&e, Error::InvalidInput(i)
++            if i.kind == InputErrorKind::Verify(crate::error::VerifyError::MalformedConstant)),
++        "{e:?}"
++    );
++}
++
+ #[test]
+ fn metadata_and_string_table_errors_are_typed() {
+     // A node referring past the metadata.
+diff --git a/crates/metal2vulkan-air/src/canon/mod.rs b/crates/metal2vulkan-air/src/canon/mod.rs
+index cf5855874b561b5d03ac597741002696d5fc922d..02443af9f952f8dec12c2f8b2737d399dd944666 100644
+--- a/crates/metal2vulkan-air/src/canon/mod.rs
++++ b/crates/metal2vulkan-air/src/canon/mod.rs
+@@ -1389,7 +1389,11 @@ fn post_check(
+                                 _ => undefined(f)?,
+                             }
+                         }
+-                        None => Unsupported::not_implemented(Feature::DynamicCall),
++                        None => match parts.consts.inline_asm(callee) {
++                            Some(asm) => Unsupported::not_implemented(Feature::InlineAsm)
++                                .naming(DiagName::new(asm.spelling())),
++                            None => Unsupported::not_implemented(Feature::DynamicCall),
++                        },
+                     }
+                 }
+                 Callee::Direct(f) => match parts.funcs.get(f) {
+diff --git a/crates/metal2vulkan-air/src/canon/renumber.rs b/crates/metal2vulkan-air/src/canon/renumber.rs
+index 0305011c8fe5c571927ec920d6ee7c514232676b..5620742c82a87f99a20a2930b35d4eadad3a9a0d 100644
+--- a/crates/metal2vulkan-air/src/canon/renumber.rs
++++ b/crates/metal2vulkan-air/src/canon/renumber.rs
+@@ -444,6 +444,11 @@ impl<'a> Renumber<'a> {
+                         ops,
+                     })
+                 }
++                Const::InlineAsm(asm) => {
++                    let mut asm = asm.clone();
++                    asm.fn_ty = self.ty(asm.fn_ty, m)?;
++                    Const::InlineAsm(asm)
++                }
+                 other => other.clone(),
+             };
+             let ty = self.ty(old.ty, m)?;
+diff --git a/crates/metal2vulkan-air/src/error.rs b/crates/metal2vulkan-air/src/error.rs
+index 3dcf6ebb364481ba35a919c702263f9fcce15f11..69ff4fd9c31b219d687d239bbccb485df568eadb 100644
+--- a/crates/metal2vulkan-air/src/error.rs
++++ b/crates/metal2vulkan-air/src/error.rs
+@@ -743,9 +743,13 @@ pub enum Feature {
+     Recursion,
+     /// Indirect calls, function pointers, visible/intersection function tables (one variant).
+     DynamicCall,
++    /// A call to inline assembly (`asm`) that an entry reaches, other than the empty
++    /// `asm sideeffect "", ""` decode drops: the IR gives no assembly a meaning. The refusal names
++    /// the expression (`asm "nop", ""`).
++    InlineAsm,
+     /// Linkage signatures / stitching / dynamic libraries.
+     Linking,
+-    /// A bitcode constant record outside the typed model (block address, inline asm, `select`
++    /// A bitcode constant record outside the typed model (block address, legacy inline asm, `select`
+     /// and other constant expressions the IR has no form for).
+     Constant {
+         /// The constants block's record code.
+diff --git a/crates/metal2vulkan-air/src/ir/constant.rs b/crates/metal2vulkan-air/src/ir/constant.rs
+index f819809e9a7e2b4b50ec771a729048b41cb3be0a..4a5f8773d2ca10b89b98848d595549f97201aae6 100644
+--- a/crates/metal2vulkan-air/src/ir/constant.rs
++++ b/crates/metal2vulkan-air/src/ir/constant.rs
+@@ -6,7 +6,7 @@
+ //! [`Const::GlobalAddr`] / [`Const::FuncAddr`], so every non-local operand is one `ConstId`.
+ 
+ use super::id::{Arena, ConstId, FuncId, GlobalId, TypeId};
+-use super::inst::{BinOp, CastOp, IntFlags};
++use super::inst::{BinOp, CastOp, IntFlags, Value};
+ use super::intern::FxHashMap;
+ use crate::budget::Meter;
+ use crate::error::Error;
+@@ -42,6 +42,66 @@ pub enum Const {
+     FuncAddr(FuncId),
+     /// A constant expression.
+     Expr(ConstExpr),
++    /// An inline assembly expression (`asm`), typed `ptr`: only ever the callee of a call, at the
++    /// call's function type. The IR keeps its strings and flags as written and gives it no
++    /// meaning. Decode drops a call of the empty `asm sideeffect "", ""` (`bitcode::function`);
++    /// canonicalization refuses a call of any other that an entry reaches.
++    InlineAsm(Box<InlineAsm>),
++}
++
++/// The text and flags of an inline assembly expression ([`Const::InlineAsm`]), as LLVM's
++/// `CST_CODE_INLINEASM` records spell them.
++#[derive(Clone, Debug, PartialEq, Eq, Hash)]
++pub struct InlineAsm {
++    /// The type of a call through this expression.
++    pub fn_ty: TypeId,
++    /// The assembly template.
++    pub template: Box<[u8]>,
++    /// The constraint string: the operands, results and clobbers.
++    pub constraints: Box<[u8]>,
++    /// `sideeffect`: the expression has effects its constraints do not list.
++    pub side_effects: bool,
++    /// `alignstack`: the stack is aligned for it.
++    pub align_stack: bool,
++    /// `inteldialect`: the template is in Intel syntax rather than AT&T.
++    pub intel_dialect: bool,
++    /// `unwind`: it may throw.
++    pub can_throw: bool,
++}
++
++impl InlineAsm {
++    /// The bytes it holds outside its box.
++    pub(crate) fn heap_bytes(&self) -> usize {
++        self.template.len().saturating_add(self.constraints.len())
++    }
++
++    /// Its LLVM spelling: `asm`, the flags, then the quoted template and constraints, with LLVM's
++    /// `\XX` escapes (`asm sideeffect "", ""`).
++    pub fn spelling(&self) -> String {
++        let mut out = String::from("asm");
++        for (on, word) in [
++            (self.side_effects, " sideeffect"),
++            (self.align_stack, " alignstack"),
++            (self.intel_dialect, " inteldialect"),
++            (self.can_throw, " unwind"),
++        ] {
++            if on {
++                out.push_str(word);
++            }
++        }
++        for (i, text) in [&self.template, &self.constraints].into_iter().enumerate() {
++            out.push_str(if i == 0 { " \"" } else { ", \"" });
++            for &b in text.iter() {
++                if (b.is_ascii_graphic() || b == b' ') && b != b'"' && b != b'\\' {
++                    out.push(char::from(b));
++                } else {
++                    out.push_str(&format!("\\{b:02X}"));
++                }
++            }
++            out.push('"');
++        }
++        out
++    }
+ }
+ 
+ impl Const {
+@@ -56,7 +116,17 @@ impl Const {
+             | Const::Undef
+             | Const::Poison
+             | Const::GlobalAddr(_)
+-            | Const::FuncAddr(_) => &[],
++            | Const::FuncAddr(_)
++            | Const::InlineAsm(_) => &[],
++        }
++    }
++
++    /// The bytes it holds outside its slot: its children's ids, or an inline assembly
++    /// expression's box and strings.
++    pub(crate) fn heap_bytes(&self) -> usize {
++        match self {
++            Const::InlineAsm(a) => std::mem::size_of::<InlineAsm>().saturating_add(a.heap_bytes()),
++            other => std::mem::size_of::<ConstId>().saturating_mul(other.children().len()),
+         }
+     }
+ }
+@@ -133,8 +203,7 @@ impl ConstTable {
+             return Err(malformed_constant());
+         }
+         // Stored twice: once in the arena, once as the lookup key.
+-        let payload = std::mem::size_of::<ConstId>().saturating_mul(c.value.children().len());
+-        meter.charge(payload.saturating_mul(2))?;
++        meter.charge(c.value.heap_bytes().saturating_mul(2))?;
+         meter.charge(std::mem::size_of::<Constant>())?;
+         let id = self.consts.push(c.clone(), meter)?;
+         self.index.insert(c, id);
+@@ -152,6 +221,17 @@ impl ConstTable {
+         self.consts.get(id)
+     }
+ 
++    /// The inline assembly expression `v` is, if it is one.
++    pub(crate) fn inline_asm(&self, v: Value) -> Option<&InlineAsm> {
++        match v {
++            Value::Const(c) => match &self.get(c)?.value {
++                Const::InlineAsm(asm) => Some(asm),
++                _ => None,
++            },
++            Value::Arg(_) | Value::Inst(_) => None,
++        }
++    }
++
+     /// The type of the constant at `id`.
+     pub fn ty(&self, id: ConstId) -> Option<TypeId> {
+         self.get(id).map(|c| c.ty)
+diff --git a/crates/metal2vulkan-air/src/ir/mod.rs b/crates/metal2vulkan-air/src/ir/mod.rs
+index ab31e02f4ab934c4640bf33a132f74efd7e33411..1f9b400f7423996ef4edf7eae1f2eecad3ebd058 100644
+--- a/crates/metal2vulkan-air/src/ir/mod.rs
++++ b/crates/metal2vulkan-air/src/ir/mod.rs
+@@ -24,7 +24,7 @@ pub mod value;
+ pub mod verify;
+ 
+ pub use attrs::{CallAttrs, FnAttrs, MemoryEffects, ModRef, ParamAttrs};
+-pub use constant::{Const, ConstExpr, ConstTable, Constant};
++pub use constant::{Const, ConstExpr, ConstTable, Constant, InlineAsm};
+ pub use id::{Arena, ArgIdx, BlockId, ConstId, FuncId, GlobalId, Idx, InstId, MdId, Sym, TypeId};
+ #[cfg(test)]
+ pub use inst::Opcode;
+diff --git a/crates/metal2vulkan-air/src/ir/print.rs b/crates/metal2vulkan-air/src/ir/print.rs
+index cf5fcd8b003aacd8607d8b6322ae1fabb8301d74..c6a6c2f62259a508b666d358f11b805de4dab4fd 100644
+--- a/crates/metal2vulkan-air/src/ir/print.rs
++++ b/crates/metal2vulkan-air/src/ir/print.rs
+@@ -104,6 +104,7 @@ impl Printer<'_> {
+                     self.const_list(ops);
+                     self.out.push(')');
+                 }
++                Const::InlineAsm(a) => self.out.push_str(&a.spelling()),
+                 Const::Int(_)
+                 | Const::Float(_)
+                 | Const::Null
+@@ -693,7 +694,7 @@ impl Printer<'_> {
+             Const::Poison => "poison".into(),
+             Const::GlobalAddr(g) => format!("@g{}", g.raw()),
+             Const::FuncAddr(f) => format!("@f{}", f.raw()),
+-            Const::Aggregate(_) | Const::Expr(_) => return None,
++            Const::Aggregate(_) | Const::Expr(_) | Const::InlineAsm(_) => return None,
+         })
+     }
+ 
+diff --git a/crates/metal2vulkan-air/src/ir/verify.rs b/crates/metal2vulkan-air/src/ir/verify.rs
+index b5ba0f2cf3bb13a01db3c2d8fd257833b4c9a534..2b1ef9701b45ba712ae7918501cc9e337d96c776 100644
+--- a/crates/metal2vulkan-air/src/ir/verify.rs
++++ b/crates/metal2vulkan-air/src/ir/verify.rs
+@@ -321,7 +321,10 @@ impl<'a> Verifier<'a> {
+             && self.types().is_sized(g.value_ty)
+             && self.section_ok(g.section)
+             && match g.init {
+-                Some(c) => self.p.consts.ty(c) == Some(g.value_ty),
++                Some(c) => {
++                    self.p.consts.ty(c) == Some(g.value_ty)
++                        && self.p.consts.inline_asm(Value::Const(c)).is_none()
++                }
+                 None => declaration_linkage,
+             }
+     }
+@@ -330,6 +333,15 @@ impl<'a> Verifier<'a> {
+         let Some(ty) = self.ty(c.ty) else {
+             return false;
+         };
++        // Inline assembly is no LLVM constant: it is never another constant's operand.
++        let asm_child = c
++            .value
++            .children()
++            .iter()
++            .any(|&k| self.p.consts.inline_asm(Value::Const(k)).is_some());
++        if asm_child {
++            return false;
++        }
+         let child_ty = |id: ConstId| self.p.consts.ty(id);
+         match &c.value {
+             Const::Int(bits) => match ty {
+@@ -365,6 +377,12 @@ impl<'a> Verifier<'a> {
+                         .space(self.p.data_layout.program_space)
+                         .is_some_and(|space| *ty == Type::Ptr { space })
+             }
++            // LLVM types an inline assembly expression `ptr` in address space 0.
++            Const::InlineAsm(asm) => {
++                self.space(0)
++                    .is_some_and(|space| *ty == Type::Ptr { space })
++                    && matches!(self.ty(asm.fn_ty), Some(Type::Function { .. }))
++            }
+             Const::Expr(ConstExpr::Cast { op, ops: [v] }) => {
+                 child_ty(*v).is_some_and(|src| self.cast_ok(*op, src, c.ty))
+             }
+@@ -576,7 +594,14 @@ impl<'a> Verifier<'a> {
+     /// Every operand exists and is a non-void value.
+     fn operands(&self, cx: &FnCtx<'a>, inst: &Inst) -> Result<(), Error> {
+         let mut ok = true;
++        // Inline assembly is only ever a call's callee (LLVM: "Cannot take the address of an
++        // inline asm!").
++        let mut asm_uses = 0usize;
++        let asm_callee = matches!(&inst.kind, InstKind::Call(call)
++            if matches!(call.callee, Callee::Indirect { callee, .. }
++                if self.p.consts.inline_asm(callee).is_some()));
+         inst.kind.for_each_value(|v| {
++            asm_uses += usize::from(self.p.consts.inline_asm(v).is_some());
+             ok &= match v {
+                 Value::Arg(a) => a.index() < cx.params.len(),
+                 Value::Const(c) => self.p.consts.contains(c),
+@@ -587,7 +612,7 @@ impl<'a> Verifier<'a> {
+                     .is_some_and(|def| !self.is_void(def.ty)),
+             };
+         });
+-        if !ok {
++        if !ok || asm_uses > usize::from(asm_callee) {
+             return Err(cx.err(VerifyError::BadValueRef));
+         }
+         if let InstKind::Call(call) = &inst.kind {
+@@ -881,7 +906,14 @@ impl<'a> Verifier<'a> {
+             InstKind::Call(call) => {
+                 let fn_ty = match &call.callee {
+                     Callee::Indirect { callee, fn_ty } => {
+-                        operand(self.is_ptr_scalar(vt(*callee)?))?;
++                        operand(
++                            self.is_ptr_scalar(vt(*callee)?)
++                                && self
++                                    .p
++                                    .consts
++                                    .inline_asm(*callee)
++                                    .is_none_or(|asm| asm.fn_ty == *fn_ty),
++                        )?;
+                         *fn_ty
+                     }
+                     Callee::Direct(f) => self.callee_ty(cx, *f, false)?,
+diff --git a/crates/metal2vulkan-air/tests/api_surface.txt b/crates/metal2vulkan-air/tests/api_surface.txt
+index b2803ff54780a9fe313b0db83ddb7c0b039c8135..0b1a8a0121a129823fe0fbd7ebd4f8d29236677d 100644
+--- a/crates/metal2vulkan-air/tests/api_surface.txt
++++ b/crates/metal2vulkan-air/tests/api_surface.txt
+@@ -73,6 +73,7 @@ abi VisibleSymbol struct(E)
+ abi VisibleTarget enum(E)
+ abi data_type_is use(check::data_type_is)
+ abi decode fn
++bitcode AIR_INLINE_ASM static
+ bitcode AttrList use(attrs::AttrList)
+ bitcode BitcodeTypes use(types::BitcodeTypes)
+ bitcode DecodeOptions use(decoded::DecodeOptions)
+@@ -370,6 +371,7 @@ ir Function use(module::Function)
+ ir Global use(module::Global)
+ ir GlobalId use(id::GlobalId)
+ ir Idx use(id::Idx)
++ir InlineAsm use(constant::InlineAsm)
+ ir Inst use(inst::Inst)
+ ir InstId use(id::InstId)
+ ir InstKind use(inst::InstKind)
+@@ -429,6 +431,7 @@ ir::constant Const enum(E)
+ ir::constant ConstExpr enum(E)
+ ir::constant ConstTable struct(O)
+ ir::constant Constant struct(E)
++ir::constant InlineAsm struct(E)
+ ir::id Arena struct(O)
+ ir::id ArgIdx struct(O)
+ ir::id BlockId struct(O)
+diff --git a/crates/metal2vulkan-validation/src/air_writer/infer.rs b/crates/metal2vulkan-validation/src/air_writer/infer.rs
+index ec9e3c72d6c2ac71896da52f91ae9f55a1bb70db..fe06ec94ad14f6f929f4c6b12e513427e2993963 100644
+--- a/crates/metal2vulkan-validation/src/air_writer/infer.rs
++++ b/crates/metal2vulkan-validation/src/air_writer/infer.rs
+@@ -262,9 +262,12 @@ impl Infer<'_, '_> {
+             return Ok(leaf(node));
+         }
+         Ok(match &k.value {
+-            Const::Int(_) | Const::Float(_) | Const::Null | Const::Undef | Const::Poison => {
+-                leaf(node)
+-            }
++            Const::Int(_)
++            | Const::Float(_)
++            | Const::Null
++            | Const::Undef
++            | Const::Poison
++            | Const::InlineAsm(_) => leaf(node),
+             Const::Aggregate(elems) => {
+                 let mut kids = Vec::with_capacity(elems.len());
+                 for (i, &e) in elems.iter().enumerate() {
+diff --git a/crates/metal2vulkan-validation/src/air_writer/text.rs b/crates/metal2vulkan-validation/src/air_writer/text.rs
+index c21018decb55574766805339ad7c9555457cf295..d23f3ab9a8947f944b178fbee449e0b5d8d889a3 100644
+--- a/crates/metal2vulkan-validation/src/air_writer/text.rs
++++ b/crates/metal2vulkan-validation/src/air_writer/text.rs
+@@ -488,6 +488,8 @@ impl Printer<'_, '_> {
+             },
+             Const::Undef => "undef".into(),
+             Const::Poison => "poison".into(),
++            // A call's callee: `asm <flags> "template", "constraints"`.
++            Const::InlineAsm(a) => a.spelling(),
+             Const::GlobalAddr(g) => {
+                 let g = self.m.global(*g).ok_or_else(|| bad("global"))?;
+                 format!("@{}", self.sym(g.name)?)
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index 4e191a66c3bbff165201170bce0935807830bfa7..b58101bcf7e2b8e4c7a0c66adfc48f1fec17f776 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -60,7 +60,7 @@ mod tests;
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 1934;
++pub const SEMANTICS_VERSION: u32 = 1935;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
+diff --git a/crates/metal2vulkan/src/device/mod.rs b/crates/metal2vulkan/src/device/mod.rs
+index b225bb0c20288157fbbc85ad543e527c3ced4ef0..6a3c04874e19fb1d0e1f4f4a8e1dfa8f5614694b 100644
+--- a/crates/metal2vulkan/src/device/mod.rs
++++ b/crates/metal2vulkan/src/device/mod.rs
+@@ -56,6 +56,8 @@ pub(crate) mod requirements;
+ pub(crate) mod subgroup;
+ 
+ pub use crate::air::abi::ARRAY_BUFFER_ELEMENT_LAYOUT;
++/// Process-wide AIR inline-assembly policy, selected before device open.
++pub use crate::air::bitcode::AIR_INLINE_ASM;
+ pub use derive::{vk_stage, Device};
+ pub use description::{
+     AllocationLimits, DeviceDescription, FormatProperties, FormatSupport,
+diff --git a/crates/metal2vulkan/src/device/profile.rs b/crates/metal2vulkan/src/device/profile.rs
+index 9519400dec2a4be5f967a54537b55c9ee3fcfe41..68691d59e07b93ded698db06fcd3cf4264386589 100644
+--- a/crates/metal2vulkan/src/device/profile.rs
++++ b/crates/metal2vulkan/src/device/profile.rs
+@@ -454,6 +454,9 @@ fn fingerprint_of(fields: &ProfileFields, shader_perf: super::ShaderPerf) -> Has
+     if !*super::ARRAY_BUFFER_ELEMENT_LAYOUT.get_or_init(|| true) {
+         h.0.update(b"\0legacy-array-buffer-layout\0");
+     }
++    if !*super::AIR_INLINE_ASM.get_or_init(|| true) {
++        h.0.update(b"\0legacy-inline-asm-refusal\0");
++    }
+     h.0.finalize().into()
+ }
+ 
+diff --git a/crates/metal2vulkan/src/error/mod.rs b/crates/metal2vulkan/src/error/mod.rs
+index 1332fbe3fa2080973f33c9c49fd6642e3f273fb8..531b8beb5481862ba091b1ac358e3b22b3cd1ea8 100644
+--- a/crates/metal2vulkan/src/error/mod.rs
++++ b/crates/metal2vulkan/src/error/mod.rs
+@@ -252,6 +252,7 @@ impl From<crate::air::error::Feature> for Feature {
+             Air::StaticInitializer => Feature::StaticInitializer,
+             Air::Recursion => Feature::Recursion,
+             Air::DynamicCall => Feature::DynamicCall,
++            Air::InlineAsm => Feature::InlineAsm,
+             Air::Linking => Feature::Linking,
+             Air::Constant { code } => Feature::Constant { code },
+             Air::Attribute { kind } => Feature::Attribute { kind },
+@@ -1051,6 +1052,10 @@ pub enum Feature {
+     Recursion,
+     /// Indirect calls, function pointers, visible/intersection function tables (one variant).
+     DynamicCall,
++    /// A call to inline assembly (`asm`) that an entry reaches, other than the empty
++    /// `asm sideeffect "", ""` decode drops: the IR gives no assembly a meaning. The refusal names
++    /// the expression (`asm "nop", ""`).
++    InlineAsm,
+     /// Linkage signatures / stitching / dynamic libraries.
+     Linking,
+ 
+diff --git a/crates/metal2vulkan/src/memory/plan.rs b/crates/metal2vulkan/src/memory/plan.rs
+index 02a23865d22f1aaeff2b5c77860f39ac46f91f55..46543cc0c741af89feb5b41d0ba2bd80adc88c39 100644
+--- a/crates/metal2vulkan/src/memory/plan.rs
++++ b/crates/metal2vulkan/src/memory/plan.rs
+@@ -1163,9 +1163,10 @@ impl Planner<'_> {
+                                     .collect::<Option<_>>()
+                                     .ok_or_else(|| invariant("a constant's part out of range"))?
+                             }
+-                            Const::GlobalAddr(_) | Const::FuncAddr(_) | Const::Expr(_) => {
+-                                return Err(escaping())
+-                            }
++                            Const::GlobalAddr(_)
++                            | Const::FuncAddr(_)
++                            | Const::Expr(_)
++                            | Const::InlineAsm(_) => return Err(escaping()),
+                         };
+                         grow(&mut stack, parts.len().saturating_add(1), m)?;
+                         stack.push(Step::Exit((c, ty), parts.clone()));
+@@ -1310,9 +1311,10 @@ impl Planner<'_> {
+                     }
+                     m.release(placed_bytes);
+                 }
+-                Const::GlobalAddr(_) | Const::FuncAddr(_) | Const::Expr(_) => {
+-                    return Err(escaping())
+-                }
++                Const::GlobalAddr(_)
++                | Const::FuncAddr(_)
++                | Const::Expr(_)
++                | Const::InlineAsm(_) => return Err(escaping()),
+             }
+         }
+         Ok(())
+diff --git a/crates/metal2vulkan/tests/api_signatures.tsv b/crates/metal2vulkan/tests/api_signatures.tsv
+index 557fbdf31f1c1670b7f4ff16a9c7b30f5ec7c0fb..d12e9eadf6946ddf724218f0314219f4d7a3f864 100644
+--- a/crates/metal2vulkan/tests/api_signatures.tsv
++++ b/crates/metal2vulkan/tests/api_signatures.tsv
+@@ -1896,6 +1896,13 @@ field	metal2vulkan-air::ir::Global.space	pub space: AddrSpace
+ field	metal2vulkan-air::ir::Global.unnamed_addr	pub unnamed_addr: UnnamedAddr
+ field	metal2vulkan-air::ir::Global.value_ty	pub value_ty: TypeId
+ field	metal2vulkan-air::ir::Global.visibility	pub visibility: Visibility
++field	metal2vulkan-air::ir::InlineAsm.align_stack	pub align_stack: bool
++field	metal2vulkan-air::ir::InlineAsm.can_throw	pub can_throw: bool
++field	metal2vulkan-air::ir::InlineAsm.constraints	pub constraints: Box<[u8]>
++field	metal2vulkan-air::ir::InlineAsm.fn_ty	pub fn_ty: TypeId
++field	metal2vulkan-air::ir::InlineAsm.intel_dialect	pub intel_dialect: bool
++field	metal2vulkan-air::ir::InlineAsm.side_effects	pub side_effects: bool
++field	metal2vulkan-air::ir::InlineAsm.template	pub template: Box<[u8]>
+ field	metal2vulkan-air::ir::Inst.kind	pub kind: InstKind
+ field	metal2vulkan-air::ir::Inst.ty	pub ty: TypeId
+ field	metal2vulkan-air::ir::LoopHints.must_progress	pub must_progress: bool
+@@ -7337,6 +7344,7 @@ method	metal2vulkan-air::ir::DataLayout::pointer	pub fn pointer(&self, space: u3
+ method	metal2vulkan-air::ir::FastMath::is_empty	pub const fn is_empty(self) -> bool
+ method	metal2vulkan-air::ir::FloatPredicate::mnemonic	pub fn mnemonic(self) -> &'static str
+ method	metal2vulkan-air::ir::FnAttrs::heap_bytes	pub fn heap_bytes(&self) -> usize
++method	metal2vulkan-air::ir::InlineAsm::spelling	pub fn spelling(&self) -> String
+ method	metal2vulkan-air::ir::InstKind::for_each_value	pub fn for_each_value(&self, mut f: impl FnMut(Value))
+ method	metal2vulkan-air::ir::InstKind::for_each_value_mut	pub fn for_each_value_mut(&mut self, mut f: impl FnMut(&mut Value))
+ method	metal2vulkan-air::ir::InstKind::heap_bytes	pub fn heap_bytes(&self) -> usize
+@@ -9108,8 +9116,12 @@ method	metal2vulkan::vk::FormatExposure::exposed	pub fn exposed(&self, api: supe
+ method	metal2vulkan::vk::NumericFormat::numeric_type	pub const fn numeric_type(self) -> NumericType
+ method	metal2vulkan::vk::SamplerDesc::ycbcr	pub fn ycbcr(ycbcr: crate::bind::YCbCrPlanesSampler) -> SamplerDesc
+ static	metal2vulkan-air::abi::ARRAY_BUFFER_ELEMENT_LAYOUT	pub static ARRAY_BUFFER_ELEMENT_LAYOUT: std::sync::OnceLock<bool>
++static	metal2vulkan-air::bitcode::AIR_INLINE_ASM	pub static AIR_INLINE_ASM: std::sync::OnceLock<bool>
++static	metal2vulkan::device::AIR_INLINE_ASM	pub static AIR_INLINE_ASM: std::sync::OnceLock<bool>
+ static	metal2vulkan::device::ARRAY_BUFFER_ELEMENT_LAYOUT	pub static ARRAY_BUFFER_ELEMENT_LAYOUT: std::sync::OnceLock<bool>
+ static-value	metal2vulkan-air::abi::ARRAY_BUFFER_ELEMENT_LAYOUT	std::sync::OnceLock::new()
++static-value	metal2vulkan-air::bitcode::AIR_INLINE_ASM	std::sync::OnceLock::new()
++static-value	metal2vulkan::device::AIR_INLINE_ASM	std::sync::OnceLock::new()
+ static-value	metal2vulkan::device::ARRAY_BUFFER_ELEMENT_LAYOUT	std::sync::OnceLock::new()
+ struct	metal2vulkan-air::ConstValue	#[derive(Clone, Debug, PartialEq, Eq, Hash)] pub struct ConstValue
+ struct	metal2vulkan-air::Decoded	#[derive(Clone, Debug, PartialEq, Eq)] pub struct Decoded
+@@ -9234,6 +9246,7 @@ struct	metal2vulkan-air::ir::DataLayout	#[derive(Clone, Debug, PartialEq, Eq, Ha
+ struct	metal2vulkan-air::ir::FnAttrs	#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)] pub struct FnAttrs
+ struct	metal2vulkan-air::ir::Function	#[derive(Clone, Debug, PartialEq, Eq, Hash)] pub struct Function
+ struct	metal2vulkan-air::ir::Global	#[derive(Clone, Debug, PartialEq, Eq, Hash)] pub struct Global
++struct	metal2vulkan-air::ir::InlineAsm	#[derive(Clone, Debug, PartialEq, Eq, Hash)] pub struct InlineAsm
+ struct	metal2vulkan-air::ir::Inst	#[derive(Clone, Debug, PartialEq, Eq, Hash)] pub struct Inst
+ struct	metal2vulkan-air::ir::LoopHints	#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)] pub struct LoopHints
+ struct	metal2vulkan-air::ir::MemoryEffects	#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub struct MemoryEffects
+@@ -10215,6 +10228,7 @@ variant	metal2vulkan-air::error::Feature::DynamicCall	DynamicCall
+ variant	metal2vulkan-air::error::Feature::FunctionConstantArgument	FunctionConstantArgument
+ variant	metal2vulkan-air::error::Feature::GpuEncodedIndirectCommands	GpuEncodedIndirectCommands
+ variant	metal2vulkan-air::error::Feature::Imageblocks	Imageblocks
++variant	metal2vulkan-air::error::Feature::InlineAsm	InlineAsm
+ variant	metal2vulkan-air::error::Feature::Instruction	Instruction { code: u32 }
+ variant	metal2vulkan-air::error::Feature::IntersectionFunctionTable	IntersectionFunctionTable
+ variant	metal2vulkan-air::error::Feature::LibraryKind	LibraryKind(u8)
+@@ -10825,6 +10839,7 @@ variant	metal2vulkan-air::ir::Const::Expr	Expr(ConstExpr)
+ variant	metal2vulkan-air::ir::Const::Float	Float(u64)
+ variant	metal2vulkan-air::ir::Const::FuncAddr	FuncAddr(FuncId)
+ variant	metal2vulkan-air::ir::Const::GlobalAddr	GlobalAddr(GlobalId)
++variant	metal2vulkan-air::ir::Const::InlineAsm	InlineAsm(Box<InlineAsm>)
+ variant	metal2vulkan-air::ir::Const::Int	Int(u64)
+ variant	metal2vulkan-air::ir::Const::Null	Null
+ variant	metal2vulkan-air::ir::Const::Poison	Poison
+@@ -13100,6 +13115,7 @@ variant	metal2vulkan::error::Feature::Imageblocks	Imageblocks
+ variant	metal2vulkan::error::Feature::ImplicitLodOutsideFragment	ImplicitLodOutsideFragment
+ variant	metal2vulkan::error::Feature::IndependentBlending	IndependentBlending
+ variant	metal2vulkan::error::Feature::IndirectRenderState	IndirectRenderState
++variant	metal2vulkan::error::Feature::InlineAsm	InlineAsm
+ variant	metal2vulkan::error::Feature::Instruction	Instruction { code: u32 }
+ variant	metal2vulkan::error::Feature::Int64Arithmetic	Int64Arithmetic
+ variant	metal2vulkan::error::Feature::Int64Atomics	Int64Atomics
+diff --git a/crates/metal2vulkan/tests/api_surface.rs b/crates/metal2vulkan/tests/api_surface.rs
+index e59a3ccf4499d456872e2e325b4e582349f0e5a6..b4bc663a0b21b30a7b9c01764c238ac58c07733c 100644
+--- a/crates/metal2vulkan/tests/api_surface.rs
++++ b/crates/metal2vulkan/tests/api_surface.rs
+@@ -225,6 +225,7 @@ surface! {
+         enum ContainmentPolicy N;
+         struct DevicePolicy N;
+         struct ShaderPerf N;
++        static AIR_INLINE_ASM;
+         static ARRAY_BUFFER_ELEMENT_LAYOUT;
+         enum HeapCompressionPolicy N;
+         enum CompletionPolicy N;
+diff --git a/docs/API.md b/docs/API.md
+index 5d9e3e845d5efde0440199865862e306ecac887d..c872eda3cce4c7602cab152e1c7ea630e1cc6fb0 100644
+--- a/docs/API.md
++++ b/docs/API.md
+@@ -3321,6 +3321,14 @@ for it (so no degrade notice says so), the difference is listed here. Most are a
+ undefined or ends the process for, and answers the runtime adds beyond Metal's API. The rustdoc of
+ each item named states the rule in full.
+ 
++**Inline assembly**
++
++- An empty `asm("")` uses `void ()`, empty template and constraint strings, and only
++  the `sideeffect` flag. The AIR reader drops that call after the Metal compiler has
++  optimized the source. The statement has no data or machine instruction to preserve.
++  A loop that depends on concurrent, non-atomic writes has undefined behavior in Metal.
++  Other reachable inline assembly is refused as `Feature::InlineAsm`.
++
+ **Draws and index buffers**
+ 
+ - **An indexed draw past its index buffer draws.** Metal's API validation stops it; the runtime
+diff --git a/docs/REFUSALS.md b/docs/REFUSALS.md
+index 2f89fac60779f214a927c789ceb17e99e61429b3..3cf624d8cd6720f183b8ed4b8c4355bfd8de6b8f 100644
+--- a/docs/REFUSALS.md
++++ b/docs/REFUSALS.md
+@@ -27,7 +27,7 @@ Columns:
+ 
+ | Kind | Variants | With a site | Reach system | Reach app | Reach rare | Reach none | Unassessed |
+ |---|---|---|---|---|---|---|---|
+-| Translator and front-end refusals | 125 | 125 | 6 | 32 | 70 | 17 | 0 |
++| Translator and front-end refusals | 126 | 126 | 6 | 32 | 70 | 18 | 0 |
+ | Runtime gaps | 70 | 70 | 1 | 8 | 45 | 16 | 0 |
+ | Apple-only calls | 5 | 5 | 0 | 0 | 0 | 5 | 0 |
+ | Binder refusals at a device limit | 9 | 9 | 0 | 1 | 7 | 1 | 0 |
+@@ -41,7 +41,7 @@ Columns:
+ 
+ | Kind | `metal-measured` | `metal-documented` | `metal-takes` | `device` | `ours` | `unknown` | `delegated` | `-` |
+ |---|---|---|---|---|---|---|---|---|
+-| Translator and front-end refusals | 0 | 0 | 0 | 48 | 54 | 0 | 0 | 23 |
++| Translator and front-end refusals | 0 | 0 | 0 | 48 | 55 | 0 | 0 | 23 |
+ | Runtime gaps | 0 | 0 | 0 | 0 | 70 | 0 | 0 | 0 |
+ | Apple-only calls | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 5 |
+ | Binder refusals at a device limit | 0 | 0 | 0 | 9 | 0 | 0 | 0 | 0 |
+@@ -67,6 +67,7 @@ Columns:
+ | `StaticInitializer` | A static initializer that cannot be evaluated | every device (not implemented) | `ours` | 1: `crates/metal2vulkan-air/src/error.rs (from)` | `none`: LLVM initializers AIR does not emit |
+ | `Recursion` | Recursion (one variant) | every device (not implemented) | `ours` | 4: `crates/metal2vulkan-air/src/canon/mod.rs (recursion, 2 sites)`, `crates/metal2vulkan-air/src/canon/recursion.rs (dynamic_alloca)` (+1) | `rare`: recursion through visible functions |
+ | `DynamicCall` | Indirect calls, function pointers, visible/intersection function tables (one variant) | every device (no Vulkan mechanism); every device (not implemented) | `ours` | 9: `crates/metal2vulkan-air/src/canon/devirt.rs (record)`, `crates/metal2vulkan-air/src/canon/devirt.rs (site)` (+5) | `rare`: function pointers and function tables |
++| `InlineAsm` | A call to inline assembly (`asm`) that an entry reaches, other than the empty `asm sideeffect "", ""` decode drops | every device (not implemented) | `ours` | 1: `crates/metal2vulkan-air/src/canon/mod.rs (post_check)` | `none`: inline assembly other than the empty asm("") decode drops, which MSL refuses to compile |
+ | `Linking` | Linkage signatures / stitching / dynamic libraries | every device (not implemented) | `ours` | 3: `crates/metal2vulkan-air/src/canon/link.rs (not_implemented)`, `crates/metal2vulkan-air/src/canon/mod.rs (post_check)` (+1) | `rare`: dynamic libraries and linked functions |
+ | `SimdWidth` | Simdgroup width 32 is not achievable for this usage, stage, and device | devices without VkProperty::MetalFragmentSimdgroups; devices without a capability the site computes (`width_needs(stage, st)`) | `device` | 2: `crates/metal2vulkan/src/device/subgroup.rs (subgroup_tier)`, `crates/metal2vulkan/src/lower/simd/mod.rs (finish)` | `app`: simdgroup functions on a device whose subgroups cannot run 32 wide for the use |
+ | `LocalSize` | A local size beyond a device limit on this axis (`None` | every device (no Vulkan mechanism) | `device` | 1: `crates/metal2vulkan/src/bind/dispatch.rs (regions)` | `app`: a threadgroup size past a smaller device's limit |
+@@ -131,7 +132,7 @@ Columns:
+ | `RasterizationRateMap` |  | every device (not implemented) | `ours` | 1: `crates/metal2vulkan/src/lower/fragment/mod.rs (select)` | `rare`: rasterization rate maps |
+ | `GpuEncodedIndirectCommands` |  | devices short of a Vulkan feature the site names; devices without buffer device addresses (`addressed_needs`); every device (no Vulkan mechanism); every device (not implemented) | `ours` | 16: `crates/metal2vulkan/src/bind/replay.rs (preprocess)`, `crates/metal2vulkan/src/bind/replay.rs (replay_preprocess_module)` (+10) | `rare`: indirect command buffers encoded by a kernel |
+ | `VulkanVersion` | The device's Vulkan version is below the 1.2 floor | devices without ApiVersion::V1_2 | `device` | 2: `crates/metal2vulkan/src/ash_interop/query.rs (query)`, `crates/metal2vulkan/src/device/derive.rs (with_deviations)` | `none`: a device below Vulkan 1.2 |
+-| `Constant` | A bitcode constant record outside the typed model (block address, inline asm, `select` and other constant expressions the IR has no form for) | - | `-` | via a helper: 3: `crates/metal2vulkan-air/src/bitcode/constants.rs (record, 2 sites)`, `crates/metal2vulkan/src/error/mod.rs (from)` | `none`: LLVM constant forms AIR does not emit |
++| `Constant` | A bitcode constant record outside the typed model (block address, inline asm, `select` and other constant expressions the IR has no form for) | - | `-` | via a helper: 4: `crates/metal2vulkan-air/src/bitcode/constants.rs (decode)`, `crates/metal2vulkan-air/src/bitcode/constants.rs (record, 2 sites)` (+1) | `none`: LLVM constant forms AIR does not emit |
+ | `Attribute` | An LLVM attribute kind that changes the calling ABI and that AIR does not use (`inalloca`, `preallocated`, `byref`, `nest`, the `swift*` kinds) | - | `-` | via a helper: 2: `crates/metal2vulkan-air/src/bitcode/attrs.rs (known)`, `crates/metal2vulkan/src/error/mod.rs (from)` | `none`: LLVM ABI attributes AIR does not use |
+ | `BitcodeRecord` | A bitcode record LLVM defines in `block` that the typed model does not cover and that has no more specific variant (legacy spellings predating... | - | `-` | via a helper: 11: `crates/metal2vulkan-air/src/bitcode/attrs.rs (decode_lists)`, `crates/metal2vulkan-air/src/bitcode/function.rs (metadata)` (+8) | `none`: bitcode records AIR does not emit |
+ | `SyncScope` | An atomic access or fence in a synchronization scope other than LLVM's built-in `singlethread` and system scopes | - | `-` | via a helper: 2: `crates/metal2vulkan-air/src/bitcode/function.rs (atomic)`, `crates/metal2vulkan/src/error/mod.rs (from)` | `none`: synchronization scopes AIR does not use |
+@@ -201,7 +202,7 @@ Columns:
+ | `AccelerationStructures` | Acceleration structures | every device (runtime piece not built) | `ours` | 1: `crates/metal2vulkan-runtime/src/binding.rs (unexpected)` | `rare`: ray tracing (out of scope by ruling) |
+ | `FeatureEnable` | A feature a created device would enable that the runtime's feature chain has no member for, or whose structure no enabled extension exposes | devices without the feature or extension it names | `ours` | 1: `crates/metal2vulkan-runtime/src/enables.rs (of)` | `none`: device creation with a feature the runtime's chain lacks |
+ | `ExtensionEnable` | An extension a created device would enable that the device lists under none of the names the runtime knows for it | devices without the feature or extension it names | `ours` | 1: `crates/metal2vulkan-runtime/src/enables.rs (of)` | `none`: device creation with an extension under an unknown name |
+-| `Render` | Render pipelines, passes and draws | every device (runtime piece not built) | `ours` | 26: `crates/metal2vulkan-runtime/src/attachment_stand_in.rs (check_copies)`, `crates/metal2vulkan-runtime/src/attachment_stand_in.rs (stand_in_as, 2 sites)` (+19) | `system`: render pass, resolve and attachment forms not built (20 sites: see the appendix) |
++| `Render` | Render pipelines, passes and draws | every device (runtime piece not built) | `ours` | 27: `crates/metal2vulkan-runtime/src/attachment_stand_in.rs (check_copies)`, `crates/metal2vulkan-runtime/src/attachment_stand_in.rs (stand_in_as, 2 sites)` (+20) | `system`: render pass, resolve and attachment forms not built (20 sites: see the appendix) |
+ | `TexelsPastBufferLength` | A texture over a buffer whose texels run past the buffer's length, which Metal makes over bytes its buffer's allocation has past the length (a 2D... | every device (runtime piece not built) | `ours` | 2: `crates/metal2vulkan-runtime/src/buffer_texture.rs (refusal_error)`, `crates/metal2vulkan-runtime/src/texture/surface_depth.rs (surface_depth_twin)` | `rare`: a texture over a buffer past its length |
+ | `OverlappingSurfaceRows` | A texture of an IOSurface plane (`Buffer::new_texture_with_iosurface_plane`, the stand-in for `newTextureWithDescriptor:iosurface:plane:`) whose... | every device (runtime piece not built) | `ours` | 4: `crates/metal2vulkan-runtime/src/blit_plan.rs (plan_texels_rows_copy)`, `crates/metal2vulkan-runtime/src/blit_texture.rs (copy_from_buffer_to_texture)` (+2) | `rare`: an IOSurface plane whose rows overlap |
+ | `MemorylessSurfacePlane` | A texture of an IOSurface plane (`Buffer::new_texture_with_iosurface_plane`, the stand-in for `newTextureWithDescriptor:iosurface:plane:`) whose... | every device (runtime piece not built) | `ours` | 1: `crates/metal2vulkan-runtime/src/buffer_texture.rs (refusal_error)` | `rare`: a memoryless texture over an IOSurface plane |
+@@ -221,7 +222,7 @@ Columns:
+ | `ImageblockMasters` | A draw or tile dispatch whose imageblock is of another size than the pass's, or a draw whose fragment function's layouts are of another alignment... | every device (runtime piece not built) | `ours` | 2: `crates/metal2vulkan-runtime/src/render.rs (draw_resident)`, `crates/metal2vulkan-runtime/src/render/tile_dispatch.rs (dispatch_tiles_resident)` | `rare`: imageblocks of mixed sizes in one pass |
+ | `TileAndFragmentImageblocks` | A render pass that reaches its imageblock storage, from a draw whose fragment function declares an explicit imageblock or a tile dispatch whose... | every device (runtime piece not built) | `ours` | 3: `crates/metal2vulkan-runtime/src/render.rs (draw_resident)`, `crates/metal2vulkan-runtime/src/render/tile_dispatch.rs (dispatch_tiles_resident, 2 sites)` | `rare`: explicit imageblocks shared by tile and fragment functions |
+ | `Metal4Api` | Metal 4's API (`MTL4CommandQueue`, `MTL4CommandBuffer`, `MTL4ArgumentTable`, `MTL4Compiler` and the rest), with the features only its programming... (not scheduled) | every device (runtime piece not built) | `ours` | family audit only: 3: `crates/metal2vulkan-runtime/src/families/features.rs (state)`, `crates/metal2vulkan-runtime/src/families/limits.rs (state)` (+1) | `app`: Metal 4 (the API is missing: METAL-COVERAGE.md) |
+-| `CounterSampleBuffers` | Counter sample buffers (`MTLCounterSampleBuffer`) and the commands that sample into them (not scheduled) | every device (runtime piece not built) | `ours` | family audit only: 1: `crates/metal2vulkan-runtime/src/families/limits.rs (state)` | `app`: GPU counters and timestamps by sample buffer (missing API) |
++| `CounterSampleBuffers` | Counter sample buffers (`MTLCounterSampleBuffer`) and the commands that sample into them (not scheduled) | every device (runtime piece not built) | `ours` | 1: `crates/metal2vulkan-runtime/src/counter_samples.rs (new_timestamp_samples)` | `app`: GPU counters and timestamps by sample buffer (missing API) |
+ | `ResidencySets` | Residency sets (`MTLResidencySet`) (not scheduled) | every device (runtime piece not built) | `ours` | family audit only: 2: `crates/metal2vulkan-runtime/src/families/features.rs (state)`, `crates/metal2vulkan-runtime/src/families/limits.rs (state)` | `app`: residency sets (missing API) |
+ | `TextureAccessCounters` | A sparse texture's access counters (`getTextureAccessCounters:...` and `resetTextureAccessCounters:...` of a blit encoder) (not scheduled) | every device (runtime piece not built) | `ours` | family audit only: 2: `crates/metal2vulkan-runtime/src/families/features.rs (state, 2 sites)` | `rare`: sparse texture access counters |
+ | `IoCommandQueues` | Fast resource loading (not scheduled) | every device (runtime piece not built) | `ours` | family audit only: 2: `crates/metal2vulkan-runtime/src/families/features.rs (state)`, `crates/metal2vulkan-runtime/src/families/limits.rs (state)` | `rare`: fast resource loading (missing API) |
+@@ -322,9 +323,9 @@ Columns:
+ | `EncoderOpen` | An encoder of this command buffer is open | every device (a public call's own check of its arguments) | `metal-measured`: an M4: plain Metal asserts "A command encoder is already encoding to this command buffer" | 2: `crates/metal2vulkan-runtime/src/command_buffer/mod.rs (commit_refusal)`, `crates/metal2vulkan-runtime/src/command_buffer/mod.rs (queue_commit)` | `-` |
+ | `ProtectedEncoder` | A compute or render encoder made, or a blit encoder's first command (`call` names the blit encoder), under protection options 1, 3 or 7... | every device (a public call's own check of its arguments) | `metal-measured`: an M3 Max, macOS 26.7: Metal's process ends, SIGABRT, as the consumer measured | 2: `crates/metal2vulkan-runtime/src/blit.rs (refuse_aborted)`, `crates/metal2vulkan-runtime/src/command_buffer/protection.rs (refuse_protected_encoder)` | `-` |
+ | `EncoderAbandoned` | An encoder of this command buffer was dropped without `end_encoding` | every device (a public call's own check of its arguments) | `metal-documented`: Metal asserts "Command encoder released without endEncoding" | 1: `crates/metal2vulkan-runtime/src/command_buffer/mod.rs (commit_refusal)` | `-` |
+-| `AlreadyCommitted` | The command buffer was already committed | every device (a public call's own check of its arguments) | `metal-documented`: Metal asserts "commit an already committed command buffer" | 4: `crates/metal2vulkan-runtime/src/command_buffer/checks.rs (set_submission_check)`, `crates/metal2vulkan-runtime/src/command_buffer/mod.rs (commit_refusal)` (+2) | `-` |
++| `AlreadyCommitted` | The command buffer was already committed | every device (a public call's own check of its arguments) | `metal-documented`: Metal asserts "commit an already committed command buffer" | 5: `crates/metal2vulkan-runtime/src/command_buffer/checks.rs (set_submission_check)`, `crates/metal2vulkan-runtime/src/command_buffer/mod.rs (commit_refusal)` (+2) | `-` |
+ | `ScheduledSignalAfterCompletion` | A scheduled signal encoded once the command buffer completed, or failed (status `Error`) (`CommandBuffer::encode_signal_event_scheduled`) | every device (a public call's own check of its arguments) | `metal-measured`: an M3 Max, macOS 27.0.1: a segmentation fault in 10 of 15 runs, as the consumer measured | 1: `crates/metal2vulkan-runtime/src/command_buffer/mod.rs (encode_signal_event_scheduled)` | `-` |
+-| `ForeignObject` | An object made by another device | every device (a public call's own check of its arguments) | `unknown`: Metal's answer for an object another device made is unmeasured | 30: `crates/metal2vulkan-runtime/src/argument_encoder.rs (check_device)`, `crates/metal2vulkan-runtime/src/argument_encoder.rs (target)` (+28) | `-` |
++| `ForeignObject` | An object made by another device | every device (a public call's own check of its arguments) | `unknown`: Metal's answer for an object another device made is unmeasured | 31: `crates/metal2vulkan-runtime/src/argument_encoder.rs (check_device)`, `crates/metal2vulkan-runtime/src/argument_encoder.rs (target)` (+28) | `-` |
+ | `DmaBuf` | Dma-bufs a `DmaBufSource` returned (a runtime extension | every device (a public call's own check of its arguments) | `ours`: a runtime extension's own contract: Metal imports no dma-buf | 1: `crates/metal2vulkan-runtime/src/dma_buf.rs (import_from_source)` | `-` |
+ | `WrappedImage` | An image the caller made that cannot be wrapped as a texture of the descriptor (`new_texture_with_vk_image`) | every device (a public call's own check of its arguments) | `ours`: a runtime extension: Metal wraps no Vulkan image | 1: `crates/metal2vulkan-runtime/src/texture/wrapped.rs (new_texture_with_vk_image)` | `-` |
+ | `NotShareable` | A handle of a texture that is not shareable, for which Metal answers nil, an [`Error::Nil`] | every device (a public call's own check of its arguments) | `unknown`: Metal's nil for a texture that is not shareable is unmeasured | 1: `crates/metal2vulkan-runtime/src/texture/shared.rs (new_shared_texture_handle)` | `-` |
+@@ -336,8 +337,8 @@ Columns:
+ | `ImageblockSize` | An imageblock size of more than 1024 cells over more than one row and column, or with a side past 65536, at a compute encoder's... | every device (a public call's own check of its arguments) | `unknown`: plain Metal is held to run the compute form, and the indirect form rests on Metal's API validation; neither measured on a named device | 3: `crates/metal2vulkan-runtime/src/compute.rs (imageblock_size, 2 sites)`, `crates/metal2vulkan-runtime/src/compute.rs (validated_imageblock_size)` | `-` |
+ | `EmptyThreadgroup` | A tile dispatch's threadgroup with no threads along an axis (a compute dispatch of one runs nothing, as plain Metal's) | every device (a public call's own check of its arguments) | `unknown`: Metal's answer for a tile dispatch of no threads along an axis is unmeasured | 1: `crates/metal2vulkan-runtime/src/render/tile_dispatch.rs (dispatch_tiles_resident)` | `-` |
+ | `SizeOutOfRange` | A size past what the call can state | every device (a public call's own check of its arguments) | `unknown`: Metal's answer for a tile dispatch's or mesh draw's axis past 32 bits is unmeasured | 2: `crates/metal2vulkan-runtime/src/render/mesh.rs`, `crates/metal2vulkan-runtime/src/render/tile_dispatch.rs (dispatch_tiles_resident)` | `-` |
+-| `BufferLength` | A buffer of no bytes, or more than the device can hold in one | every device (a public call's own check of its arguments) | `metal-measured`: an Apple M3 Max: newBufferWithLength:0 answers nil | 9: `crates/metal2vulkan-runtime/src/buffer.rs (buffer_of_length)`, `crates/metal2vulkan-runtime/src/buffer.rs (placed_new_buffer)` (+7) | `-` |
+-| `UndefinedValue` | A raw value Metal does not define for this type | every device (a public call's own check of its arguments) | `metal-takes`: an Apple M3 Max: setPurgeableState:99, a value MTLPurgeableState does not define, answers 2, and neither plain Metal nor its API validation refuses it | 7: `crates/metal2vulkan-runtime/src/attributes.rs (from_raw)`, `crates/metal2vulkan-runtime/src/degradation.rs (refuse_private_bit)` (+5) | `-` |
++| `BufferLength` | A buffer of no bytes, or more than the device can hold in one | every device (a public call's own check of its arguments) | `metal-measured`: an Apple M3 Max: newBufferWithLength:0 answers nil | 10: `crates/metal2vulkan-runtime/src/buffer.rs (buffer_of_length)`, `crates/metal2vulkan-runtime/src/buffer.rs (placed_new_buffer)` (+8) | `-` |
++| `UndefinedValue` | A raw value Metal does not define for this type | every device (a public call's own check of its arguments) | `metal-takes`: an Apple M3 Max: setPurgeableState:99, a value MTLPurgeableState does not define, answers 2, and neither plain Metal nor its API validation refuses it | 8: `crates/metal2vulkan-runtime/src/attributes.rs (from_raw)`, `crates/metal2vulkan-runtime/src/degradation.rs (refuse_private_bit)` (+6) | `-` |
+ | `StorageMode` | A storage mode this call does not take (`Memoryless` for a buffer, for one) | every device (a public call's own check of its arguments) | `metal-measured`: an Apple M3 Max: a buffer of the Memoryless mode asserts "Invalid storageMode", the API validation layer off | 14: `crates/metal2vulkan-runtime/src/argument_encoder.rs (target)`, `crates/metal2vulkan-runtime/src/buffer.rs (buffer_class)` (+12) | `-` |
+ | `HandlerAfterCommit` | A handler added after the command buffer was committed | every device (a public call's own check of its arguments) | `metal-documented`: Metal asserts "Completed handler provided after commit call" | 4: `crates/metal2vulkan-runtime/src/command_buffer/mod.rs (add_completed_handler)`, `crates/metal2vulkan-runtime/src/command_buffer/mod.rs (add_scheduled_handler)` (+2) | `-` |
+ | `LengthMismatch` | The given slices' lengths differ | every device (a public call's own check of its arguments) | `ours`: this crate's paired slices: Metal's calls take a count | 8: `crates/metal2vulkan-runtime/src/argument_encoder.rs (set_buffers)`, `crates/metal2vulkan-runtime/src/argument_table.rs (set_buffers_with_strides)` (+5) | `-` |
+@@ -569,6 +570,7 @@ Each refusal's sites, with the function that builds it.
+ - `feature::StaticInitializer`: `crates/metal2vulkan-air/src/error.rs (from)`
+ - `feature::Recursion`: `crates/metal2vulkan-air/src/canon/mod.rs (recursion, 2 sites)`; `crates/metal2vulkan-air/src/canon/recursion.rs (dynamic_alloca)`; `crates/metal2vulkan-air/src/canon/static_init.rs (run)`
+ - `feature::DynamicCall`: `crates/metal2vulkan-air/src/canon/devirt.rs (record)`; `crates/metal2vulkan-air/src/canon/devirt.rs (site)`; `crates/metal2vulkan-air/src/canon/devirt.rs (unfolded_decl)`; `crates/metal2vulkan-air/src/canon/mod.rs (post_check)`; `crates/metal2vulkan-air/src/canon/prune.rs (prune_in)`; `crates/metal2vulkan/src/bind/heap.rs (directory_bytes, 3 sites)`; `crates/metal2vulkan/src/lower/select.rs (route_air)`
++- `feature::InlineAsm`: `crates/metal2vulkan-air/src/canon/mod.rs (post_check)`
+ - `feature::Linking`: `crates/metal2vulkan-air/src/canon/link.rs (not_implemented)`; `crates/metal2vulkan-air/src/canon/mod.rs (post_check)`; `crates/metal2vulkan-air/src/canon/mod.rs (specialize_dynamic)`
+ - `feature::SimdWidth`: `crates/metal2vulkan/src/device/subgroup.rs (subgroup_tier)`; `crates/metal2vulkan/src/lower/simd/mod.rs (finish)`
+ - `feature::LocalSize`: `crates/metal2vulkan/src/bind/dispatch.rs (regions)`
+@@ -633,7 +635,7 @@ Each refusal's sites, with the function that builds it.
+ - `feature::RasterizationRateMap`: `crates/metal2vulkan/src/lower/fragment/mod.rs (select)`
+ - `feature::GpuEncodedIndirectCommands`: `crates/metal2vulkan/src/bind/replay.rs (preprocess)`; `crates/metal2vulkan/src/bind/replay.rs (replay_preprocess_module)`; `crates/metal2vulkan/src/bind/replay/draws.rs (draw_replay_module)`; `crates/metal2vulkan/src/bind/replay/draws.rs (draw_replay_preprocess)`; `crates/metal2vulkan/src/bind/replay/flat.rs (flat_dispatch_module)`; `crates/metal2vulkan/src/bind/replay/merged.rs (draw_merge_module)`; `crates/metal2vulkan/src/lower/access/encode.rs (needs, 2 sites)`; `crates/metal2vulkan/src/lower/access/encode.rs (select_command)`; `crates/metal2vulkan/src/lower/access/mod.rs (plan_replay, 3 sites)`; `crates/metal2vulkan/src/lower/stage_io/plan.rs (merged)`; `crates/metal2vulkan/src/lower/stage_io/plan.rs (param)`; `crates/metal2vulkan/src/pipeline/compile.rs (plan_one, 2 sites)`
+ - `feature::VulkanVersion`: `crates/metal2vulkan/src/ash_interop/query.rs (query)`; `crates/metal2vulkan/src/device/derive.rs (with_deviations)`
+-- `feature::Constant`: `crates/metal2vulkan-air/src/bitcode/constants.rs (record, 2 sites)`; `crates/metal2vulkan/src/error/mod.rs (from)`
++- `feature::Constant`: `crates/metal2vulkan-air/src/bitcode/constants.rs (decode)`; `crates/metal2vulkan-air/src/bitcode/constants.rs (record, 2 sites)`; `crates/metal2vulkan/src/error/mod.rs (from)`
+ - `feature::Attribute`: `crates/metal2vulkan-air/src/bitcode/attrs.rs (known)`; `crates/metal2vulkan/src/error/mod.rs (from)`
+ - `feature::BitcodeRecord`: `crates/metal2vulkan-air/src/bitcode/attrs.rs (decode_lists)`; `crates/metal2vulkan-air/src/bitcode/function.rs (metadata)`; `crates/metal2vulkan-air/src/bitcode/function.rs (symtab)`; `crates/metal2vulkan-air/src/bitcode/metadata.rs (decode, 2 sites)`; `crates/metal2vulkan-air/src/bitcode/metadata.rs (legacy_node)`; `crates/metal2vulkan-air/src/bitcode/module.rs (check_bodies)`; `crates/metal2vulkan-air/src/bitcode/module.rs (function_block)`; `crates/metal2vulkan-air/src/bitcode/module.rs (sub_block)`; `crates/metal2vulkan-air/src/bitcode/module.rs (symtab)`; `crates/metal2vulkan/src/error/mod.rs (from)`
+ - `feature::SyncScope`: `crates/metal2vulkan-air/src/bitcode/function.rs (atomic)`; `crates/metal2vulkan/src/error/mod.rs (from)`
+@@ -698,7 +700,7 @@ Each refusal's sites, with the function that builds it.
+ - `gap::AccelerationStructures`: `crates/metal2vulkan-runtime/src/binding.rs (unexpected)`
+ - `gap::FeatureEnable`: `crates/metal2vulkan-runtime/src/enables.rs (of)`
+ - `gap::ExtensionEnable`: `crates/metal2vulkan-runtime/src/enables.rs (of)`
+-- `gap::Render`: `crates/metal2vulkan-runtime/src/attachment_stand_in.rs (check_copies)`; `crates/metal2vulkan-runtime/src/attachment_stand_in.rs (stand_in_as, 2 sites)`; `crates/metal2vulkan-runtime/src/buffer_texture.rs (attachment_twin)`; `crates/metal2vulkan-runtime/src/color_resolve.rs (of_resolve)`; `crates/metal2vulkan-runtime/src/color_resolve.rs (plan, 2 sites)`; `crates/metal2vulkan-runtime/src/depth_stencil_scratch.rs (check_sizes)`; `crates/metal2vulkan-runtime/src/kept_bytes.rs (settle)`; `crates/metal2vulkan-runtime/src/linear_attachment.rs (settle)`; `crates/metal2vulkan-runtime/src/pipeline/render.rs (imageblock_sample_length)`; `crates/metal2vulkan-runtime/src/render.rs (check_pipeline)`; `crates/metal2vulkan-runtime/src/render.rs (draw_resident)`; `crates/metal2vulkan-runtime/src/render.rs (next_instance)`; `crates/metal2vulkan-runtime/src/render/tile_dispatch.rs (scratch)`; `crates/metal2vulkan-runtime/src/render_pass.rs (attachment_format)`; `crates/metal2vulkan-runtime/src/render_pass.rs (depth_stencil)`; `crates/metal2vulkan-runtime/src/render_pass.rs (layout)`; `crates/metal2vulkan-runtime/src/render_pass.rs (target, 2 sites)`; `crates/metal2vulkan-runtime/src/resolve.rs (attach)`; `crates/metal2vulkan-runtime/src/resolve.rs (color_copy)`; `crates/metal2vulkan-runtime/src/resolve.rs (destination, 3 sites)`; `crates/metal2vulkan-runtime/src/resolve.rs (keep_samples)`
++- `gap::Render`: `crates/metal2vulkan-runtime/src/attachment_stand_in.rs (check_copies)`; `crates/metal2vulkan-runtime/src/attachment_stand_in.rs (stand_in_as, 2 sites)`; `crates/metal2vulkan-runtime/src/buffer_texture.rs (attachment_twin)`; `crates/metal2vulkan-runtime/src/color_resolve.rs (of_resolve)`; `crates/metal2vulkan-runtime/src/color_resolve.rs (plan, 2 sites)`; `crates/metal2vulkan-runtime/src/depth_stencil_scratch.rs (check_sizes)`; `crates/metal2vulkan-runtime/src/kept_bytes.rs (settle)`; `crates/metal2vulkan-runtime/src/linear_attachment.rs (settle)`; `crates/metal2vulkan-runtime/src/pipeline/render.rs (imageblock_sample_length)`; `crates/metal2vulkan-runtime/src/render.rs (check_pipeline)`; `crates/metal2vulkan-runtime/src/render.rs (draw_resident)`; `crates/metal2vulkan-runtime/src/render.rs (next_instance)`; `crates/metal2vulkan-runtime/src/render/tile_dispatch.rs (scratch)`; `crates/metal2vulkan-runtime/src/render_pass.rs (attachment_format)`; `crates/metal2vulkan-runtime/src/render_pass.rs (depth_stencil)`; `crates/metal2vulkan-runtime/src/render_pass.rs (layout)`; `crates/metal2vulkan-runtime/src/render_pass.rs (target, 2 sites)`; `crates/metal2vulkan-runtime/src/render_state.rs (set_depth_bounds)`; `crates/metal2vulkan-runtime/src/resolve.rs (attach)`; `crates/metal2vulkan-runtime/src/resolve.rs (color_copy)`; `crates/metal2vulkan-runtime/src/resolve.rs (destination, 3 sites)`; `crates/metal2vulkan-runtime/src/resolve.rs (keep_samples)`
+ - `gap::TexelsPastBufferLength`: `crates/metal2vulkan-runtime/src/buffer_texture.rs (refusal_error)`; `crates/metal2vulkan-runtime/src/texture/surface_depth.rs (surface_depth_twin)`
+ - `gap::OverlappingSurfaceRows`: `crates/metal2vulkan-runtime/src/blit_plan.rs (plan_texels_rows_copy)`; `crates/metal2vulkan-runtime/src/blit_texture.rs (copy_from_buffer_to_texture)`; `crates/metal2vulkan-runtime/src/blit_texture.rs (texel_copies)`; `crates/metal2vulkan-runtime/src/buffer_texture.rs (refusal_error)`
+ - `gap::MemorylessSurfacePlane`: `crates/metal2vulkan-runtime/src/buffer_texture.rs (refusal_error)`
+@@ -718,7 +720,7 @@ Each refusal's sites, with the function that builds it.
+ - `gap::ImageblockMasters`: `crates/metal2vulkan-runtime/src/render.rs (draw_resident)`; `crates/metal2vulkan-runtime/src/render/tile_dispatch.rs (dispatch_tiles_resident)`
+ - `gap::TileAndFragmentImageblocks`: `crates/metal2vulkan-runtime/src/render.rs (draw_resident)`; `crates/metal2vulkan-runtime/src/render/tile_dispatch.rs (dispatch_tiles_resident, 2 sites)`
+ - `gap::Metal4Api`: `crates/metal2vulkan-runtime/src/families/features.rs (state)`; `crates/metal2vulkan-runtime/src/families/limits.rs (state)`; `crates/metal2vulkan-runtime/src/families/mod.rs (audit)`
+-- `gap::CounterSampleBuffers`: `crates/metal2vulkan-runtime/src/families/limits.rs (state)`
++- `gap::CounterSampleBuffers`: `crates/metal2vulkan-runtime/src/counter_samples.rs (new_timestamp_samples)`
+ - `gap::ResidencySets`: `crates/metal2vulkan-runtime/src/families/features.rs (state)`; `crates/metal2vulkan-runtime/src/families/limits.rs (state)`
+ - `gap::TextureAccessCounters`: `crates/metal2vulkan-runtime/src/families/features.rs (state, 2 sites)`
+ - `gap::IoCommandQueues`: `crates/metal2vulkan-runtime/src/families/features.rs (state)`; `crates/metal2vulkan-runtime/src/families/limits.rs (state)`
+@@ -789,9 +791,9 @@ Each refusal's sites, with the function that builds it.
+ - `invalid::EncoderOpen`: `crates/metal2vulkan-runtime/src/command_buffer/mod.rs (commit_refusal)`; `crates/metal2vulkan-runtime/src/command_buffer/mod.rs (queue_commit)`
+ - `invalid::ProtectedEncoder`: `crates/metal2vulkan-runtime/src/blit.rs (refuse_aborted)`; `crates/metal2vulkan-runtime/src/command_buffer/protection.rs (refuse_protected_encoder)`
+ - `invalid::EncoderAbandoned`: `crates/metal2vulkan-runtime/src/command_buffer/mod.rs (commit_refusal)`
+-- `invalid::AlreadyCommitted`: `crates/metal2vulkan-runtime/src/command_buffer/checks.rs (set_submission_check)`; `crates/metal2vulkan-runtime/src/command_buffer/mod.rs (commit_refusal)`; `crates/metal2vulkan-runtime/src/command_buffer/mod.rs (encode_signal_event_scheduled)`; `crates/metal2vulkan-runtime/src/command_buffer/mod.rs (refusal)`
++- `invalid::AlreadyCommitted`: `crates/metal2vulkan-runtime/src/command_buffer/checks.rs (set_submission_check)`; `crates/metal2vulkan-runtime/src/command_buffer/mod.rs (commit_refusal)`; `crates/metal2vulkan-runtime/src/command_buffer/mod.rs (encode_signal_event_scheduled, 2 sites)`; `crates/metal2vulkan-runtime/src/command_buffer/mod.rs (refusal)`
+ - `invalid::ScheduledSignalAfterCompletion`: `crates/metal2vulkan-runtime/src/command_buffer/mod.rs (encode_signal_event_scheduled)`
+-- `invalid::ForeignObject`: `crates/metal2vulkan-runtime/src/argument_encoder.rs (check_device)`; `crates/metal2vulkan-runtime/src/argument_encoder.rs (target)`; `crates/metal2vulkan-runtime/src/binary_archive/mod.rs (check)`; `crates/metal2vulkan-runtime/src/buffer_descriptor.rs (new_buffer_with_descriptor)`; `crates/metal2vulkan-runtime/src/buffer_descriptor.rs (shared_place)`; `crates/metal2vulkan-runtime/src/command_buffer/mod.rs (encode_signal_event_scheduled)`; `crates/metal2vulkan-runtime/src/command_buffer/mod.rs (event_command)`; `crates/metal2vulkan-runtime/src/dynamic_library.rs (new_dynamic_library)`; `crates/metal2vulkan-runtime/src/encoder.rs (check_device)`; `crates/metal2vulkan-runtime/src/function_table.rs (function_handle)`; `crates/metal2vulkan-runtime/src/indirect_command_buffer.rs (check_patches)`; `crates/metal2vulkan-runtime/src/indirect_command_buffer.rs (draw_indexed_primitives)`; `crates/metal2vulkan-runtime/src/indirect_command_buffer.rs (set_buffer)`; `crates/metal2vulkan-runtime/src/indirect_command_buffer.rs (set_compute_pipeline_state)`; `crates/metal2vulkan-runtime/src/indirect_command_buffer.rs (set_depth_stencil_state)`; `crates/metal2vulkan-runtime/src/indirect_command_buffer.rs (set_render_pipeline_state)`; `crates/metal2vulkan-runtime/src/pipeline/additions.rs (added)`; `crates/metal2vulkan-runtime/src/pipeline/additions.rs (ignored)`; `crates/metal2vulkan-runtime/src/pipeline/mod.rs (new_compute_pipeline_state_with_function)`; `crates/metal2vulkan-runtime/src/pipeline/mod.rs (new_compute_pipeline_state_with_function_and_reflection)`; `crates/metal2vulkan-runtime/src/rate_map.rs (copy_parameter_data_to_buffer)`; `crates/metal2vulkan-runtime/src/rate_mapped_pass.rs (check_descriptor)`; `crates/metal2vulkan-runtime/src/render_pass.rs (layout)`; `crates/metal2vulkan-runtime/src/render_pass.rs (target)`; `crates/metal2vulkan-runtime/src/resolve.rs (destination)`; `crates/metal2vulkan-runtime/src/sparse/encoder.rs (sparse)`; `crates/metal2vulkan-runtime/src/sparse/encoder.rs (update_fence)`; `crates/metal2vulkan-runtime/src/sparse/encoder.rs (update_texture_mapping_indirect)`; `crates/metal2vulkan-runtime/src/sparse/encoder.rs (wait_for_fence)`; `crates/metal2vulkan-runtime/src/texture/shared.rs (new_shared_texture_with_handle)`
++- `invalid::ForeignObject`: `crates/metal2vulkan-runtime/src/argument_encoder.rs (check_device)`; `crates/metal2vulkan-runtime/src/argument_encoder.rs (target)`; `crates/metal2vulkan-runtime/src/binary_archive/mod.rs (check)`; `crates/metal2vulkan-runtime/src/buffer_descriptor.rs (new_buffer_with_descriptor)`; `crates/metal2vulkan-runtime/src/buffer_descriptor.rs (shared_place)`; `crates/metal2vulkan-runtime/src/command_buffer/mod.rs (encode_signal_event_scheduled)`; `crates/metal2vulkan-runtime/src/command_buffer/mod.rs (event_command)`; `crates/metal2vulkan-runtime/src/dynamic_library.rs (new_dynamic_library)`; `crates/metal2vulkan-runtime/src/encoder.rs (check_device)`; `crates/metal2vulkan-runtime/src/function_table.rs (function_handle, 2 sites)`; `crates/metal2vulkan-runtime/src/indirect_command_buffer.rs (check_patches)`; `crates/metal2vulkan-runtime/src/indirect_command_buffer.rs (draw_indexed_primitives)`; `crates/metal2vulkan-runtime/src/indirect_command_buffer.rs (set_buffer)`; `crates/metal2vulkan-runtime/src/indirect_command_buffer.rs (set_compute_pipeline_state)`; `crates/metal2vulkan-runtime/src/indirect_command_buffer.rs (set_depth_stencil_state)`; `crates/metal2vulkan-runtime/src/indirect_command_buffer.rs (set_render_pipeline_state)`; `crates/metal2vulkan-runtime/src/pipeline/additions.rs (added)`; `crates/metal2vulkan-runtime/src/pipeline/additions.rs (ignored)`; `crates/metal2vulkan-runtime/src/pipeline/mod.rs (new_compute_pipeline_state_with_function)`; `crates/metal2vulkan-runtime/src/pipeline/mod.rs (new_compute_pipeline_state_with_function_and_reflection)`; `crates/metal2vulkan-runtime/src/rate_map.rs (copy_parameter_data_to_buffer)`; `crates/metal2vulkan-runtime/src/rate_mapped_pass.rs (check_descriptor)`; `crates/metal2vulkan-runtime/src/render_pass.rs (layout)`; `crates/metal2vulkan-runtime/src/render_pass.rs (target)`; `crates/metal2vulkan-runtime/src/resolve.rs (destination)`; `crates/metal2vulkan-runtime/src/sparse/encoder.rs (sparse)`; `crates/metal2vulkan-runtime/src/sparse/encoder.rs (update_fence)`; `crates/metal2vulkan-runtime/src/sparse/encoder.rs (update_texture_mapping_indirect)`; `crates/metal2vulkan-runtime/src/sparse/encoder.rs (wait_for_fence)`; `crates/metal2vulkan-runtime/src/texture/shared.rs (new_shared_texture_with_handle)`
+ - `invalid::DmaBuf`: `crates/metal2vulkan-runtime/src/dma_buf.rs (import_from_source)`
+ - `invalid::WrappedImage`: `crates/metal2vulkan-runtime/src/texture/wrapped.rs (new_texture_with_vk_image)`
+ - `invalid::NotShareable`: `crates/metal2vulkan-runtime/src/texture/shared.rs (new_shared_texture_handle)`
+@@ -803,8 +805,8 @@ Each refusal's sites, with the function that builds it.
+ - `invalid::ImageblockSize`: `crates/metal2vulkan-runtime/src/compute.rs (imageblock_size, 2 sites)`; `crates/metal2vulkan-runtime/src/compute.rs (validated_imageblock_size)`
+ - `invalid::EmptyThreadgroup`: `crates/metal2vulkan-runtime/src/render/tile_dispatch.rs (dispatch_tiles_resident)`
+ - `invalid::SizeOutOfRange`: `crates/metal2vulkan-runtime/src/render/mesh.rs`; `crates/metal2vulkan-runtime/src/render/tile_dispatch.rs (dispatch_tiles_resident)`
+-- `invalid::BufferLength`: `crates/metal2vulkan-runtime/src/buffer.rs (buffer_of_length)`; `crates/metal2vulkan-runtime/src/buffer.rs (placed_new_buffer)`; `crates/metal2vulkan-runtime/src/buffer.rs (unzeroed_buffer_with)`; `crates/metal2vulkan-runtime/src/buffer_descriptor.rs (buffer_over_host_memory)`; `crates/metal2vulkan-runtime/src/buffer_descriptor.rs (copied_buffer)`; `crates/metal2vulkan-runtime/src/buffer_descriptor.rs (host_window)`; `crates/metal2vulkan-runtime/src/heap.rs (check_length)`; `crates/metal2vulkan-runtime/src/heap.rs (new_buffer)`; `crates/metal2vulkan-runtime/src/wrapped_buffer.rs (new_buffer_with_vk_buffer)`
+-- `invalid::UndefinedValue`: `crates/metal2vulkan-runtime/src/attributes.rs (from_raw)`; `crates/metal2vulkan-runtime/src/degradation.rs (refuse_private_bit)`; `crates/metal2vulkan-runtime/src/heap.rs (from_raw)`; `crates/metal2vulkan-runtime/src/render_values.rs (undefined)`; `crates/metal2vulkan-runtime/src/sparse/mod.rs (undefined)`; `crates/metal2vulkan-runtime/src/values.rs (undefined)`; `crates/metal2vulkan-runtime/src/visibility.rs (from_raw)`
++- `invalid::BufferLength`: `crates/metal2vulkan-runtime/src/buffer.rs (buffer_of_length)`; `crates/metal2vulkan-runtime/src/buffer.rs (placed_new_buffer)`; `crates/metal2vulkan-runtime/src/buffer.rs (unzeroed_buffer_with)`; `crates/metal2vulkan-runtime/src/buffer_descriptor.rs (buffer_over_host_memory)`; `crates/metal2vulkan-runtime/src/buffer_descriptor.rs (copied_buffer)`; `crates/metal2vulkan-runtime/src/buffer_descriptor.rs (host_window)`; `crates/metal2vulkan-runtime/src/counter_samples.rs (new_timestamp_samples)`; `crates/metal2vulkan-runtime/src/heap.rs (check_length)`; `crates/metal2vulkan-runtime/src/heap.rs (new_buffer)`; `crates/metal2vulkan-runtime/src/wrapped_buffer.rs (new_buffer_with_vk_buffer)`
++- `invalid::UndefinedValue`: `crates/metal2vulkan-runtime/src/attributes.rs (from_raw)`; `crates/metal2vulkan-runtime/src/degradation.rs (refuse_private_bit)`; `crates/metal2vulkan-runtime/src/heap.rs (from_raw)`; `crates/metal2vulkan-runtime/src/render_state.rs (set_depth_bounds)`; `crates/metal2vulkan-runtime/src/render_values.rs (undefined)`; `crates/metal2vulkan-runtime/src/sparse/mod.rs (undefined)`; `crates/metal2vulkan-runtime/src/values.rs (undefined)`; `crates/metal2vulkan-runtime/src/visibility.rs (from_raw)`
+ - `invalid::StorageMode`: `crates/metal2vulkan-runtime/src/argument_encoder.rs (target)`; `crates/metal2vulkan-runtime/src/buffer.rs (buffer_class)`; `crates/metal2vulkan-runtime/src/buffer_descriptor.rs (buffer_over_host_memory)`; `crates/metal2vulkan-runtime/src/heap.rs (heap_with_token)`; `crates/metal2vulkan-runtime/src/heap.rs (new_sparse_heap)`; `crates/metal2vulkan-runtime/src/heap.rs (no_copy_heap_with_token)`; `crates/metal2vulkan-runtime/src/indirect_command_buffer.rs (new_indirect_command_buffer)`; `crates/metal2vulkan-runtime/src/rate_map.rs (copy_parameter_data_to_buffer)`; `crates/metal2vulkan-runtime/src/texture.rs (check_viewable)`; `crates/metal2vulkan-runtime/src/texture.rs (host_copy)`; `crates/metal2vulkan-runtime/src/texture/heap.rs (heap_layout)`; `crates/metal2vulkan-runtime/src/texture/shared.rs (new_shared_texture)`; `crates/metal2vulkan-runtime/src/texture/wrapped.rs (new_texture_with_vk_image)`; `crates/metal2vulkan-runtime/src/wrapped_buffer.rs (new_buffer_with_vk_buffer)`
+ - `invalid::HandlerAfterCommit`: `crates/metal2vulkan-runtime/src/command_buffer/mod.rs (add_completed_handler)`; `crates/metal2vulkan-runtime/src/command_buffer/mod.rs (add_scheduled_handler)`; `crates/metal2vulkan-runtime/src/command_buffer/mod.rs (add_submission_handler)`; `crates/metal2vulkan-runtime/src/executed_commands.rs (add_executed_commands_handler)`
+ - `invalid::LengthMismatch`: `crates/metal2vulkan-runtime/src/argument_encoder.rs (set_buffers)`; `crates/metal2vulkan-runtime/src/argument_table.rs (set_buffers_with_strides)`; `crates/metal2vulkan-runtime/src/argument_table.rs (set_samplers)`; `crates/metal2vulkan-runtime/src/buffer_descriptor.rs (new_buffer_with_descriptor, 2 sites)`; `crates/metal2vulkan-runtime/src/render/table_facts.rs (check_samplers)`; `crates/metal2vulkan-runtime/src/render/table_facts.rs (set_buffers)`; `crates/metal2vulkan-runtime/src/sparse/mod.rs (convert_sparse_pixel_regions)`
+diff --git a/scripts/refusal-surface/reach.tsv b/scripts/refusal-surface/reach.tsv
+index 945155d9ebcb758ffeba6c8be112f21f269dbb22..c30f98403f1328e76cbafcb39152e7e0d327bd8f 100644
+--- a/scripts/refusal-surface/reach.tsv
++++ b/scripts/refusal-surface/reach.tsv
+@@ -14,6 +14,7 @@ feature	AgxUnmodeled	rare	Apple's own libraries' AGX intrinsics
+ feature	StaticInitializer	none	LLVM initializers AIR does not emit
+ feature	Recursion	rare	recursion through visible functions
+ feature	DynamicCall	rare	function pointers and function tables
++feature	InlineAsm	none	inline assembly other than the empty asm("") decode drops, which MSL refuses to compile
+ feature	Linking	rare	dynamic libraries and linked functions
+ feature	SimdWidth	app	simdgroup functions on a device whose subgroups cannot run 32 wide for the use
+ feature	LocalSize	app	a threadgroup size past a smaller device's limit

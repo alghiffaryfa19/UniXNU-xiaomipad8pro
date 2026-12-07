@@ -1,0 +1,225 @@
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -1619,6 +1619,7 @@
+ - (NSUInteger)length {return nmb_buffer_length(_handle);}
+ - (void *)contents {return nmb_buffer_contents(_handle);}
+ - (uint64_t)gpuAddress {return nmb_buffer_gpu_address(_handle);}
++- (MTLBufferSparseTier)sparseBufferTier {return MTLBufferSparseTierNone;}
+ - (MTLResourceOptions)resourceOptions {return _options;}
+ - (MTLStorageMode)storageMode {return (MTLStorageMode)((_options&MTLResourceStorageModeMask)>>MTLResourceStorageModeShift);}
+ - (MTLCPUCacheMode)cpuCacheMode {return (MTLCPUCacheMode)((_options&MTLResourceCPUCacheModeMask)>>MTLResourceCPUCacheModeShift);}
+@@ -2008,8 +2009,12 @@
+  while(down*4u<height)down<<=1;
+  return (size_t)across*down*8;
+ }
+-static bool textureDescriptor(MTLTextureDescriptor *d,NmbTextureDescriptor *out) {
+- if(!d)return false;
++static bool refusesPlacementSparseTexture(MTLTextureDescriptor *d) {
++ if(![d respondsToSelector:@selector(placementSparsePageSize)] || !d.placementSparsePageSize)return false;
++ NBLOG(@"native-metal: placement sparse textures are unsupported");
++ return true;
++}
++static void decodeTextureDescriptor(MTLTextureDescriptor *d,NmbTextureDescriptor *out) {
+  *out={(uint64_t)d.textureType,(uint64_t)d.pixelFormat,d.width,d.height,d.depth,d.mipmapLevelCount,d.sampleCount,d.arrayLength,(uint64_t)d.usage,(uint64_t)d.resourceOptions,
+        textureRotation(d),textureFlag(d,"framebufferOnly"),textureFlag(d,"isDrawable")};
+  if(isPvrtc(out->format)) {
+@@ -2017,6 +2022,11 @@
+   if(!told.exchange(true)){const char *note="native-metal: PVRTC textures are made RGBA8 and decoded on the CPU\n";(void)!write(2,note,strlen(note));}
+   out->format=pvrtcCarrier(out->format);out->usage|=MTLTextureUsageShaderRead;
+  }
++}
++static bool textureDescriptor(MTLTextureDescriptor *d,NmbTextureDescriptor *out,const char *operation=nullptr) {
++ if(!d){if(operation)NBLOG(@"native-metal: %s refused: no descriptor",operation);return false;}
++ if(refusesPlacementSparseTexture(d))return false;
++ decodeTextureDescriptor(d,out);
+  return true;
+ }
+ // UniXNU-piano (0014): a Memoryless texture request is honored by backing the texture as device-local (private) with the same
+@@ -2048,7 +2058,7 @@
+ }
+ extern "C" uint64_t nmb_device_linear_texel_size(const NmbDevice *,uint64_t);
+ static bool sharedTextureShape(MTLTextureDescriptor *d) {
+- return d && d.textureType==MTLTextureType2D && d.width && d.height &&
++ return d && !refusesPlacementSparseTexture(d) && d.textureType==MTLTextureType2D && d.width && d.height &&
+         d.width<=IOSurfaceGetPropertyMaximum(kIOSurfaceWidth) && d.height<=IOSurfaceGetPropertyMaximum(kIOSurfaceHeight) &&
+         d.depth==1 && d.mipmapLevelCount==1 && d.arrayLength==1 && d.sampleCount==1 &&
+         (d.storageMode==MTLStorageModeShared || d.storageMode==MTLStorageModePrivate);
+@@ -2129,6 +2139,10 @@
+ - (void)dealloc {_residency.reset();nmb_texture_release(_handle);if(_surface){if(_counted)IOSurfaceDecrementUseCount(_surface);CFRelease(_surface);}}
+ - (void)countUse {if(_surface && !_counted && gCountsSurfaceUse){IOSurfaceIncrementUseCount(_surface);_counted=YES;}}
+ - (MTLTextureType)textureType {return (MTLTextureType)_descriptor.type;}
++- (BOOL)isSparse {return NO;}
++- (NSUInteger)firstMipmapInTail {return 0;}
++- (NSUInteger)tailSizeInBytes {return 0;}
++- (MTLTextureSparseTier)sparseTextureTier {return MTLTextureSparseTierNone;}
+ - (uint32_t)swizzleKey {
+  auto lease=[self residentLease];
+  const NmbTexture *texture=lease?lease->handle:[self hasResidency]?nullptr:self.handle;
+@@ -2284,7 +2298,7 @@
+  // UniXNU-piano (0012): a nil here was silent; the reason is on the log with the rest.
+  if(!buffer){NBLOG(@"native-metal: texture over buffer refused: no buffer");return nil;}
+  NmbTextureDescriptor descriptor;
+- if(!textureDescriptor(d,&descriptor)){NBLOG(@"native-metal: texture over buffer refused: no descriptor");return nil;}
++ if(!textureDescriptor(d,&descriptor,"texture over buffer"))return nil;
+  NmbTexture *handle=allocationWithReclaim("texture over buffer",[&]{return nmb_texture_new_on_buffer(buffer.handle,&descriptor,offset,row,surface);});
+  if(!handle){NBLOG(@"native-metal: texture over buffer refused: %@",lastError());return nil;}
+  NBTexture *texture=[NBTexture new];texture.handle=handle;nmb_texture_describe(handle,&descriptor);texture.descriptor=descriptor;
+@@ -2360,7 +2374,7 @@
+ }
+ - (id<MTLTexture>)newLinearTextureWithDescriptor:(MTLTextureDescriptor *)d offset:(NSUInteger)offset bytesPerRow:(NSUInteger)row bytesPerImage:(NSUInteger)image {
+  NmbTextureDescriptor descriptor;
+- if(!textureDescriptor(d,&descriptor)){NBLOG(@"native-metal: linear texture refused: no descriptor");return nil;}
++ if(!textureDescriptor(d,&descriptor,"linear texture"))return nil;
+  NmbTexture *handle=allocationWithReclaim("linear texture",[&]{return nmb_texture_new_linear(self.handle,&descriptor,offset,row,image);});
+  if(!handle){NBLOG(@"native-metal: linear texture refused: %@",lastError());return nil;}
+  NBTexture *texture=[NBTexture new];texture.handle=handle;nmb_texture_describe(handle,&descriptor);texture.descriptor=descriptor;
+@@ -5712,6 +5726,10 @@
+  id<MTLBlitCommandEncoder> encoder=[self blitCommandEncoder];
+  samplePassBoundaries((NBEncoder *)encoder,d.sampleBufferAttachments);
+  return encoder;
++}
++- (id<MTLResourceStateCommandEncoder>)resourceStateCommandEncoder {return nil;}
++- (id<MTLResourceStateCommandEncoder>)resourceStateCommandEncoderWithDescriptor:(MTLResourceStatePassDescriptor *)descriptor {
++ (void)descriptor;return nil;
+ }
+ - (id<MTLParallelRenderCommandEncoder>)parallelRenderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)descriptor {
+  if(!descriptor){[self refuse:@"a parallel render pass descriptor is required"];return nil;}
+@@ -6760,7 +6778,7 @@
+ }
+ + (instancetype)layoutWithDescriptor:(MTLTextureDescriptor *)d {
+  NSUInteger bytes=0,width=0,height=0;
+- if(!d||!dvmBlockFormat(d.pixelFormat,bytes,width,height))return nil;
++ if(!d || refusesPlacementSparseTexture(d) || !dvmBlockFormat(d.pixelFormat,bytes,width,height))return nil;
+  DVMLinearTextureLayout *layout=[self new];
+  layout->_block=bytes;layout->_bw=width;layout->_bh=height;
+  layout->_width=std::max<NSUInteger>(d.width,1);layout->_height=std::max<NSUInteger>(d.height,1);
+@@ -6895,7 +6913,7 @@
+ }
+ - (id<MTLTexture>)textureWithDescriptor:(MTLTextureDescriptor *)d offset:(uint64_t)offset {
+  NmbTextureDescriptor descriptor;
+- if(!textureDescriptor(d,&descriptor)){NBLOG(@"native-metal: heap texture refused: no descriptor");return nil;}
++ if(!textureDescriptor(d,&descriptor,"heap texture"))return nil;
+  // UniXNU-piano (0014): a memoryless ask from a heap is backed as private too, the placement at its offset included.
+  const bool memoryless=asksMemoryless(descriptor);
+  if(memoryless)backMemorylessAsPrivate(descriptor);
+@@ -7580,7 +7598,66 @@
+ - (BOOL)supportsRaytracingFromRender {return NO;}
+ - (BOOL)supportsPrimitiveMotionBlur {return NO;}
+ - (BOOL)supportsPullModelInterpolation {return NO;}
++// The sparse region helpers work on caller-supplied extents without querying the device.
++static NSUInteger sparseCeilDiv(NSUInteger pixels,NSUInteger tile) {
++ return pixels/tile+(pixels%tile!=0);
++}
++static void pixelAxisToSparseTiles(NSUInteger start,NSUInteger length,NSUInteger tile,bool inward,
++                                   NSUInteger &first,NSUInteger &count) {
++ const NSUInteger end=start+length;
++ if(inward) {
++  first=sparseCeilDiv(start,tile);
++  // Metal computes this span in unsigned pixels before dividing by tile size.
++  count=(end/tile*tile-first*tile)/tile;
++ } else {
++  first=start/tile;
++  count=sparseCeilDiv(end,tile)-first;
++ }
++}
++
++// The NativeAdreno Vulkan ICD exposes neither sparse binding nor sparse residency.
++// Override the legacy _MTLDevice capability queries on the bridge device as well.
++- (BOOL)supportsSparseTextures {return NO;}
++- (BOOL)supportsSparseHeaps {return NO;}
++- (BOOL)supportsSparseDepthAttachments {return NO;}
++- (BOOL)supportsMTL4PlacementSparse {return NO;}
++- (NSUInteger)sparseTexturesSupport {return 0;}
+ - (BOOL)supportsPlacementSparseTextures {return NO;}
++- (BOOL)supportsPlacementSparse {return NO;}
++- (NSUInteger)sparseTileSizeInBytes {return 0;}
++- (NSUInteger)sparseTileSizeInBytesForSparsePageSize:(MTLSparsePageSize)pageSize {
++ (void)pageSize;return 0;
++}
++- (MTLSize)sparseTileSizeWithTextureType:(MTLTextureType)type pixelFormat:(MTLPixelFormat)format sampleCount:(NSUInteger)samples {
++ (void)type;(void)format;(void)samples;return {};
++}
++- (MTLSize)sparseTileSizeWithTextureType:(MTLTextureType)type pixelFormat:(MTLPixelFormat)format sampleCount:(NSUInteger)samples
++                         sparsePageSize:(MTLSparsePageSize)pageSize {
++ (void)type;(void)format;(void)samples;(void)pageSize;return {};
++}
++- (void)convertSparsePixelRegions:(const MTLRegion *)pixels toTileRegions:(MTLRegion *)tiles withTileSize:(MTLSize)tile
++                    alignmentMode:(MTLSparseTextureRegionAlignmentMode)mode numRegions:(NSUInteger)count {
++ if(!pixels || !tiles || !tile.width || !tile.height || !tile.depth)return;
++ if(mode!=MTLSparseTextureRegionAlignmentModeInward && mode!=MTLSparseTextureRegionAlignmentModeOutward)return;
++ const bool inward=mode==MTLSparseTextureRegionAlignmentModeInward;
++ for(NSUInteger i=0;i<count;++i) {
++  const MTLRegion &pixel=pixels[i];
++  MTLRegion result;
++  pixelAxisToSparseTiles(pixel.origin.x,pixel.size.width,tile.width,inward,result.origin.x,result.size.width);
++  pixelAxisToSparseTiles(pixel.origin.y,pixel.size.height,tile.height,inward,result.origin.y,result.size.height);
++  pixelAxisToSparseTiles(pixel.origin.z,pixel.size.depth,tile.depth,inward,result.origin.z,result.size.depth);
++  tiles[i]=result;
++ }
++}
++- (void)convertSparseTileRegions:(const MTLRegion *)tiles toPixelRegions:(MTLRegion *)pixels withTileSize:(MTLSize)tile
++                       numRegions:(NSUInteger)count {
++ if(!tiles || !pixels)return;
++ for(NSUInteger i=0;i<count;++i) {
++  const MTLRegion &region=tiles[i];
++  pixels[i]=MTLRegionMake3D(region.origin.x*tile.width,region.origin.y*tile.height,region.origin.z*tile.depth,
++                             region.size.width*tile.width,region.size.height*tile.height,region.size.depth*tile.depth);
++ }
++}
+ - (BOOL)supportsSummaryStatisticsSampleBuffers {return NO;}
+ - (BOOL)supportsPerStageCounterSampling {return NO;}
+ - (BOOL)supportsNonPrimitiveCounterSampling {return nmb_timestamp_frequency(gDevice)!=0;}
+@@ -7732,6 +7809,12 @@
+ }
+ - (id<MTLHeap>)newHeapWithDescriptor:(MTLHeapDescriptor *)d {
+  if(!d)return nil;
++ if(d.type==MTLHeapTypeSparse ||
++    (d.type==MTLHeapTypePlacement && [d respondsToSelector:@selector(maxCompatiblePlacementSparsePageSize)] &&
++     d.maxCompatiblePlacementSparsePageSize)) {
++  NBLOG(@"native-metal: sparse heap backing is unsupported");
++  return nil;
++ }
+  NmbHeap *handle=allocationWithReclaim("heap",[&]{return nmb_heap_new(gDevice,d.type,d.size,(uint64_t)d.resourceOptions);});
+  if(!handle){NBLOG(@"native-metal: heap refused: %@",lastError());return nil;}
+  NBLOG(@"native-metal: heap %lu bytes type %ld options %lx -> %llu",(unsigned long)d.size,(long)d.type,(unsigned long)d.resourceOptions,nmb_heap_size(handle));
+@@ -7789,6 +7872,12 @@
+  if(d.logState)NBLOG(@"native-metal: command queue shader log state is unavailable");
+  if(!d.maxCommandBufferCount)return [(id<MTLDevice>)self newCommandQueue];
+  return [(id<MTLDevice>)self newCommandQueueWithMaxCommandBufferCount:d.maxCommandBufferCount];
++}
++- (id<MTLBuffer>)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options
++               placementSparsePageSize:(MTLSparsePageSize)pageSize {
++ (void)length;(void)options;(void)pageSize;
++ NBLOG(@"native-metal: placement sparse buffers are unsupported");
++ return nil;
+ }
+ - (id<MTLBuffer>)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options {
+  NmbBuffer *handle=allocationWithReclaim("buffer",[&]{return nmb_buffer_new(gDevice,length,options,nullptr);});
+@@ -7847,7 +7936,7 @@
+ }
+ - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d {
+  NmbTextureDescriptor descriptor;
+- if(!textureDescriptor(d,&descriptor)){NBLOG(@"native-metal: texture refused: no descriptor");return nil;}
++ if(!textureDescriptor(d,&descriptor,"texture"))return nil;
+  // UniXNU-piano (0014): a memoryless ask (SkyLight's composite target, MetalContext.mm:983) is backed as private, reported Memoryless.
+  const bool memoryless=asksMemoryless(descriptor);
+  if(memoryless)backMemorylessAsPrivate(descriptor);
+@@ -7922,6 +8011,7 @@
+  if(start<(uintptr_t)base || start-(uintptr_t)base>=allocation || !row){
+   refuseSurface(3,surface,d,plane,start-(uintptr_t)base,row);
+   noteSurfaceTexture(false,3,d,surface,plane,start-(uintptr_t)base,row,0,@"the plane lies outside the allocation or has no rows");return nil;}
++ if(refusesPlacementSparseTexture(d))return nil;
+  const size_t bytes=(allocation+page-1)&~(page-1);
+  const uint64_t before=runtimeAllocatedBytes();
+  NSString *importError=nil;
+@@ -7930,8 +8020,9 @@
+   refuseSurface(4,surface,d,plane,start-(uintptr_t)base,row);
+   noteSurfaceTexture(false,4,d,surface,plane,start-(uintptr_t)base,row,0,[@"import: " stringByAppendingString:importError?:@"unknown"]);return nil;}
+  NmbTextureDescriptor recipe;
++ decodeTextureDescriptor(d,&recipe);
+  const size_t offset=start-(uintptr_t)base;
+- NBTexture *texture=textureDescriptor(d,&recipe)?textureOnSurface(buffer,recipe,surface,plane,offset,row):nil;
++ NBTexture *texture=textureOnSurface(buffer,recipe,surface,plane,offset,row);
+  const uint64_t after=runtimeAllocatedBytes(),made=after>before?after-before:0;
+  if(!texture){
+   refuseSurface(5,surface,d,plane,start-(uintptr_t)base,row);

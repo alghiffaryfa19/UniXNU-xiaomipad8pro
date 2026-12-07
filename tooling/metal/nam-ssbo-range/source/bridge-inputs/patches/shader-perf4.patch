@@ -1,0 +1,645 @@
+--- a/crates/metal2vulkan/src/device/derive.rs
++++ b/crates/metal2vulkan/src/device/derive.rs
+@@ -109,7 +109,7 @@
+             ));
+         }
+         let fields = derive_fields(&desc, &policy, &deviations);
+-        let profile = DeviceProfile::of(fields);
++        let profile = DeviceProfile::of(fields, policy.shader_perf);
+         let metal = MetalDeviceProperties::derive(&profile, &desc.allocation);
+         Ok(Device(Arc::new(DeviceInner {
+             fingerprint: profile.fingerprint(),
+--- a/crates/metal2vulkan/src/device/mod.rs
++++ b/crates/metal2vulkan/src/device/mod.rs
+@@ -68,6 +68,7 @@
+ pub use policy::{
+     BatchOrderPolicy, CompletionPolicy, ContainmentPolicy, DevicePolicy, HalfChainPolicy,
+     HeapCompressionPolicy, HostPageTexturePolicy, PipelineWaitPolicy, RenderLoweringPolicy,
++    ShaderPerf,
+ };
+ pub(crate) use profile::whole_point_size;
+ pub use profile::{DeviceProfile, SpirvValidation};
+--- a/crates/metal2vulkan/src/device/policy.rs
++++ b/crates/metal2vulkan/src/device/policy.rs
+@@ -55,6 +55,9 @@
+     /// without `shaderFloat16`, rounds where a value leaves it (the default) or at each operation.
+     /// Changes emitted code: the profile carries it.
+     pub half_chains: HalfChainPolicy,
++    /// Opt-in shader lowering experiments. Changes emitted code and the profile fingerprint.
++    #[cfg_attr(feature = "serde", serde(default))]
++    pub shader_perf: ShaderPerf,
+     /// Whether a render or compute state's creation, and a committed command buffer, wait a
+     /// bound for a pipeline the driver is still making, the command buffer then dropping the
+     /// draws and dispatches whose pipeline is not made (the default), or until it is made. The
+@@ -94,6 +97,7 @@
+         render_lowering: RenderLoweringPolicy::AtCall,
+         host_page_textures: HostPageTexturePolicy::InPlace,
+         half_chains: HalfChainPolicy::AtExits,
++        shader_perf: ShaderPerf::OFF,
+         pipeline_waits: PipelineWaitPolicy::Bounded,
+         pipeline_creation_wait: Duration::from_millis(4500),
+         pipeline_commit_wait: Duration::from_millis(4500),
+@@ -110,7 +114,7 @@
+     /// copies touch its texels alone ([`HostPageTexturePolicy::Shadow`]), each `half`
+     /// operation rounded on a device without `shaderFloat16` ([`HalfChainPolicy::EachOperation`]),
+     /// and a render state's predicted pipeline made at its creation, each draw's pipeline waited
+-    /// for until it is made ([`PipelineWaitPolicy::Exact`]). Every other field is kept.
++    /// for until it is made ([`PipelineWaitPolicy::Exact`]), and the baseline division lowering.
+     pub const fn exact_answers(self) -> DevicePolicy {
+         DevicePolicy {
+             heap_compression: HeapCompressionPolicy::Uncompressed,
+@@ -119,6 +123,10 @@
+             render_lowering: RenderLoweringPolicy::AtCall,
+             host_page_textures: HostPageTexturePolicy::Shadow,
+             half_chains: HalfChainPolicy::EachOperation,
++            shader_perf: ShaderPerf {
++                fast_divide: false,
++                ..self.shader_perf
++            },
+             pipeline_waits: PipelineWaitPolicy::Exact,
+             ..self
+         }
+@@ -132,6 +140,33 @@
+     }
+ }
+ 
++/// Individually selectable shader lowering experiments.
++#[non_exhaustive]
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
++#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
++pub struct ShaderPerf {
++    /// Bound the memory scope of workgroup-local threadgroup barriers to their workgroup.
++    pub barrier_scope: bool,
++    /// Lower `arcp` float division as a reciprocal and multiply.
++    pub fast_divide: bool,
++    /// Share the image dimensions used for pixel-coordinate sampling.
++    pub pixel_sampler: bool,
++}
++
++impl ShaderPerf {
++    const OFF: Self = Self {
++        barrier_scope: false,
++        fast_divide: false,
++        pixel_sampler: false,
++    };
++
++    pub(crate) fn bits(self) -> u8 {
++        u8::from(self.barrier_scope)
++            | (u8::from(self.fast_divide) << 1)
++            | (u8::from(self.pixel_sampler) << 2)
++    }
++}
++
+ /// The containment choice. The encoding (robustness or in-shader checks) is selected by
+ /// `Device::new` from the enabled robustness features; the policy only says whether to contain.
+ #[non_exhaustive]
+--- a/crates/metal2vulkan/src/device/profile.rs
++++ b/crates/metal2vulkan/src/device/profile.rs
+@@ -53,6 +53,7 @@
+ #[derive(Clone, Debug, PartialEq, Eq)]
+ pub struct DeviceProfile {
+     fields: ProfileFields,
++    shader_perf: super::ShaderPerf,
+     /// [`DeviceProfile::fingerprint`], derived once here, where the fields are fixed.
+     ///
+     /// Deriving it renders every field of the profile -- a format table alone is tens of
+@@ -66,24 +67,28 @@
+ }
+ 
+ impl DeviceProfile {
+-    /// The profile of `fields`, with its fingerprint derived (the only way to build one): the
+-    /// fingerprint is a function of the fields, so holding them together is what keeps it true of
+-    /// them. A test's edit goes through `edit`, which only the crate's tests build.
+-    pub(crate) fn of(fields: ProfileFields) -> DeviceProfile {
+-        let fingerprint = fingerprint_of(&fields);
++    /// The profile of `fields` and its lowering switches, with its fingerprint derived.
++    /// A test's edit goes through `edit`, which only the crate's tests build.
++    pub(crate) fn of(fields: ProfileFields, shader_perf: super::ShaderPerf) -> DeviceProfile {
++        let fingerprint = fingerprint_of(&fields, shader_perf);
+         DeviceProfile {
+             fields,
++            shader_perf,
+             fingerprint,
+         }
+     }
+ 
++    pub(crate) fn shader_perf(&self) -> super::ShaderPerf {
++        self.shader_perf
++    }
++
+     /// Apply `change` to this profile's fields and derive its fingerprint again: the only way to
+     /// move a field, so no profile can carry a fingerprint of fields it no longer holds. The
+     /// crate's own tests build the profiles a venue does not ship.
+     #[cfg(test)]
+     pub(crate) fn edit<T>(&mut self, change: impl FnOnce(&mut ProfileFields) -> T) -> T {
+         let answer = change(&mut self.fields);
+-        self.fingerprint = fingerprint_of(&self.fields);
++        self.fingerprint = fingerprint_of(&self.fields, self.shader_perf);
+         answer
+     }
+ 
+@@ -389,9 +394,8 @@
+     /// A SHA-256 over **every** field, policy included.
+     ///
+     /// The encoding is the derived `Debug` rendering of the profile's fields under a versioned
+-    /// domain tag: it is total by construction (a new field is hashed without further code) and
+-    /// unambiguous for these types (no free-form strings). Formatting changes across toolchains
+-    /// can only change fingerprints, which costs cache misses, never a false hit.
++    /// domain tag, followed by any nonzero shader-performance switch mask. Formatting changes
++    /// across toolchains can only change fingerprints, which costs cache misses, never a false hit.
+     ///
+     /// Read here, not derived: the profile derived it when it was built, because rendering a
+     /// profile with a format table is tens of kilobytes of `Debug` and every stage's compile
+@@ -422,10 +426,10 @@
+     FINGERPRINTS_DERIVED.load(std::sync::atomic::Ordering::Relaxed)
+ }
+ 
+-/// The fingerprint of `fields` ([`DeviceProfile::fingerprint`]): the rendering streams into the
++/// The fingerprint of the full profile ([`DeviceProfile::fingerprint`]): the rendering streams into the
+ /// hash, because a materialized rendering of a profile with a format table is tens of kilobytes
+ /// that no input-scaled ledger charge accounts for.
+-fn fingerprint_of(fields: &ProfileFields) -> Hash256 {
++fn fingerprint_of(fields: &ProfileFields, shader_perf: super::ShaderPerf) -> Hash256 {
+     use sha2::{Digest, Sha256};
+     use std::fmt::Write as _;
+     struct Hashing(Sha256);
+@@ -441,6 +445,12 @@
+     // `Hashing` never fails, and `Debug` of these plain-data types only fails when the
+     // writer does.
+     let _ = write!(h, "{:?}", fields);
++    // The all-off policy retains the fingerprint and artifacts of the baseline code.
++    let shader_perf = shader_perf.bits();
++    if shader_perf != 0 {
++        h.0.update(b"\0shader-perf/v1\0");
++        h.0.update([shader_perf]);
++    }
+     h.0.finalize().into()
+ }
+ 
+--- a/crates/metal2vulkan/src/lower/arith/divide.rs
++++ b/crates/metal2vulkan/src/lower/arith/divide.rs
+@@ -16,8 +16,22 @@
+ use crate::spirv::builder::FunctionBuilder;
+ use crate::spirv::error::{BResult, BuildError, TypeRule};
+ use crate::spirv::ids::Value;
+-use crate::spirv::ir::BinOp;
++use crate::spirv::ir::{BinOp, Contraction};
+ 
++/// The reciprocal form of an `arcp` division. GLSL.std.450 has no reciprocal instruction.
++/// A unit numerator in OpFDiv gives a Vulkan driver the reciprocal idiom directly.
++pub fn reciprocal(
++    fb: &mut FunctionBuilder<'_>,
++    f: Form,
++    contract: Contraction,
++    x: Value,
++    y: Value,
++) -> BResult<Value> {
++    let one = fsplat(fb, f, 1.0)?;
++    let inv = fb.binary(BinOp::FDiv, one, y)?;
++    fb.binary_with(BinOp::FMul, x, inv, contract)
++}
++
+ /// Whether the float binary operator `op` with fast-math flags `fmf` on format `fmt` is Metal's
+ /// precise division: an `fdiv` on `float` without `arcp`, or on `half` under every flag set (the
+ /// module's comment).
+--- a/crates/metal2vulkan/src/lower/arith/mod.rs
++++ b/crates/metal2vulkan/src/lower/arith/mod.rs
+@@ -283,11 +283,11 @@
+     FastFmod {
+         fma: fma::Fma,
+     },
+-    /// An `fdiv` carrying `arcp` on `float` lanes, Metal's fast division: the device's
+-    /// `OpFDiv(x, y)`, contracting as `contract` allows (`PrecisionNote::NativeDivision`).
++    /// An `fdiv` carrying `arcp` on `float` lanes, Metal's fast division.
+     FastDivide {
+         form: Form,
+         contract: Contraction,
++        reciprocal: bool,
+     },
+     /// Metal's precise division on `float` or `half` lanes (an `fdiv` without `arcp` on `float`,
+     /// any `fdiv` on `half`): the device's `OpFDiv`, its divisor kept in Vulkan's range
+@@ -408,6 +408,9 @@
+             S::Float { form, .. } if form.is_narrow() => "arith.float.bfloat",
+             S::F16 { .. } => ops::F16,
+             S::Float { .. } | S::FNeg { .. } | S::FloatCompare { .. } => "arith.float",
++            S::FastDivide {
++                reciprocal: true, ..
++            } => "arith.fdiv.reciprocal",
+             S::FastDivide { .. } => FAST_DIVIDE,
+             S::NativeDivide { .. } => divide::NATIVE,
+             S::Cast { .. } => "arith.cast",
+@@ -497,6 +500,11 @@
+             S::Float { form, .. } => 8 + narrow::round_words(*form),
+             S::F16 { form, .. } => ops::f16_binary_words(*form),
+             // The device's division.
++            S::FastDivide {
++                form,
++                reciprocal: true,
++                ..
++            } => 32 + 4 * u32::from(form.lanes),
+             S::FastDivide { .. } => 16,
+             S::NativeDivide { form } => divide::native_words(*form),
+             // The bits' two conversions, the operation, and the mask's and its types' share.
+@@ -1436,7 +1444,16 @@
+                         && fmf.contains(FastMath::ARCP)
+                         && f.float_fmt() == Some(FloatFmt::F32)
+                     {
+-                        let s = S::FastDivide { form: f, contract };
++                        let reciprocal = cx.profile.shader_perf().fast_divide;
++                        if reciprocal {
++                            cx.precision.insert(PrecisionNote::FastMathRewrites);
++                            cx.precision.insert(PrecisionNote::NativeDivision);
++                        }
++                        let s = S::FastDivide {
++                            form: f,
++                            contract,
++                            reciprocal,
++                        };
+                         with_nan(cx, s, Some(nan::NanAnswer::Canonical))
+                     } else if let Some(basis) = f16_arithmetic(cx.profile, *op, f) {
+                         // The device's own `half` arithmetic, Metal's in the forms that keep it
+@@ -2890,9 +2907,17 @@
+             let (p, q) = (a(cx, 0)?, a(cx, 1)?);
+             ops::f16_binary(fb, *op, form.lanes, p, q)?
+         }
+-        S::FastDivide { contract, .. } => {
++        S::FastDivide {
++            form,
++            contract,
++            reciprocal,
++        } => {
+             let (p, q) = (a(cx, 0)?, a(cx, 1)?);
+-            fb.binary_with(crate::spirv::ir::BinOp::FDiv, p, q, *contract)?
++            if *reciprocal {
++                divide::reciprocal(fb, *form, *contract, p, q)?
++            } else {
++                fb.binary_with(crate::spirv::ir::BinOp::FDiv, p, q, *contract)?
++            }
+         }
+         S::NativeDivide { form } => {
+             let (p, q) = (a(cx, 0)?, a(cx, 1)?);
+--- a/crates/metal2vulkan/src/lower/emit.rs
++++ b/crates/metal2vulkan/src/lower/emit.rs
+@@ -223,6 +223,10 @@
+     /// (`sampler::emit`'s reach test): an operation through the same handle where an earlier test
+     /// dominates it ran that test on the same sampler, so it needs none of its own.
+     CubicTested(ValueId),
++    /// The level-zero dimensions of the view used for pixel-coordinate sampling.
++    PixelSize(sampler::Source),
++    /// The plane dimensions converted to the divisor type of a pixel-coordinate sample.
++    PixelDivisor(sampler::Source, u8),
+     /// An indexed capture form's raw index (`stage_io::read_captured_index`), read at entry
+     /// (`stage_io::emit_entry`): the index buffer is read-only to the draw.
+     CapturedIndex,
+@@ -321,6 +325,34 @@
+         let v = self.load_push_field(fb, field)?;
+         self.remember(fb, Invariant::Push(field), v);
+         Ok(v)
++    }
++
++    /// Compute an image size or divisor once where the result dominates its uses.
++    pub(crate) fn pixel_dimension(
++        &mut self,
++        fb: &mut FunctionBuilder<'_>,
++        source: sampler::Source,
++        lanes: Option<u8>,
++        emit: impl FnOnce(&mut FunctionBuilder<'_>) -> BResult<SValue>,
++    ) -> BResult<SValue> {
++        let key = match lanes {
++            Some(lanes) => Invariant::PixelDivisor(source, lanes),
++            None => Invariant::PixelSize(source),
++        };
++        if let Some(value) = self.recall(fb, key) {
++            return Ok(value);
++        }
++        let emit = |fb: &mut FunctionBuilder<'_>| {
++            let value = emit(fb)?;
++            self.remember(fb, key, value);
++            Ok(value)
++        };
++        match source {
++            // A fixed descriptor is bound for the whole invocation.
++            sampler::Source::Combined(_) => fb.in_entry(emit),
++            // A heap index may vary across control flow or loop iterations.
++            _ => emit(fb),
++        }
+     }
+ 
+     /// Whether the cubic reach test of the argument buffer's sampler of `handle` ran where it
+--- a/crates/metal2vulkan/src/lower/sampler/emit.rs
++++ b/crates/metal2vulkan/src/lower/sampler/emit.rs
+@@ -118,6 +118,16 @@
+     lanes: u8,
+     size_lanes: u8,
+ ) -> BResult<SValue> {
++    let divisor = pixel_divisor(fb, size, lanes, size_lanes)?;
++    fb.binary(BinOp::FDiv, x, divisor)
++}
++
++fn pixel_divisor(
++    fb: &mut FunctionBuilder<'_>,
++    size: SValue,
++    lanes: u8,
++    size_lanes: u8,
++) -> BResult<SValue> {
+     let plane = match (lanes, size_lanes) {
+         (l, s) if l == s => size,
+         (1, _) => fb.composite_extract(size, &[0])?,
+@@ -128,10 +138,42 @@
+     };
+     let f = f32_ty(fb)?;
+     let ty = vec(fb, f, lanes)?;
+-    let fsize = fb.convert(ConvOp::ConvertUToF, plane, ty)?;
+-    fb.binary(BinOp::FDiv, x, fsize)
++    fb.convert(ConvOp::ConvertUToF, plane, ty)
+ }
+ 
++fn level_zero_size(fb: &mut FunctionBuilder<'_>, image: SValue) -> BResult<SValue> {
++    let zero = fb.u32_const(0)?;
++    let zero = fb.module().const_value(zero)?;
++    fb.query(ImageQuery::SizeLod(zero), image)
++}
++
++fn pixel_size(
++    cx: &mut EmitCx<'_>,
++    fb: &mut FunctionBuilder<'_>,
++    source: Source,
++    heap_image: impl FnOnce(&mut FunctionBuilder<'_>) -> BResult<SValue>,
++) -> BResult<SValue> {
++    let binding = match source {
++        Source::Combined(key) => Some(
++            cx.decl
++                .families
++                .sampler
++                .combined
++                .get(&key)
++                .map(|pair| pair.0)
++                .ok_or_else(|| cx.fail("pixel sampler without a combined binding"))?,
++        ),
++        _ => None,
++    };
++    cx.pixel_dimension(fb, source, None, |fb| {
++        let image = match binding {
++            Some(binding) => binding.image(fb)?,
++            None => heap_image(fb)?,
++        };
++        level_zero_size(fb, image)
++    })
++}
++
+ /// The gradients of a rule-2 sample (`Hoist`): the coordinate's derivatives in the open block,
+ /// scaled by `2^B` with Metal's whole reading of the bias (`metal_bias`, `bias_gradients`). The
+ /// arms' samplers differ, so an anisotropic one's minor axis is not told apart (the isotropic
+@@ -979,12 +1021,25 @@
+     // Pixel coordinates: the plane coordinate (and any gradient) over the level-0 size, always
+     // or behind the runtime sampler's word.
+     if let Some(spec) = pixel_coordinates(cx, fb, s)? {
+-        let img = fb.image(si)?;
+-        let zero = fb.u32_const(0)?;
+-        let zero = fb.module().const_value(zero)?;
+-        let size = fb.query(ImageQuery::SizeLod(zero), img)?;
+         let size_lanes = image.plane + u8::from(image.arrayed);
+-        (coord, grad) = scaled(fb, s.lanes, (size, size_lanes), spec, (coord, grad))?;
++        let (size, divisor) = if cx.plan.families.sampler.share_pixel_size {
++            let size = pixel_size(cx, fb, s.source, |fb| fb.image(si))?;
++            let divisor = cx.pixel_dimension(fb, s.source, Some(s.lanes), |fb| {
++                pixel_divisor(fb, size, s.lanes, size_lanes)
++            })?;
++            (size, Some(divisor))
++        } else {
++            let img = fb.image(si)?;
++            (level_zero_size(fb, img)?, None)
++        };
++        (coord, grad) = scaled(
++            fb,
++            s.lanes,
++            (size, size_lanes),
++            divisor,
++            spec,
++            (coord, grad),
++        )?;
+     }
+     // The plane coordinate as the sample reads it (pixel coordinates scaled), whose derivatives a
+     // bias past the device's limit scales, and from which Metal's footprint of an observed access
+@@ -1252,11 +1307,15 @@
+     fb: &mut FunctionBuilder<'_>,
+     lanes: u8,
+     (size, size_lanes): (SValue, u8),
++    divisor: Option<SValue>,
+     spec: Option<SValue>,
+     (coord, grad): (SValue, Option<(SValue, SValue)>),
+ ) -> BResult<(SValue, Option<(SValue, SValue)>)> {
+     let pick = |fb: &mut FunctionBuilder<'_>, x: SValue| -> BResult<SValue> {
+-        let scaled = scale(fb, x, size, lanes, size_lanes)?;
++        let scaled = match divisor {
++            Some(d) => fb.binary(BinOp::FDiv, x, d)?,
++            None => scale(fb, x, size, lanes, size_lanes)?,
++        };
+         match spec {
+             Some(c) => fb.select(c, scaled, x),
+             None => Ok(scaled),
+@@ -1737,7 +1796,11 @@
+     let img = fb.image(si)?;
+     let zero = fb.u32_const(0)?;
+     let zero = fb.module().const_value(zero)?;
+-    let size = fb.query(ImageQuery::SizeLod(zero), img)?;
++    let size = if cx.plan.families.sampler.share_pixel_size {
++        pixel_size(cx, fb, s.source, |_| Ok(img))?
++    } else {
++        fb.query(ImageQuery::SizeLod(zero), img)?
++    };
+     let u32_ = fb.module().ty(SType::Int {
+         width: 32,
+         signed: false,
+--- a/crates/metal2vulkan/src/lower/sampler/mod.rs
++++ b/crates/metal2vulkan/src/lower/sampler/mod.rs
+@@ -1031,6 +1031,8 @@
+ /// The sampler family's part of the per-function plan (`select::FamilyPlans`).
+ #[derive(Clone, Debug, Default, PartialEq, Eq)]
+ pub struct SamplerPlan {
++    /// Share the read-only image dimensions used by pixel samplers.
++    pub share_pixel_size: bool,
+     /// Every runtime sampler slot the function uses, by slot index.
+     pub slots: BTreeMap<u32, RuntimeSlot>,
+     /// The arms of the entry's armed offsets together ([`OffsetArms`]), at most
+@@ -1145,6 +1147,7 @@
+ /// bindings against the stage's sampler limit, and contribute the descriptors and the
+ /// runtime-sampler facts.
+ pub fn finish(cx: &mut SelectCx<'_>) -> Result<(), Error> {
++    cx.families.sampler.share_pixel_size = cx.profile.shader_perf().pixel_sampler;
+     let mut counts = DescriptorCounts::default();
+     let mut decls = BTreeMap::new();
+     for key in &cx.families.sampler.combined {
+--- a/crates/metal2vulkan/src/lower/sync/barrier.rs
++++ b/crates/metal2vulkan/src/lower/sync/barrier.rs
+@@ -355,7 +355,16 @@
+         ThreadScope::Thread => MemoryOrder::Relaxed,
+         _ => fence_order(order),
+     };
+-    let memory = if semantics(flags, order, BarrierModel::Glsl450) == Semantics::RELAXED {
++    // Workgroup storage is private to the workgroup. A broader AIR memory scope adds
++    // no participants when the barrier orders only that storage.
++    let narrow_memory_scope = cx.profile.shader_perf().barrier_scope
++        && scope == Scope::Workgroup
++        && !flags.device
++        && !flags.texture
++        && matches!(memory, ThreadScope::Device | ThreadScope::AllDevices);
++    let memory = if narrow_memory_scope
++        || semantics(flags, order, BarrierModel::Glsl450) == Semantics::RELAXED
++    {
+         scope
+     } else {
+         match memory {
+--- a/crates/metal2vulkan/src/main.rs
++++ b/crates/metal2vulkan/src/main.rs
+@@ -47,6 +47,9 @@
+   --profile FILE           Khronos profiles JSON for the target device (required; the repository's
+                            crates/metal2vulkan-validation/profiles/ holds examples)
+   --profile-name NAME      the profile to read when FILE holds more than one
++  --workgroup-barriers     bound workgroup-only barrier memory scope
++  --fast-divide            lower arcp float division as reciprocal and multiply
++  --pixel-sampler-hoist    share level-zero image dimensions used by pixel samplers
+   --function NAME          the kernel or vertex function (default: the library's only one)
+   --fragment NAME          the fragment function of a render pipeline
+   --constant ID:TYPE:VALUE function-constant value (repeatable): ID is an index or a name, TYPE a
+@@ -95,6 +98,7 @@
+     timeout: Option<Duration>,
+     emit_meta: Option<String>,
+     spirv_val: bool,
++    shader_perf: metal2vulkan::device::ShaderPerf,
+     /// The options a repro bundle replays: every one but `--profile` and `--emit-meta`, with each
+     /// descriptor file named as the bundle's copy of it ([`DESCRIPTOR_FILES`]).
+     replay: Vec<String>,
+@@ -198,7 +202,9 @@
+     let description =
+         DeviceDescription::from_khronos_json(profile_json, args.profile_name.as_deref())
+             .map_err(|e| Failure::detailed("profile not read", e.to_string()))?;
+-    let device = Device::new(description, DevicePolicy::default())
++    let mut policy = DevicePolicy::default();
++    policy.shader_perf = args.shader_perf;
++    let device = Device::new(description, policy)
+         .map_err(|e| Failure::detailed("profile refused", e.to_string()))?;
+     let bitcode = if input.ends_with(".ll") {
+         assemble(source)?
+@@ -690,6 +696,16 @@
+                 replayed = false;
+             }
+             "--profile-name" => parsed.profile_name = Some(value()),
++            "--workgroup-barriers" | "--fast-divide" | "--pixel-sampler-hoist" => {
++                match arg.as_str() {
++                    "--workgroup-barriers" => parsed.shader_perf.barrier_scope = true,
++                    "--fast-divide" => parsed.shader_perf.fast_divide = true,
++                    _ => parsed.shader_perf.pixel_sampler = true,
++                }
++                parsed.replay.push(arg.clone());
++                i += 1;
++                continue;
++            }
+             "--function" => parsed.function = Some(value()),
+             "--fragment" => parsed.fragment = Some(value()),
+             "--constant" => {
+--- a/crates/metal2vulkan/src/pipeline/artifact.rs
++++ b/crates/metal2vulkan/src/pipeline/artifact.rs
+@@ -1601,7 +1601,9 @@
+     /// `DeviceNanEncoding` where recorded). Validation derives no tolerance from it.
+     NativeTranscendentals,
+     /// Native device maths: a precise `float` or `half` division, or Metal's fast division or
+-    /// reciprocal, is the device's `OpFDiv` where the device's division is not Metal's own.
++    /// reciprocal, uses the device's `OpFDiv` where the device's division is not Metal's own.
++    /// With the opt-in `arcp` lowering, the bound applies to the reciprocal and the separate
++    /// multiplication adds a rounding (`FastMathRewrites`).
+     /// **Recorded bound:** Vulkan's 2.5 ulp of the
+     /// quotient for a divisor in `[2^-126, 2^126]`, where Metal's precise division is correctly
+     /// rounded and its fast one `x` times a reciprocal within about 0.64 ulp; beyond that range
+--- a/crates/metal2vulkan/src/spirv/builder/function.rs
++++ b/crates/metal2vulkan/src/spirv/builder/function.rs
+@@ -61,6 +61,17 @@
+             .and_then(|f| f.blocks.first().copied())
+     }
+ 
++    /// Append a straight-line computation on globals or entry values before the entry terminator.
++    pub(crate) fn in_entry<T>(&mut self, emit: impl FnOnce(&mut Self) -> BResult<T>) -> BResult<T> {
++        let entry = self
++            .entry_block()
++            .ok_or(BuildError::Control(ControlRule::NoCurrentBlock))?;
++        let cursor = self.cursor.replace(entry);
++        let result = emit(self);
++        self.cursor = cursor;
++        result
++    }
++
+     /// The type of a value.
+     pub fn value_ty(&self, v: Value) -> BResult<TypeId> {
+         self.m.value_ty(v)
+--- a/crates/metal2vulkan/src/tests/fast_paths.rs
++++ b/crates/metal2vulkan/src/tests/fast_paths.rs
+@@ -7,7 +7,7 @@
+ 
+ use crate::device::{
+     BatchOrderPolicy, CompletionPolicy, DevicePolicy, HalfChainPolicy, HeapCompressionPolicy,
+-    HostPageTexturePolicy, PipelineWaitPolicy, RenderLoweringPolicy,
++    HostPageTexturePolicy, PipelineWaitPolicy, RenderLoweringPolicy, ShaderPerf,
+ };
+ use crate::pipeline::PrecisionNote;
+ use std::collections::BTreeSet;
+@@ -72,6 +72,13 @@
+         pipeline_commit_wait: _,
+         // The translator's: how a `half` chain rounds without `shaderFloat16`.
+         half_chains: _,
++        // The opt-in reciprocal division and the two code-motion/scope experiments.
++        shader_perf:
++            ShaderPerf {
++                barrier_scope: _,
++                fast_divide: _,
++                pixel_sampler: _,
++            },
+     } = p;
+     vec![
+         choice!(p.heap_compression: HeapCompressionPolicy { Compressed, Uncompressed }),
+@@ -82,6 +89,27 @@
+         choice!(p.half_chains: HalfChainPolicy { AtExits, EachOperation }),
+         choice!(p.pipeline_waits: PipelineWaitPolicy { Bounded, Exact }),
+     ]
++}
++
++#[test]
++fn shader_performance_switches_default_off_and_exact_answers_keep_baseline_division() {
++    let mut policy = DevicePolicy::UNTRUSTED;
++    assert_eq!(policy.shader_perf, ShaderPerf::default());
++    policy.shader_perf = ShaderPerf {
++        barrier_scope: true,
++        fast_divide: true,
++        pixel_sampler: true,
++    };
++    let exact = policy.exact_answers().shader_perf;
++    assert_eq!(
++        exact,
++        ShaderPerf {
++            fast_divide: false,
++            ..policy.shader_perf
++        }
++    );
++    let ledger = text("../../docs/FAST-PATHS.md");
++    assert!(ledger.contains("DevicePolicy::shader_perf.fast_divide"));
+ }
+ 
+ /// Where a precision note stands in the ledger.
+--- a/docs/FAST-PATHS.md
++++ b/docs/FAST-PATHS.md
+@@ -55,14 +55,14 @@
+ 
+ | What it is | Why there is no switch | Note, code |
+ |---|---|---|
+-| The maths library (`sin`, `exp`, `log`, `pow`, `sinh`, `cosh`, `tanh`, `atan2`...) on `float` and `half`, fast divisions and Metal's fast reciprocal, a `half` fused multiply-add, and a `float` one without `OpFmaKHR` are the device's instructions on every device whose `float` functions are not Metal's own (every device but MoltenVK, whose functions are Metal's in a fast-math entry; a `half` function is the `float` instruction rounded on every device); Metal's precise division (an `fdiv` without `arcp`, or on `half`) is the device's `OpFDiv` on every device. `fabs`, `sign` and `fract` are `FAbs`, `FSign` and `Fract`, their special operands (a NaN, an infinity, a signed zero, an `f32` denormal) the instruction's; the fast `sin`, `cos`, `tan`, `sinh`, `cosh`, `tanh` and `atanh` are `Sin`, `Cos`, `Tan`, `Sinh`, `Cosh`, `Tanh` and `Atanh`, not MSL Table 8.2's formulas (`fast::sin(1e7)` is the device's sine, Metal's `+0`; `fast::tanh(45)` is `1`, Metal's NaN); a `half` function's signed zeros and NaN signs are its `float` instruction's (`half` `sin(-0)` is `-0`, Metal's `+0`); `pow`, `powr` and `atan2` add only C99's special values that `GLSL.std.450` leaves undefined, by the device's comparisons (`pow(x, 1)` is the device's `Pow`, Metal's `x`; a NaN operand's NaN is the device's sum of the operands); `round` is C99's from `Trunc` on every device (`round(-0.3)` is `-0`, Metal's `+0`). | The device's arithmetic is the contract: no routine computes Metal's answer, and no select reads a special operand as Metal does, where the device has an instruction. | Vulkan's precision table (`Sin` 2^-11 absolute in [-π, π], `Exp` 3 + 2·\|x\| ulp, `Log` 3 ulp or 2^-21 absolute in [0.5, 2], `Pow` from `Exp2(y · Log2 x)`, `FAbs`, `FSign` and `Fract` correct or correctly rounded, `Atan` 4096 ulp) against Metal's 4-6 ulp; division 2.5 ulp; `fma` one `half` ulp (a `float` one may round twice). `NativeTranscendentals` (`native-transcendentals`), `NativeDivision` (`native-division`), `NativeFma` (`native-fma`) |
++| The maths library (`sin`, `exp`, `log`, `pow`, `sinh`, `cosh`, `tanh`, `atan2`...) on `float` and `half`, fast divisions and Metal's fast reciprocal, a `half` fused multiply-add, and a `float` one without `OpFmaKHR` are the device's instructions on every device whose `float` functions are not Metal's own (every device but MoltenVK, whose functions are Metal's in a fast-math entry; a `half` function is the `float` instruction rounded on every device); Metal's precise division (an `fdiv` without `arcp`, or on `half`) is the device's `OpFDiv` on every device. `fabs`, `sign` and `fract` are `FAbs`, `FSign` and `Fract`, their special operands (a NaN, an infinity, a signed zero, an `f32` denormal) the instruction's; the fast `sin`, `cos`, `tan`, `sinh`, `cosh`, `tanh` and `atanh` are `Sin`, `Cos`, `Tan`, `Sinh`, `Cosh`, `Tanh` and `Atanh`, not MSL Table 8.2's formulas (`fast::sin(1e7)` is the device's sine, Metal's `+0`; `fast::tanh(45)` is `1`, Metal's NaN); a `half` function's signed zeros and NaN signs are its `float` instruction's (`half` `sin(-0)` is `-0`, Metal's `+0`); `pow`, `powr` and `atan2` add only C99's special values that `GLSL.std.450` leaves undefined, by the device's comparisons (`pow(x, 1)` is the device's `Pow`, Metal's `x`; a NaN operand's NaN is the device's sum of the operands); `round` is C99's from `Trunc` on every device (`round(-0.3)` is `-0`, Metal's `+0`). | The device's arithmetic is the contract. With `DevicePolicy::shader_perf.fast_divide`, AIR `arcp` float division is `OpFDiv(1.0, y)` followed by `OpFMul(x, …)` and records `FastMathRewrites`. The reciprocal option defaults off and `exact_answers()` clears it. No routine computes Metal's answer, and no select reads a special operand as Metal does, where the device has an instruction. | Vulkan's precision table (`Sin` 2^-11 absolute in [-π, π], `Exp` 3 + 2·\|x\| ulp, `Log` 3 ulp or 2^-21 absolute in [0.5, 2], `Pow` from `Exp2(y · Log2 x)`, `FAbs`, `FSign` and `Fract` correct or correctly rounded, `Atan` 4096 ulp) against Metal's 4-6 ulp; division 2.5 ulp; `fma` one `half` ulp (a `float` one may round twice). `NativeTranscendentals` (`native-transcendentals`), `NativeDivision` (`native-division`), `NativeFma` (`native-fma`) |
+ | `dot`, `mix` and `fast::sqrt` are the device's `OpDot`, `FMix` and `Sqrt` on every device, not Metal's fused chain, its two fused multiply-adds and `x · rsqrt(x)`: a `float` one on MoltenVK reaches Metal's own `dot`, `mix` and `fast::sqrt`, a `half` one is the instruction on its `float` container, rounded once; a `dot` of other than two to four lanes sums the `OpDot` of each chunk of up to four lanes. | The device's order is the contract. | `float` `dot` of n lanes within (3n − 1)·2^-24·Σ\|aᵢbᵢ\|, `mix` within 2^-21 of its two terms, `fast::sqrt` 4.5 ulp. `NativeDot` (`native-dot`), `NativeMix` (`native-mix`), `NativeTranscendentals` (`native-transcendentals`); a `dot` of other than two to four lanes within Vulkan's precision of its chunks' `OpDot` and sum, `DeviceArithmetic` (`device-arithmetic`) |
+ | Fast-math sums, differences and products group, and a multiply contracts into an addition, as the device's compiler groups and fuses them, on every device, MoltenVK included: each operation is emitted in the AIR's order, one carrying both `contract` and `reassoc` undecorated and any other `NoContraction`. Metal's compiler takes its own grouping (its rank order of a sum's leaves, its pairing of a product's lane-uniform factors) and its own fusion pairs. | The device's grouping is the contract: what the AIR's flags allow, the device's compiler chooses; nothing reproduces Metal's choice. | Unbounded relative to the result where a sum of mixed signs is grouped otherwise, or a multiply-add is fused on one side alone; each operation kept apart is exact as written. `FastMathRewrites` (`fast-math-rewrites`) |
+ | `air.pack` and `air.unpack` of a normalized format are the device's conversion: `GLSL.std.450`'s `Pack`/`Unpack` `Unorm4x8`, `Snorm4x8`, `Unorm2x16` and `Snorm2x16`, and for `rgb10a2` and `rgb565` their definition by the device's `NClamp`, multiply, `RoundEven` (a pack) and multiply by the reciprocal (an unpack); `unorm4x8_srgb`'s colour is the MSL transfer functions by the device's `Pow` around the 8-bit instruction, as is an 8-bit sRGB storage texture's write through its UNORM alias. A `float` one of the four named formats on MoltenVK reaches Metal's own. The same conversions serve an implicit imageblock access of a normalized attachment (a `half` load rounding the unpacked `float` once more), the interlocked storage form's 8-bit sRGB attachment and sRGB word, and a snapshot's normalized codes (`c` times the `f32` nearest `1/D`). | The device's conversion is the contract. | A packed code within one of Metal's, apart only where `clamp(c)·scale` lies within its rounding of a half-integer (`Round`'s tie is the device's); an unpacked value within 2.5 ulp of the correctly rounded quotient; a decoded sRGB colour within half a twelve-bit step (`1/8190`) of Metal's table step `k/4095`, beyond its `Pow`'s bound; a NaN channel's code the device's (Metal's: 0). `DevicePackConversion` (`device-pack-conversion`) |
+ | Off MoltenVK a `float` multiply, and a fused multiply-add by `OpFmaKHR`, round before Metal's flush: Metal flushes a result whose exact value lies below `2^-126` before rounding it, so a result whose exact value lies within half a unit below `2^-126` answers `2^-126` of its sign where Metal answers the zero of its sign. | Every device measured off MoltenVK (RADV, ANV, NVIDIA, lavapipe) rounds first; its multiply is the contract. | Announced once per device as it is made: `float-tininess-after-rounding` |
+ | `f32` denormals in a `float` operation on a device not measured to read them as Metal does (`DriverDeviation::MetalFloatDenormals`: lavapipe, and every unmeasured device), in `floor`, `ceil` and `fneg` on every device, in the maths functions (`fabs`, `sign` and `fract` among them, and the zero and sign tests of `pow`, `powr` and `atan2`) and the device's order of the rows above, and in a conversion to or from `double`. Metal reads them as zero and flushes a denormal result. | The device's reading is the contract: Vulkan lets each device keep or flush them, and Metal runs no `double`, so its reading of a conversion is not measured. | `DeviceDenormals` (`device-denormals`) |
+ | Samples, gathers, depth comparisons and level queries are the device's own sampler's on every device whose sampler is not Metal's (every device but MoltenVK): its filter, footprint, level, anisotropy, sRGB decode and comparison, its level clamp (the descriptor's as given, which Metal holds on a `1/64` grid) and its reading of a subnormal coordinate (which Metal reads as the zero of its sign before addressing). A sample's or gather's residency on a device with `shaderResourceResidency` is the device's `OpImageSparse*` word and non-resident value (`SparseResidency`); Metal's footprint rule answers it only where the device has no residency and the slot's tile map does. A two-plane YCbCr texture's linear sample is the device's filter of its texels (the device's own Y′CbCr conversion's where it converts the format, next row; Metal's reads exactly elsewhere); where the device's memory is the host's, a sample that reads the planes in place is Metal's filter exactly. An 8-bit sRGB format the device cannot sample (`R8_SRGB` on lavapipe, `R8G8_SRGB` on lavapipe, ANV and NVIDIA) is held as its UNORM twin, the device lacking its decode: a read, a sample, a fetch, a gather and a bicubic tap decode what the twin's view reads (one texel's codes, or the device's filter of them) by the MSL transfer through the device's `Pow`. | The device's sampler is the contract. | Linear filter within one code (1/255) on the measured devices, sRGB within 1.83, a two-plane YCbCr texture's within 1.183; levels, anisotropy, cubes, 3D, gathers and comparisons unmeasured. A twin's texel: the transfer within the device's `Pow` (MoltenVK's within 1.83e-7 through a storage alias, `runtime_lane::srgb_storage`) where Metal's table rounds it to a twelve-bit step (up to 1/8190 apart); a filtered sample decodes the filtered codes, up to 0.286 off for a blend of codes 0 and 255 (`SrgbTexelDecode`). `DeviceSampling` (`device-sampling`) |
+-| A pixel-coordinate sampler's sample, gather, comparison and level query is the device's sampler's at the coordinate divided by the texture's level-0 size in the shader, on every device, MoltenVK included: the device reads its texels from that coordinate in its own arithmetic, where Metal reads the coordinate as given (its nearest texel `floor(x)`, its filter's footprint from `x`). A constexpr pixel sampler that filters nearest and clamps to the edge fetches its texel (`sampler.pixel_fetch`), as does an argument buffer's sample without a comparison through a state that does. | The device's sampler is the contract. Vulkan's unnormalized samplers take no gather, offset, comparison, array, 3D image or level of detail, so the shader scales the coordinate; nothing reproduces Metal's position at a texel edge. | The device answers as its normalized sampler at a coordinate within one `f32` ulp of the quotient on MoltenVK (10 of 800 cells of each mirror-clamp configuration move by it; a nearest sample at a texel edge then reads the neighbouring texel) and at the quotient itself on lavapipe (`runtime_lane::pixel_samplers`: 800 coordinates at and around each texel edge of a 5x3 texture, every filter and address mode); a linear downscale by 8 of textures 1000 to 1920 texels wide within 1/255 of Metal's on MoltenVK and 2/255 on lavapipe (`runtime_lane::pixel_downscales`); other devices unmeasured. `PixelSamplerScaling` (`pixel-sampler-scaling`), `ArgumentPixelSamplerScaling` (`argument-pixel-sampler-scaling`) |
++| A pixel-coordinate sampler's sample, gather, comparison and level query is the device's sampler's at the coordinate divided by the texture's level-0 size in the shader, on every device, MoltenVK included: the device reads its texels from that coordinate in its own arithmetic, where Metal reads the coordinate as given (its nearest texel `floor(x)`, its filter's footprint from `x`). A constexpr pixel sampler that filters nearest and clamps to the edge fetches its texel (`sampler.pixel_fetch`), as does an argument buffer's sample without a comparison through a state that does. | The device's sampler is the contract. Vulkan's unnormalized samplers take no gather, offset, comparison, array, 3D image or level of detail, so the shader scales the coordinate. `DevicePolicy::shader_perf.pixel_sampler` hoists fixed image dimensions and their float conversion and shares heap dimensions between dominated uses of the same source. The option defaults off and preserves coordinate division; nothing reproduces Metal's position at a texel edge. | The device answers as its normalized sampler at a coordinate within one `f32` ulp of the quotient on MoltenVK (10 of 800 cells of each mirror-clamp configuration move by it; a nearest sample at a texel edge then reads the neighbouring texel) and at the quotient itself on lavapipe (`runtime_lane::pixel_samplers`: 800 coordinates at and around each texel edge of a 5x3 texture, every filter and address mode); a linear downscale by 8 of textures 1000 to 1920 texels wide within 1/255 of Metal's on MoltenVK and 2/255 on lavapipe (`runtime_lane::pixel_downscales`); other devices unmeasured. `PixelSamplerScaling` (`pixel-sampler-scaling`), `ArgumentPixelSamplerScaling` (`argument-pixel-sampler-scaling`) |
+ | A two-plane YCbCr texture's texels are the device's own sampler Y′CbCr conversion of its planes where the device converts their format (`ycbcr_device.rs`): unpacked 8- or 10-bit codes of a 4:2:0, 4:2:2 or 4:4:4 layout over plane 0 that form one image (no chroma codes 0, no rows past the buffer; a 4:4:4 layout read as codes aside, whose identity conversion converts nothing), on a device that enables `samplerYcbcrConversion` (a 4:4:4 layout also needs Vulkan 1.3 or `VK_EXT_ycbcr_2plane_444_formats`), reports the multi-planar format's conversion and, for a 4:2:0 or 4:2:2 layout, Metal's reconstruction (midpoint chroma through a linear chroma filter), and has no defect in the format; the planes are copied into an image of it and sampled once per texel into the texture's image (`bind::ycbcr_sample_module`), through the refresh's indirect arguments. The conversion takes the surface's matrix and range (the identity model for the code-reading formats), and Metal's reconstruction of a subsampled layout; a device's cosited or nearest reconstruction would move what the codes mean to Metal (cosited, up to 1340/2048 of random planes on lavapipe), a capability it lacks, so such a layout converts through Metal's arithmetic. A render pass's load stays Metal's arithmetic, which our store inverts, so a loaded texel no draw changes keeps its codes, as `MTLLoadActionLoad` keeps the attachment's contents. lavapipe (Mesa 26.0.8) converts the 8-bit 4:4:4 layout (its 4:2:0 and 4:2:2 ones are cosited only, and it reads 10-bit codes as 16-bit words, `RuntimeDriverDefect::TenBitCodesReadAsWords`); MoltenVK 1.4.2 converts none (its 4:2:0 and 4:2:2 reconstruction is misplaced, `RuntimeDriverDefect::TwoPlaneChromaMisplaced`, and it reports no 4:4:4 two-plane format). RADV (Mesa 26.2.4) reads 10-bit codes as 16-bit words too (measured on a linear image of the 4:2:0 format on the Radeon 780M), so its 10-bit layouts convert through Metal's arithmetic. Elsewhere, and for packed codes, chroma codes 0 and plane 1, Metal's fixed-point conversion stays as capability (`WorkCounts::ycbcr_device_conversions`). | The device's conversion is the contract: Vulkan states the reconstruction's weights and the model's matrices, the precision of each step at least the format's, and the clamp of the result into `[0, 1]` the implementation's. | Each channel within 0.04/2048 of Vulkan's conversion past the `half` its image stores on lavapipe's 8-bit 4:4:4 layout; of Metal's read within 6/2048 where the result lies in `[0, 1]`, and unclamped outside it (random planes, every texel, `tests/ycbcr_device.rs`). `YCbCrFilterNotExact` (`ycbcr-filter-not-exact`) |
+ | A texel's `float` value is the device's conversion of its codes on every device whose texture unit is not Metal's (every device but MoltenVK), and a `half` result the device's `float` texel rounded to nearest even on every device: on MoltenVK the `float` texel is Metal's, whose `half` Metal rounds otherwise for a 32-bit float texel's sample (toward zero, saturating at `±65504`) and the 16-bit normalized grids (three steps round twice through `float`); a two-plane YCbCr field on the grid `8192` keeps Metal's ties away from zero in one texel's read, sample and gather. An sRGB texel (the 8-bit sRGB formats, and the sRGB forms of BC1 to BC3, BC7, PVRTC, ETC2, EAC and ASTC, a decoded twin's through its `R8G8B8A8_SRGB` view) is the device's sRGB decode through the texture's sRGB view, in every read, sample, gather, bicubic tap and input-attachment read, where Metal decodes each code through its twelve-bit table; so is a resolve's into an 8-bit UNORM attachment's sRGB twin, which decodes the samples and encodes their average through the twin's sRGB views where Metal's resolve takes its own tables (`DeviceRoundedResolve`). An 8-bit sRGB storage texture held through its UNORM alias (Vulkan has no sRGB storage view) reads its codes by the MSL transfer through the device's `Pow`, and writes them by that transfer and `PackUnorm4x8` (`DevicePackConversion`). | The device's conversion is the contract. | One `f32` ulp for 8- and 16-bit codes, 0.18 of a code for 5- and 6-bit packed channels; `half` within one ulp, but a 32-bit float texel's sample past `±65504` the infinity of its sign where Metal saturates (MoltenVK included); NaN bits the device's. An sRGB decode: lavapipe's within 5.25 steps of Metal's table (0.00128) at every code, MoltenVK's Metal's at every code (`runtime_lane::srgb_decode`); Vulkan sets no precision for it, and other devices are not measured. `DeviceTexelConversion` (`device-texel-conversion`), `HalfTexelConversion` (`half-texel-conversion`, also recorded for heap textures and unmeasured formats), `SrgbTexelDecode` (`srgb-texel-decode`, under the bound format) |
+ | A texture of a BC format (`BC1_RGBA` to `BC7_RGBAUnorm_sRGB`) is the device's decode of its own BC image on every device: where its driver is not measured to decode the format as Metal does (BC1 to BC3 off MoltenVK and RADV on the 780M; BC4 and BC5 off MoltenVK; BC7 on lavapipe), its reads, samples and gathers answer the device's interpolation of the blocks, where Metal's weights are 6-bit (an sRGB form's code then through the device's sRGB decode, the texel-conversion row). No BC texture keeps a decoded twin. | The device has the format: its decode is the contract. | A BC1 to BC3 channel within 3/255 of Metal's on NVIDIA (BC3's alpha 6/255) and lavapipe, 1/255 on ANV; a BC4 or BC5 channel within 7.3/255 (signed 0.064) on NVIDIA, 1.3/255 (signed 0.013) on ANV, 2.4/255 (signed 0.022) on lavapipe, a signed one with an endpoint of -128 within 1.7/255 on RADV; a BC7 channel a `float` ulp on lavapipe; other drivers unmeasured. `CompressedTexelDecode` (`compressed-texel-decode`) |

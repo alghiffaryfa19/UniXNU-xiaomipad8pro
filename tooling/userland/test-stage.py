@@ -470,7 +470,11 @@ def en0_wifi_service_tests(tmp):
     exe = '/usr/local/libexec/' + name
     job = plistlib.loads(rig.root(f'/Library/LaunchDaemons/{label}.plist').read_bytes())
     log = f'/private/var/log/{name}.log'
-    check(job['ProgramArguments'] == [exe] and job['UserName'] == 'root' and
+    # The job now normalises a non-root /private/var/piano in a /bin/sh -c wrapper before
+    # exec'ing the daemon (dadb234a8); the exec target is still the staged daemon itself.
+    args = job['ProgramArguments']
+    check(args[:2] == ['/bin/sh', '-c'] and len(args) == 3 and args[2].endswith(f'exec {exe}') and
+          job['UserName'] == 'root' and
           job['RunAtLoad'] and not job.get('KeepAlive') and job['StandardOutPath'] == job['StandardErrorPath'] == log,
           'en0: staged job runs once at load and both streams go to its persistent log')
     check(len(built) == 2 and all(rig.root(f['dest']).read_bytes() == data and f['owner'] == 'root:wheel' and
@@ -1514,6 +1518,12 @@ def live_tests(tmp):
     check(code == 0 and json.loads((tmp / 'l/live2/live.json').read_text())['untrusted'] == [] and
           not (tmp / 'l/live2/kernel.macho.trustcache').exists(), 'every CDHash trusted: live only, no ESP trust cache')
     print('   (configs/userland.toml: every real unit; piano-rotated\'s build runs PianoAuto\'s host tests)')
+    if not (D / 'out/ir/irlib.bin').is_file() and not (D / 'out/ir/irlib-mini.bin').is_file():
+        # Piano Remote's staged build script needs an IR library; the public repo does not
+        # carry the local irext fixture backups the real and mini builds read (see
+        # scripts/ci/self-tests.skip), so stand in synthetic data for this build check.
+        (D / 'out/ir').mkdir(parents=True, exist_ok=True)
+        (D / 'out/ir/irlib.bin').write_bytes(b'synthetic irlib fixture\n')
     code, text = stage_run('--live', tmp / 'real/live', '--installed-trust', installed, '--no-carry')
     check(code == 0, 'configs/userland.toml --live: every real unit builds and checks' + ('' if code == 0 else ':\n' + text[-1500:]))
     if code == 0:
@@ -1543,7 +1553,20 @@ def live_tests(tmp):
         for f in real['files']:
             if f['kind'] in ('daemon', 'agent'):
                 jobs[f['dest']] = plistlib.loads((tmp / 'real/live/staging/files' / f['unit'] / Path(f['dest']).name).read_bytes())
-        bad = [d for d, j in jobs.items() if (j.get('Program') or j['ProgramArguments'][0]) in ('/bin/sh', '/bin/bash', '/usr/bin/open')]
+        # A job's identity must be a real program, not a shell or open. A /bin/sh -c wrapper
+        # is acceptable only when its last action execs a staged Mach-O: the en0 Wi-Fi job
+        # normalises /private/var/piano that way before exec'ing its daemon (dadb234a8).
+        def job_identity(j):
+            argv = j['ProgramArguments']
+            prog = j.get('Program') or argv[0]
+            if prog in ('/bin/sh', '/bin/bash', '/usr/bin/open'):
+                if argv[:2] == ['/bin/sh', '-c'] and len(argv) == 3:
+                    m = re.search(r'exec\s+(/\S+)\s*$', argv[2])
+                    if m and m[1] in machos:
+                        return m[1]
+                return prog
+            return prog
+        bad = [d for d, j in jobs.items() if job_identity(j) in ('/bin/sh', '/bin/bash', '/usr/bin/open')]
         check(jobs and not bad, f'no installed launch job has a shell or open identity: {bad}')
         archs = {d: sh(['lipo', '-archs', str(tmp / 'real/live/staging/files' / f['unit'] / Path(d).name)], timeout=60,
                        capture_output=True, text=True).stdout.strip() for d in machos for f in real['files'] if f['dest'] == d}

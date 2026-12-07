@@ -1,0 +1,90 @@
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -3788,6 +3788,7 @@
+ @property(nonatomic) MTLCommandEncoderErrorState errorState;
+ @end
+ @implementation NBEncoderInfo
++NB_REFLECTION_ANSWERS_MISSING
+ @end
+ 
+ @implementation NBEncoder {
+@@ -5704,6 +5705,7 @@
+ @property(nonatomic,strong) NSDictionary *json;
+ @end
+ @implementation NBTextureReferenceType
++NB_REFLECTION_ANSWERS_MISSING
+ - (MTLDataType)dataType {return MTLDataTypeTexture;}
+ - (MTLDataType)textureDataType {return (MTLDataType)reflectionValue(_json,@"dataType");}
+ - (MTLTextureType)textureType {return (MTLTextureType)reflectionValue(_json,@"textureType");}
+@@ -5714,6 +5716,7 @@
+ @property(nonatomic,strong) NSDictionary *json;
+ @end
+ @implementation NBPointerType
++NB_REFLECTION_ANSWERS_MISSING
+ - (MTLDataType)dataType {return MTLDataTypePointer;}
+ - (MTLDataType)elementType {return (MTLDataType)reflectionValue(_json,@"elementType");}
+ - (MTLBindingAccess)access {return (MTLBindingAccess)reflectionValue(_json,@"access");}
+@@ -5727,6 +5730,7 @@
+ @property(nonatomic,strong) NSDictionary *json;
+ @end
+ @implementation NBArrayType
++NB_REFLECTION_ANSWERS_MISSING
+ - (MTLDataType)dataType {return MTLDataTypeArray;}
+ - (MTLDataType)elementType {return (MTLDataType)reflectionValue(_json,@"elementType");}
+ - (NSUInteger)arrayLength {return reflectionValue(_json,@"length");}
+@@ -5741,6 +5745,7 @@
+ @property(nonatomic,strong) NSDictionary *json;
+ @end
+ @implementation NBStructMember
++NB_REFLECTION_ANSWERS_MISSING
+ - (NSString *)name {return _json[@"name"];}
+ - (NSUInteger)offset {return reflectionValue(_json,@"offset");}
+ - (MTLDataType)dataType {return (MTLDataType)reflectionValue(_json,@"dataType");}
+@@ -5754,6 +5759,7 @@
+ @property(nonatomic,strong) NSArray *memberList;
+ @end
+ @implementation NBStructType
++NB_REFLECTION_ANSWERS_MISSING
+ - (MTLDataType)dataType {return MTLDataTypeStruct;}
+ - (NSArray<MTLStructMember *> *)members {return _memberList;}
+ - (MTLStructMember *)memberByName:(NSString *)name {
+@@ -5786,6 +5792,7 @@
+ @property(nonatomic,strong) NBStructType *madeStruct;   // made once: callers walk its members by identity
+ @end
+ @implementation NBArgument
++NB_REFLECTION_ANSWERS_MISSING
+ - (NSString *)name {return _json[@"name"];}
+ - (MTLArgumentType)type {return (MTLArgumentType)reflectionValue(_json,@"type");}
+ - (MTLBindingAccess)access {return (MTLBindingAccess)reflectionValue(_json,@"access");}
+@@ -5837,6 +5844,7 @@
+ @property(nonatomic,strong) NSArray *vertexList,*fragmentList;
+ @end
+ @implementation NBRenderPipelineReflection
++NB_REFLECTION_ANSWERS_MISSING
+ - (NSArray *)vertexArguments {return legacyArguments(_vertexList);}
+ - (NSArray *)fragmentArguments {return legacyArguments(_fragmentList);}
+ - (NSArray *)tileArguments {return @[];}
+@@ -5850,6 +5858,7 @@
+ @property(nonatomic,strong) NSArray *argumentList;
+ @end
+ @implementation NBComputePipelineReflection
++NB_REFLECTION_ANSWERS_MISSING
+ - (NSArray *)arguments {return legacyArguments(_argumentList);}
+ - (NSArray *)bindings {return _argumentList;}
+ @end
+@@ -6328,6 +6337,7 @@
+     id _surface;
+     uint64_t _windowMode;
+ }
++NB_REFLECTION_ANSWERS_MISSING
+ 
+ - (IOReturn)setDrawableSurface:(uint32_t)surfaceID mode:(uint64_t)mode colorDepthMode:(uint32_t)colorDepthMode
+                           face:(uint32_t)face level:(uint32_t)level volatile:(uint32_t)isVolatile
+@@ -6385,6 +6395,7 @@
+ @interface NBDeviceArchitecture : MTLArchitecture
+ @end
+ @implementation NBDeviceArchitecture
++NB_REFLECTION_ANSWERS_MISSING
+ - (NSString *)name {return gName;}
+ - (id)copyWithZone:(NSZone *)zone {(void)zone;return self;}
+ @end

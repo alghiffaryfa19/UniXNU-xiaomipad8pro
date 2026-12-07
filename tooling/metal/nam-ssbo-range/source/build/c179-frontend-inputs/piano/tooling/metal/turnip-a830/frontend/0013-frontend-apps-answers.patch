@@ -1,0 +1,154 @@
+frontend: the six SPI device properties, targetDeviceArchitecture, and every nil buffer/texture on the log
+
+UniXNU-piano (0012): the tablet's app round (20261130-apps BLENDER.md/METALLIB.md) found three unanswered things. MTLLoader's
++sliceIDForDevice:legacyDriverVersion:airntDriverVersion: (MTLAssetUpgraderD) asks targetDeviceArchitecture and aborts ("Target
+device architecture is nil") when the device answers nil; the runtime's answer list names six SPI properties (gpuCoreCount,
+maxVertexAmplificationCount, maxComputeThreadgroupMemory, isLargeMRTSupported, supportsComputeCompressedTextureWrite,
+supportsConditionalLoadStore) it deliberately refuses (metal2vulkan answers them as Apple's measured values only), so Blender and
+every client read them as unanswered with a "no device answer" line; and a heap buffer's or a nil-descriptor texture's nil was
+silent or without its size and options. Now:
+- targetDeviceArchitecture answers an NBArchitecture: the arm64 CPU type (0x0100000C) with subtype 0 for the archive slice id, and
+  no Apple driver version (0/0) — no archive's device-specific slice can claim this Adreno, which is what the daemon must learn
+  instead of an abort (whether it then proceeds is unmeasured until a tablet run).
+- The six SPI properties answer what the Adreno 830 / Turnip device does: amplification 8 (the runtime's MAX_VERTEX_AMPLIFICATION,
+  Turnip multiview), 65536 threadgroup memory (2x the public maxThreadgroupMemoryLength the bridge answers from Turnip's
+  maxComputeSharedMemorySize 32768, freedreno a830 cs_shared_mem_size 32 KiB), large MRT yes (MAX_RTS 8), compressed-texture write
+  and conditional load/store no (no Turnip feature provides either). gpuCoreCount keeps this file's 8.
+- installAnswers leaves this file's own answers alone when the runtime has none (the "no device answer" note no longer fires for
+  them).
+- Every nil-returning newBufferWithLength:/newTexture* logs the reason with its size and options: heap buffers now carry size,
+  options, offset and heap usage; buffer-with-bytes carries size and options; the nil-descriptor texture paths (device, heap, over
+  buffer, linear) say so instead of returning nil silently.
+--- a/frontend.mm
++++ b/frontend.mm
+@@ -1754,7 +1754,10 @@
+  }
+ }
+ static NBTexture *textureOnBuffer(NBBuffer *buffer,MTLTextureDescriptor *d,NSUInteger offset,NSUInteger row,bool surface) {
+- NmbTextureDescriptor descriptor;if(!buffer || !textureDescriptor(d,&descriptor))return nil;
++ // UniXNU-piano (0012): a nil here was silent; the reason is on the log with the rest.
++ if(!buffer){NBLOG(@"native-metal: texture over buffer refused: no buffer");return nil;}
++ NmbTextureDescriptor descriptor;
++ if(!textureDescriptor(d,&descriptor)){NBLOG(@"native-metal: texture over buffer refused: no descriptor");return nil;}
+  NmbTexture *handle=allocationWithReclaim("texture over buffer",[&]{return nmb_texture_new_on_buffer(buffer.handle,&descriptor,offset,row,surface);});
+  if(!handle){NBLOG(@"native-metal: texture over buffer refused: %@",lastError());return nil;}
+  NBTexture *texture=[NBTexture new];texture.handle=handle;nmb_texture_describe(handle,&descriptor);texture.descriptor=descriptor;
+@@ -1829,7 +1832,8 @@
+  return (id<MTLTexture>)texture;
+ }
+ - (id<MTLTexture>)newLinearTextureWithDescriptor:(MTLTextureDescriptor *)d offset:(NSUInteger)offset bytesPerRow:(NSUInteger)row bytesPerImage:(NSUInteger)image {
+- NmbTextureDescriptor descriptor;if(!textureDescriptor(d,&descriptor))return nil;
++ NmbTextureDescriptor descriptor;
++ if(!textureDescriptor(d,&descriptor)){NBLOG(@"native-metal: linear texture refused: no descriptor");return nil;}
+  NmbTexture *handle=allocationWithReclaim("linear texture",[&]{return nmb_texture_new_linear(self.handle,&descriptor,offset,row,image);});
+  if(!handle){NBLOG(@"native-metal: linear texture refused: %@",lastError());return nil;}
+  NBTexture *texture=[NBTexture new];texture.handle=handle;nmb_texture_describe(handle,&descriptor);texture.descriptor=descriptor;
+@@ -5074,7 +5078,11 @@
+ }
+ - (id<MTLBuffer>)bufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options offset:(uint64_t)offset {
+  NmbBuffer *handle=allocationWithReclaim("heap buffer",[&]{return nmb_heap_new_buffer(_handle,length,options,offset);});
+- if(!handle){NBLOG(@"native-metal: heap buffer refused: %@",lastError());return nil;}
++ // UniXNU-piano (0012): the size, options and placement with the reason (a heap buffer's nil is a heap-placement refusal, which the
++ // console could not tell from a device one before).
++ if(!handle){NBLOG(@"native-metal: heap buffer of %@ (options %lx, offset %llx, heap %#lx used %#lx) refused: %@",nbMiB(length),
++  (unsigned long)options,(unsigned long long)offset,(unsigned long)nmb_heap_size(_handle),(unsigned long)nmb_heap_used_size(_handle),
++  lastError());return nil;}
+  NBBuffer *buffer=[NBBuffer new];buffer.handle=handle;buffer.options=options;buffer.parentHeap=(id<MTLHeap>)self;
+  buffer.heapOffset=offset==UINT64_MAX?0:offset;return (id<MTLBuffer>)buffer;
+ }
+@@ -5083,7 +5091,8 @@
+  return [self bufferWithLength:length options:options offset:offset];
+ }
+ - (id<MTLTexture>)textureWithDescriptor:(MTLTextureDescriptor *)d offset:(uint64_t)offset {
+- NmbTextureDescriptor descriptor;if(!textureDescriptor(d,&descriptor))return nil;
++ NmbTextureDescriptor descriptor;
++ if(!textureDescriptor(d,&descriptor)){NBLOG(@"native-metal: heap texture refused: no descriptor");return nil;}
+  NmbTexture *handle=allocationWithReclaim("heap texture",[&]{return nmb_heap_new_texture(_handle,&descriptor,offset);});
+  // An automatic heap promises its textures no shared memory, only a place: one the heap cannot take is made on its own, so the caller
+  // (Core Image's intermediate images, iconservicesagent, i-33765e1ad) gets a texture instead of nil, which it dereferenced. A placement
+@@ -5207,6 +5216,28 @@
+ // The target's own _MTLDevice method that writes stitching graphs as the DAG text Metal's compiler reads (the base class of the device).
+ @protocol NBOriginalStitching
+ - (NSString *)newDagStringWithGraphs:(NSArray<MTLFunctionStitchingGraph *> *)graphs;
++@end
++// MTLLoader's +sliceIDForDevice:legacyDriverVersion:airntDriverVersion: (Metal.framework; the daemon MTLAssetUpgraderD runs it over every
++// app's device-specific binary archive at install/first launch) asks the device `targetDeviceArchitecture`, and aborts through
++// _MTLReportFailure(nil, ..., 700, "Target device architecture is nil") when it answers nil — which ended MTLAssetUpgraderD twice for
++// every new app. The object it gets back is then read for the slice's identity: driverVersion (an object, out as the legacy driver
++// version), versionCombined (a u32, out as the AIR-native driver version), and cpuType/subType, whose 64-bit combine is the archive's
++// slice id. UniXNU-piano (0012): this device is an Adreno on an arm64 machine, not an Apple GPU, so the honest answers are the arm64 CPU
++// type with no Apple driver version — no archive's device-specific slice can claim this device, which is what the daemon must learn
++// instead of an abort (whether it then proceeds is unmeasured until a tablet run).
++@interface NBArchitecture : NSObject
++@end
++@implementation NBArchitecture
++// No Apple legacy driver: none of the archive's legacy slices can match this device. An object (MTLLoader reads it as one) that answers
++// the usual numeric questions, so no reader of it faults.
++- (id)driverVersion {return [NSNumber numberWithUnsignedLongLong:0];}
++// The AIR-native driver version of Apple's compiler, which this device does not run: none to name.
++- (unsigned int)versionCombined {return 0;}
++// The archive slices are keyed by the host's CPU type: CPU_TYPE_ARM64 (0x0100000C) with subtype 0, as macOS writes them.
++- (NSUInteger)cpuType {return 0x0100000C;}
++- (NSUInteger)subType {return 0;}
++// MTLArchitecture's own property: this GPU's name.
++- (NSString *)name {return gName;}
+ @end
+ @interface NBDeviceMethods : NSObject
+ @end
+@@ -5215,6 +5246,26 @@
+ // MPSCore reads the GPU core count of every Apple GPU family (no count: no MPS device, and its image cache is nil); the Adreno's
+ // shader processors count as eight cores, which only sizes MPS's kernel choices.
+ - (NSUInteger)gpuCoreCount {return 8;}
++// UniXNU-piano (0012): the SPI device properties the runtime's answer list names but deliberately refuses (metal2vulkan's
++// private_properties answers them as Apple's measured values only, "the device has no answer for ..."), which read as unanswered on the
++// tablet (Blender asks six of them during context creation; the log said "no device answer"). Each answers what this Adreno 830 / Turnip
++// device actually does, and installAnswers below leaves this file's own answers alone when the runtime has none:
++// - gpuCoreCount: this file's own answer above stands (8 shader processors).
++// - maxVertexAmplificationCount: the runtime draws amplification counts 1 to 8 (metal2vulkan's MAX_VERTEX_AMPLIFICATION; a draw above 8
++//   is refused, DrawProblem::AmplificationCount) and Turnip enables multiview on this device: 8.
++// - maxComputeThreadgroupMemory: Metal's private property is twice the public maxThreadgroupMemoryLength the bridge answers from Turnip;
++//   Turnip's Adreno 830 reports maxComputeSharedMemorySize 32768 (freedreno's a830 cs_shared_mem_size, 32 KiB), so 65536.
++// - isLargeMRTSupported: eight color attachments, which Turnip bounds (MAX_RTS 8, maxColorAttachments 8) and this bridge binds: yes.
++// - supportsComputeCompressedTextureWrite: whether a compute write keeps a texture's lossless compression is left to the driver, and
++//   Turnip makes no such promise for Adreno's UBWC: no.
++// - supportsConditionalLoadStore: no Metal document or AIR form names it and nothing in Turnip provides it: no.
++- (NSUInteger)maxVertexAmplificationCount {return 8;}
++- (NSUInteger)maxComputeThreadgroupMemory {return 65536;}
++- (BOOL)isLargeMRTSupported {return YES;}
++- (BOOL)supportsComputeCompressedTextureWrite {return NO;}
++- (BOOL)supportsConditionalLoadStore {return NO;}
++// The non-nil object MTLLoader needs (NBArchitecture above); without it MTLAssetUpgraderD aborted on every new app's archive pass.
++- (id)targetDeviceArchitecture {return [NBArchitecture new];}
+ // A texture over a buffer starts where a linear texture may: the texel-buffer alignment the runtime answers for the linear one.
+ - (NSUInteger)minimumTextureBufferAlignmentForPixelFormat:(NSUInteger)format {
+  return ((NSUInteger (*)(id,SEL,NSUInteger))objc_msgSend)(self,sel_registerName("minimumLinearTextureAlignmentForPixelFormat:"),format);
+@@ -5361,7 +5412,8 @@
+ - (id<MTLBuffer>)newBufferWithBytes:(const void *)bytes length:(NSUInteger)length options:(MTLResourceOptions)options {
+  if(!bytes)return nil;
+  NmbBuffer *handle=allocationWithReclaim("buffer with bytes",[&]{return nmb_buffer_new(gDevice,length,options,bytes);});
+- if(!handle){NBLOG(@"native-metal: buffer refused: %@",lastError());return nil;}
++ // UniXNU-piano (0012): the size and options with the reason, as newBufferWithLength: answers.
++ if(!handle){NBLOG(@"native-metal: buffer of %@ (options %lx, from bytes) refused: %@",nbMiB(length),(unsigned long)options,lastError());return nil;}
+  NBBuffer *buffer=[NBBuffer new];buffer.handle=handle;buffer.options=options;
+  {NmbTextureDescriptor none={};none.options=options;buffer.asked=askedToken(1,length,none);}
+  return (id<MTLBuffer>)buffer;
+@@ -5379,7 +5431,8 @@
+  return (id<MTLBuffer>)buffer;
+ }
+ - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d {
+- NmbTextureDescriptor descriptor;if(!textureDescriptor(d,&descriptor))return nil;
++ NmbTextureDescriptor descriptor;
++ if(!textureDescriptor(d,&descriptor)){NBLOG(@"native-metal: texture refused: no descriptor");return nil;}
+  // UniXNU-piano (0003): the runtime's layout bytes of a large texture (16 Mi texels or more: 64 MiB at 4 bytes), made or refused.
+  const uint64_t texels=(uint64_t)descriptor.width*std::max<uint64_t>(descriptor.height,1)*std::max<uint64_t>(descriptor.depth,1)*
+   std::max<uint64_t>(descriptor.array_length,1)*std::max<uint64_t>(descriptor.samples,1);
+@@ -5880,6 +5933,9 @@
+    // UniXNU-piano: the unified log and the problem notes only (harmlessProblem): five such lines from every Metal process filled the
+    // console after a login with nothing the process draws depending on them.
+    if(!nmb_device_answer(gDevice,name,0,&value)){
++    // UniXNU-piano (0012): a selector this file answers itself (gpuCoreCount, the SPI properties above it) is not unanswered: the
++    // runtime's list names it, the runtime's own answer is none, and this note would read as if the client got nothing.
++    if(class_getInstanceMethod(cls,sel))continue;
+     NSString *nbText=[NSString stringWithFormat:@"native-metal: no device answer: %@",lastError()];
+     os_log(OS_LOG_DEFAULT,"%{public}s",nbText.UTF8String?:"?");noteProblem(nbText);continue;
+    }

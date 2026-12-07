@@ -1,0 +1,7 @@
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -62,3 +62,3 @@
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 1931;
++pub const SEMANTICS_VERSION: u32 = 1932;
+ 

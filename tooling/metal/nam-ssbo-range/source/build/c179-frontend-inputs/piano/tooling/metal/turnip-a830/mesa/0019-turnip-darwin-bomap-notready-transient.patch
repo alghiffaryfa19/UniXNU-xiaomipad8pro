@@ -1,0 +1,14 @@
+turnip: retry a BoMap refused with kIOReturnNotReady (GravityMark 0xe00002d8)
+
+--- a/src/freedreno/vulkan/tu_knl_darwin.cc
++++ b/src/freedreno/vulkan/tu_knl_darwin.cc
+@@ -1791,7 +1791,8 @@
+       kr = dw_call(NativeAdrenoMethodBoMap, &map, sizeof(map), &mapped, sizeof(mapped));
+       if (kr != KERN_SUCCESS) {
+          result = darwin_map_failure(dev, reply.handle, iova, alloc_size, kr, !lazy_vma);
+-         if (result != VK_ERROR_DEVICE_LOST && (kr == kIOReturnNoMemory || kr == kIOReturnNoResources) &&
++         if (result != VK_ERROR_DEVICE_LOST &&
++             (kr == kIOReturnNoMemory || kr == kIOReturnNoResources || kr == kIOReturnNotReady) &&
+              tu_darwin_capacity_retry(dev, "map", alloc_size, retries)) {
+             ++retries;
+             continue;

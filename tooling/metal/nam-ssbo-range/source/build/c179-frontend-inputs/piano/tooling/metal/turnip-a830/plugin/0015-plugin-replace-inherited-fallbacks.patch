@@ -1,0 +1,24 @@
+--- a/NativeAdrenoMetalPlugin.mm
++++ b/NativeAdrenoMetalPlugin.mm
+@@ -203,10 +203,17 @@
+ };
+ 
++__attribute__((visibility("hidden"))) bool nativeBridgeHasMetalFallback(Class cls, SEL selector);
++
+ static void addMethods(Class cls, const MethodSpec *methods, size_t count)
+ {
+-    for (size_t i = 0; i < count; i++) {   // otherwise the base class's own answers stay
+-        SEL selector = sel_registerName(methods[i].name);
+-        if (methods[i].override || ![cls instancesRespondToSelector:selector])
+-            class_addMethod(cls, selector, methods[i].imp, methods[i].types);
++    for (size_t i = 0; i < count; i++) {
++        const auto &method = methods[i];
++        SEL selector = sel_registerName(method.name);
++        // The frontend already guards the Apple IMP. Install the registration
++        // answer over that fallback while leaving the frontend's real answers.
++        if (nativeBridgeHasMetalFallback(cls, selector))
++            class_replaceMethod(cls, selector, method.imp, method.types);
++        else if (method.override || ![cls instancesRespondToSelector:selector])
++            class_addMethod(cls, selector, method.imp, method.types);
+     }
+ }

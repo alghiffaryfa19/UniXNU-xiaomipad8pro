@@ -1,0 +1,724 @@
+diff --git a/crates/metal2vulkan-runtime/src/binding.rs b/crates/metal2vulkan-runtime/src/binding.rs
+index 1ecb5fc..2114269 100644
+--- a/crates/metal2vulkan-runtime/src/binding.rs
++++ b/crates/metal2vulkan-runtime/src/binding.rs
+@@ -2288,6 +2288,19 @@ impl CommandUses {
+         }
+     }
+ 
++    /// Replace the previous direct draw's index byte range, leaving its access intact.
++    pub(super) fn patch_index(
++        &mut self,
++        at: usize,
++        identity: crate::resource::Identity,
++        range: std::ops::Range<u64>,
++    ) {
++        let used = &mut self.uses[at];
++        debug_assert_eq!(used.key, identity.key);
++        used.tracked = identity.tracked;
++        used.range = UseRange::Bytes(range);
++    }
++
+     /// The keys the command reaches through the resident set alone.
+     pub(super) fn resident(&self) -> &BTreeSet<ResourceKey> {
+         &self.resident
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index 8bb1bcd..0707d42 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -389,6 +389,7 @@ mod bound;
+ mod call_checks;
+ mod color_groups;
+ mod deferral;
++mod direct_draw;
+ mod draw_shape;
+ mod executions;
+ mod extended_shadow;
+@@ -1599,6 +1600,8 @@ pub(crate) struct RenderLowering {
+     bind_memo: binding::BindMemo,
+     /// The shapes its draws derived, with what from (`render/draw_shape.rs`).
+     shape_memo: ShapeMemo,
++    /// The preceding direct draw's settled recording, while its inputs still hold.
++    direct_draw: Option<Box<direct_draw::LoweredDraw>>,
+     /// What its draws retained of their own, each once ([`LastRetained`]).
+     last_retained: LastRetained,
+     /// The residency's generation as a command last noted the heaps of what it made resident
+@@ -2088,6 +2091,7 @@ impl RenderLowering {
+             quiet_bound_values: None,
+             bind_memo,
+             shape_memo: ShapeMemo::default(),
++            direct_draw: None,
+             last_retained: LastRetained::default(),
+             heaps_noted: None,
+             inline: match inline {
+@@ -3173,14 +3177,22 @@ impl RenderLowering {
+ 
+     /// The lowering of [`RenderCommandEncoder::set_scissor_rect`].
+     pub(crate) fn set_scissor_rect(&mut self, rect: ScissorRect) -> Result<(), Error> {
+-        self.log(|_| RenderCall::ScissorRect(rect));
+-        self.state.set_scissors("set_scissor_rect", &[rect])
++        self.log_call(|_| RenderCall::ScissorRect(rect));
++        self.state.set_scissors("set_scissor_rect", &[rect])?;
++        if let Some(draw) = &mut self.direct_draw {
++            draw.scissor(&self.state);
++        }
++        Ok(())
+     }
+ 
+     /// The lowering of [`RenderCommandEncoder::set_scissor_rects`].
+     pub(crate) fn set_scissor_rects(&mut self, rects: &[ScissorRect]) -> Result<(), Error> {
+-        self.log(|_| RenderCall::ScissorRects(rects.into()));
+-        self.state.set_scissors("set_scissor_rects", rects)
++        self.log_call(|_| RenderCall::ScissorRects(rects.into()));
++        self.state.set_scissors("set_scissor_rects", rects)?;
++        if let Some(draw) = &mut self.direct_draw {
++            draw.scissor(&self.state);
++        }
++        Ok(())
+     }
+ 
+     /// The lowering of [`RenderCommandEncoder::set_cull_mode`].
+@@ -3308,6 +3320,7 @@ impl RenderLowering {
+     /// where the count passes them ([`Amplification::with_count`]).
+     pub(crate) fn amplify_with_kept_mappings(&mut self, count: u64) -> Option<()> {
+         let amplified = self.amplification.with_count(count)?;
++        self.direct_draw = None;
+         *self.amplification = amplified;
+         Some(())
+     }
+@@ -3321,7 +3334,7 @@ impl RenderLowering {
+         instance_count: u32,
+         base_instance: u32,
+     ) -> Result<(), Error> {
+-        self.log(|_| {
++        self.log_call(|_| {
+             RenderCall::DrawPrimitives(
+                 primitive_type,
+                 vertex_start,
+@@ -6533,6 +6546,7 @@ impl RenderLowering {
+     /// or query recorded into the current instance, the next draw records into a new one, after
+     /// a barrier from everything before. Earlier instances are behind such a barrier already.
+     pub(super) fn barrier_before_next_draw(&mut self) {
++        self.direct_draw = None;
+         self.barrier_inside = true;
+         self.barrier |= self.current.recorded;
+         self.unordered.clear();
+@@ -6544,6 +6558,7 @@ impl RenderLowering {
+     /// recorded into the current instance, a barrier of its subpass's dependency on itself
+     /// (`render_target::between_draws`). Earlier instances are behind a split's barrier already.
+     pub(super) fn barrier_between_draws(&mut self) {
++        self.direct_draw = None;
+         self.barrier_inside = true;
+         // A pass that renders a color of a buffer's bytes through a copied stand-in splits there,
+         // so the stand-in is merged back and copied in again before the draws after the barrier,
+@@ -7163,6 +7178,7 @@ impl RenderLowering {
+         empty: bool,
+         failure: Option<NineFailure>,
+     ) -> Result<(), Error> {
++        self.direct_draw = None;
+         let stand_in = Assembly::Primitives(PrimitiveType::Point);
+         let drawn = drawn_by(call, self.pipeline.as_ref(), stand_in, empty)?;
+         match (drawn, failure) {
+@@ -7298,6 +7314,14 @@ impl RenderLowering {
+         buffers: DrawBuffers<'_>,
+         empty: bool,
+     ) -> Result<(), Error> {
++        let direct = direct_draw::DrawToken::new(self, assembly, &draw, &buffers, empty);
++        if let (Some(token), Some(mut kept)) = (direct, self.direct_draw.take()) {
++            if kept.record(self, token, &draw, buffers.index.as_ref())? {
++                self.direct_draw = Some(kept);
++                return Ok(());
++            }
++        }
++        let direct_watch = direct.map(|_| EachWatch::start());
+         let Some(pipeline) = drawn_by(call, self.pipeline.as_ref(), assembly, empty)? else {
+             return Ok(());
+         };
+@@ -9234,8 +9258,7 @@ impl RenderLowering {
+         // subpass (`render/reroute.rs`). A stand-in arriving with it does not stop it: the pass's
+         // layout keeps the stand-in from the draw on, so the draw records again into it, as a later
+         // draw would.
+-        let again = !self.replaying
+-            && !self.layout.fetch_inputs
++        let single_recording = !self.replaying
+             && self.layout.samples == 1
+             && self.rate_map.is_none()
+             && !self.counts_visibility()
+@@ -9260,8 +9283,8 @@ impl RenderLowering {
+             && listed.is_none()
+             && mesh_steps.is_none()
+             && tessellation_steps.is_none()
+-            && draw_shadows.is_empty()
+             && snapshot.is_none();
++        let again = single_recording && !self.layout.fetch_inputs && draw_shadows.is_empty();
+         // A draw whose pipeline is being made records between its instance's own draws, which
+         // an instance recorded inline cannot run: it records into a new instance after it
+         // (`render/inline_first.rs`).
+@@ -9557,6 +9580,41 @@ impl RenderLowering {
+                 DrawPipeline::Made(made) => Some(made.raw),
+                 DrawPipeline::Making(_) => None,
+             };
++            // A simple read-only draw has no per-draw scratch, dependencies or side effects
++            // beyond the recording and its resource uses. Its first draw retained all handles
++            // used by this instance. A non-fetching draw can only mark unordered color writes,
++            // and repeated writes leave that mark as it was.
++            let reusable = direct.filter(|token| {
++                single_recording
++                    && !self.extended.keeps_draws()
++                    && !self.visibility.active()
++                    && self.current.kept.is_none()
++                    && matches!(provoking, provoking::Provoking::AsIs)
++                    && !graphics.writes_viewport_index
++                    && !unheld_writes
++                    && !fetches_color
++                    && !attached
++                    && failing.is_none()
++                    && !unsized_points
++                    && !records
++                    && shape_token.is_some()
++                    && bound_each.is_none()
++                    && unlisted.is_none()
++                    && function_tables.is_empty()
++                    && graphics.input_attachments.is_empty()
++                    && interlocked == InterlockedStorage::NONE
++                    && storage_colors == 0
++                    && heap_set.is_none()
++                    && !reads_handles(&plan)
++                    && commands.descriptor_bytes.is_empty()
++                    && commands.push_holes.is_empty()
++                    && commands.root_tables.is_empty()
++                    && variant.pipeline().vertex_input.pulled.is_empty()
++                    && uses.iter().all(|used| used.write.is_empty())
++                    && geometry_barrier.is_none()
++                    && token.current(self)
++                    && direct_watch.as_ref().is_some_and(|watch| !watch.met())
++            });
+             let mut owned = Vec::new();
+             let mut states_recorded = Recorded::default();
+             // A draw read through snapshots records its recordings twice: every snapshot draw,
+@@ -9580,6 +9638,7 @@ impl RenderLowering {
+                     None => (&pushes[a][..], vk_draws),
+                 }
+             };
++            let draw_call = draw;
+             for &phase in phases {
+                 let mut first = true;
+                 // Amplification by amplification, each through its recordings' regions: Metal
+@@ -9652,6 +9711,18 @@ impl RenderLowering {
+                                 // that command buffer bound there: the instance's, or the pass's
+                                 // command buffer's for an inline one.
+                                 (Some(_), None) => {
++                                    if let Some(token) = reusable {
++                                        self.direct_draw = direct_draw::LoweredDraw::new(
++                                            token,
++                                            self.current.shape.version(),
++                                            &recording,
++                                            &draw_call,
++                                            &plan,
++                                            uses,
++                                            stages,
++                                        )
++                                        .map(Box::new);
++                                    }
+                                     let bound = match self.current.inline {
+                                         true => &mut self.held_bound,
+                                         false => &mut self.current.bound,
+diff --git a/crates/metal2vulkan-runtime/src/render/direct_draw.rs b/crates/metal2vulkan-runtime/src/render/direct_draw.rs
+new file mode 100644
+index 0000000..163b564
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/render/direct_draw.rs
+@@ -0,0 +1,346 @@
++//! Reuse the previous ordinary direct draw in this encoder and pass instance.
++//!
++//! The first draw still binds and retains everything. State-changing calls forget it, and
++//! the residency, sampler and host-buffer epochs cover changes outside those calls. Reuse
++//! feeds the same recorder (and its Bound state), with the new draw arguments and index use.
++//! Shader writes, shadowed bindings, late pipelines and draws that can change the pass shape
++//! stay in the general lowering path.
++
++use super::{
++    Assembly, DrawBuffers, DrawSource, IndexBind, OwnedRecording, Recording, RenderLowering,
++};
++use crate::binding::CommandUses;
++use crate::error::Error;
++use crate::resource::ResourceKey;
++use crate::tracker::UseRange;
++use ash::vk;
++use metal2vulkan::bind::{BindingPlan, DrawCall, FieldLocation, IndexBufferRef};
++use metal2vulkan::metal::PrimitiveType;
++use metal2vulkan::pipeline::PushField;
++use metal2vulkan::vk::DrawCommand;
++
++/// The host fixture can compile a control binary with the same sources and reuse removed.
++pub(super) const ENABLED: bool = option_env!("NAM_TEST_DISABLE_DIRECT_DRAW_REUSE").is_none();
++
++#[derive(Clone, Copy, PartialEq, Eq)]
++pub(super) struct DrawToken {
++    assembly: Assembly,
++    index: Option<IndexToken>,
++    resident: u64,
++    moved: u64,
++    samplers: u64,
++}
++
++#[derive(Clone, Copy, PartialEq, Eq)]
++struct IndexToken {
++    key: ResourceKey,
++    raw: vk::Buffer,
++    zero: u64,
++    end: u64,
++    ty: metal2vulkan::vk::IndexType,
++}
++
++impl DrawToken {
++    pub(super) fn new(
++        encoder: &RenderLowering,
++        assembly: Assembly,
++        draw: &DrawCall,
++        buffers: &DrawBuffers<'_>,
++        empty: bool,
++    ) -> Option<Self> {
++        if !ENABLED
++            || empty
++            || encoder.replaying
++            || encoder.rerouting
++            || encoder.grouped.is_some()
++            || !matches!(
++                assembly,
++                Assembly::Primitives(PrimitiveType::Line | PrimitiveType::Triangle)
++            )
++        {
++            return None;
++        }
++        let index = match (draw, &buffers.index) {
++            (DrawCall::Primitives { .. }, None) => None,
++            (DrawCall::Indexed { index_type, .. }, Some(source)) if source.in_place() => {
++                Some(IndexToken {
++                    key: source.buffer.identity().key,
++                    raw: source.raw,
++                    zero: source.at - source.offset,
++                    end: source.length,
++                    ty: *index_type,
++                })
++            }
++            _ => return None,
++        };
++        Some(Self {
++            assembly,
++            index,
++            resident: encoder.residency.generation(),
++            moved: crate::buffer::host_cells_moved(),
++            samplers: encoder.core.device().sampler_slots_changed(),
++        })
++    }
++
++    pub(super) fn current(self, encoder: &RenderLowering) -> bool {
++        self.resident == encoder.residency.generation()
++            && self.moved == crate::buffer::host_cells_moved()
++            && self.samplers == encoder.core.device().sampler_slots_changed()
++    }
++}
++
++/// The draw-dependent values of the simple direct plans admitted below.
++struct Arguments {
++    command: DrawCommand,
++    base: [u32; 2],
++    index_bytes: Option<u64>,
++}
++
++impl Arguments {
++    fn new(draw: &DrawCall) -> Option<Self> {
++        let (command, base, index_bytes) = match *draw {
++            DrawCall::Primitives {
++                vertex_start,
++                vertex_count,
++                instance_count,
++                base_instance,
++            } => (
++                DrawCommand::Draw {
++                    vertex_count,
++                    instance_count,
++                    first_vertex: vertex_start,
++                    first_instance: base_instance,
++                },
++                [vertex_start, base_instance],
++                None,
++            ),
++            DrawCall::Indexed {
++                index_type,
++                index_buffer,
++                index_count,
++                index_offset,
++                instance_count,
++                base_vertex,
++                base_instance,
++            } => {
++                let size = match index_type {
++                    t if t == metal2vulkan::vk::IndexType::UINT16 => 2,
++                    t if t == metal2vulkan::vk::IndexType::UINT32 => 4,
++                    _ => return None,
++                };
++                let len = size * u64::from(index_count);
++                if len
++                    > index_buffer
++                        .fetch_end(index_offset)
++                        .saturating_sub(index_offset)
++                {
++                    return None;
++                }
++                (
++                    DrawCommand::DrawIndexed {
++                        index_type,
++                        index_buffer_offset: index_offset,
++                        index_count,
++                        instance_count,
++                        first_index: 0,
++                        vertex_offset: base_vertex,
++                        first_instance: base_instance,
++                    },
++                    [base_vertex as u32, base_instance],
++                    Some(len),
++                )
++            }
++            _ => return None,
++        };
++        Some(Self {
++            command,
++            base,
++            index_bytes,
++        })
++    }
++}
++
++pub(super) struct LoweredDraw {
++    token: DrawToken,
++    command_buffer: vk::CommandBuffer,
++    pass_shape: u64,
++    pipeline: vk::Pipeline,
++    recording: OwnedRecording,
++    /// The Metal draw that established fixed-function vertex buffer use windows, where any.
++    vertex_ranges: Option<DrawCall>,
++    uses: CommandUses,
++    stages: vk::PipelineStageFlags2,
++    index_use: Option<usize>,
++    /// Byte placements of the vertex and instance base push words.
++    base_pushes: Vec<(usize, usize)>,
++}
++
++impl LoweredDraw {
++    pub(super) fn new(
++        token: DrawToken,
++        pass_shape: u64,
++        recording: &Recording<'_>,
++        draw: &DrawCall,
++        plan: &BindingPlan,
++        uses: &CommandUses,
++        stages: vk::PipelineStageFlags2,
++    ) -> Option<Self> {
++        if recording.draw != Arguments::new(draw)?.command || !uses.resident().is_empty() {
++            return None;
++        }
++        let index_use = if let Some(index) = token.index {
++            let mut indices = uses.iter().enumerate().filter(|(_, used)| {
++                used.key == index.key && used.read.stages == vk::PipelineStageFlags2::INDEX_INPUT
++            });
++            let (at, used) = indices.next()?;
++            if indices.next().is_some() || !matches!(used.range, UseRange::Bytes(_)) {
++                return None;
++            }
++            Some(at)
++        } else {
++            None
++        };
++        let mut base_pushes = Vec::new();
++        for field in plan
++            .push
++            .fields
++            .iter()
++            .filter(|field| field.field == PushField::BaseVertexInstance)
++        {
++            let FieldLocation::PushWindow { offset } = field.location else {
++                return None;
++            };
++            let (write, at) =
++                recording
++                    .push
++                    .iter()
++                    .enumerate()
++                    .find_map(|(i, (stages, start, bytes))| {
++                        let at = offset.checked_sub(*start)? as usize;
++                        (*stages == vk::ShaderStageFlags::VERTEX && at + 8 <= bytes.len())
++                            .then_some((i, at))
++                    })?;
++            base_pushes.push((write, at));
++        }
++        Some(Self {
++            token,
++            command_buffer: recording.command_buffer,
++            pass_shape,
++            pipeline: recording.pipeline,
++            recording: recording.owned(),
++            vertex_ranges: (!plan.vertex_buffers.is_empty()).then_some(*draw),
++            uses: uses.clone(),
++            stages,
++            index_use,
++            base_pushes,
++        })
++    }
++
++    /// A fixed-function non-indexed draw tracks its precise vertex and instance windows. For an
++    /// indexed draw the per-vertex window is already the whole binding, but its instance window
++    /// still depends on the instance arguments.
++    fn same_vertex_ranges(&self, draw: &DrawCall) -> bool {
++        match (self.vertex_ranges, draw) {
++            (None, _) => true,
++            (
++                Some(DrawCall::Indexed {
++                    instance_count,
++                    base_instance,
++                    ..
++                }),
++                DrawCall::Indexed {
++                    instance_count: count,
++                    base_instance: base,
++                    ..
++                },
++            ) => instance_count == *count && base_instance == *base,
++            (Some(kept), draw) => kept == *draw,
++        }
++    }
++
++    pub(super) fn scissor(&mut self, state: &crate::render_state::EncoderState) {
++        self.recording.state.scissors = state.vk_scissors(false);
++    }
++
++    pub(super) fn record(
++        &mut self,
++        encoder: &mut RenderLowering,
++        token: DrawToken,
++        draw: &DrawCall,
++        index: Option<&DrawSource<'_>>,
++    ) -> Result<bool, Error> {
++        if token != self.token
++            || self.command_buffer != encoder.current.draws
++            || self.pass_shape != encoder.current.shape.version()
++            || !self.same_vertex_ranges(draw)
++        {
++            return Ok(false);
++        }
++        let Some(args) = Arguments::new(draw) else {
++            return Ok(false);
++        };
++        if let (Some(source), Some(at), Some(len)) = (index, self.index_use, args.index_bytes) {
++            let end = IndexBufferRef::new(0, source.buffer.length()).fetch_end(source.offset);
++            let range = source.offset..(source.offset + len).min(end).max(source.offset);
++            let (identity, range) = source.buffer.tracked(range);
++            self.uses.patch_index(at, identity, range);
++        }
++        // Index rebinding/detachment still follows the general path. Earlier shader writers may
++        // require a geometry dependency even for this read-only draw.
++        if encoder.core.device().shared().rebinds.any_detached_now()
++            || encoder
++                .current
++                .geometry_writes
++                .barrier_before(&self.uses)
++                .is_some()
++        {
++            return Ok(false);
++        }
++        let live = std::sync::Arc::clone(&encoder.live);
++        let mut live = crate::device::lock(&live);
++        encoder.core.note_reaching(
++            self.stages,
++            (&self.uses, self.uses.resident()),
++            Some(&mut live.noted),
++        )?;
++        drop(live);
++        encoder.unordered.add(&self.uses);
++        let device = encoder.core.device().clone();
++        encoder.pass_start.announce(&device, &self.uses, false);
++        encoder.pass_start.add(&self.uses);
++        // This instance already gathered the same read-only shadows. The changed index
++        // range must still join its byte coverage for ordering against shadow copies.
++        encoder.gathering().add(&[], &self.uses);
++
++        let shared = device.shared();
++        let kept = &mut self.recording;
++        for &(write, at) in &self.base_pushes {
++            let bytes = &mut kept.push[write].2;
++            bytes[at..at + 4].copy_from_slice(&args.base[0].to_le_bytes());
++            bytes[at + 4..at + 8].copy_from_slice(&args.base[1].to_le_bytes());
++        }
++        kept.index =
++            index.and_then(|source| IndexBind::of(source, args.command, shared.sized_index_bind));
++        kept.draw = args.command;
++        let recording = kept.recording(shared, encoder.current.draws, self.pipeline);
++        let bound = if encoder.current.inline {
++            &mut encoder.held_bound
++        } else {
++            &mut encoder.current.bound
++        };
++        // SAFETY: the original draw retained every object and established the pass instance.
++        // The token still names its recording, with only the direct command's arguments changed.
++        unsafe { recording.record(bound) }.count(&shared.counts);
++        shared.counts.draw_shape_reused();
++        if !kept.pushed.is_empty() {
++            shared.counts.draw_pushing_set_zero();
++        }
++        if !kept.sets.is_empty() {
++            shared.counts.set_zero_set_reused();
++        }
++        if option_env!("NAM_TEST_TRACE_DIRECT_DRAW_REUSE").is_some() {
++            eprintln!("DIRECT_DRAW_REUSED");
++        }
++        Ok(true)
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/render/executions.rs b/crates/metal2vulkan-runtime/src/render/executions.rs
+index 3120b6d..938db60 100644
+--- a/crates/metal2vulkan-runtime/src/render/executions.rs
++++ b/crates/metal2vulkan-runtime/src/render/executions.rs
+@@ -2544,6 +2544,7 @@ impl RenderExecution {
+             quiet_bound_values: None,
+             bind_memo: crate::binding::BindMemo::default(),
+             shape_memo: Default::default(),
++            direct_draw: None,
+             last_retained: Default::default(),
+             heaps_noted: None,
+             inline: super::inline_first::Inline::Never,
+diff --git a/crates/metal2vulkan-runtime/src/render/inline_splits.rs b/crates/metal2vulkan-runtime/src/render/inline_splits.rs
+index e7bd3d4..9e54b63 100644
+--- a/crates/metal2vulkan-runtime/src/render/inline_splits.rs
++++ b/crates/metal2vulkan-runtime/src/render/inline_splits.rs
+@@ -592,32 +592,7 @@ fn record_kept(
+                     let Some((owned, pipeline)) = draws.next() else {
+                         break;
+                     };
+-                    recorded += Recording {
+-                        raw,
+-                        command_buffer: held,
+-                        layout: owned.layout,
+-                        shape: owned.shape,
+-                        pipeline: *pipeline,
+-                        sets: &owned.sets,
+-                        offsets: &owned.offsets,
+-                        pushed: &owned.pushed,
+-                        push_descriptor: shared.push_descriptor,
+-                        pushes_after_pipeline_binds: shared.pushes_after_pipeline_binds,
+-                        heap: owned.heap,
+-                        push: &owned.push,
+-                        vertex_buffers: &owned.vertex_buffers,
+-                        index: owned.index,
+-                        indirect: owned.indirect,
+-                        dynamic: &owned.dynamic,
+-                        topology: owned.topology,
+-                        primitive_restart: owned.primitive_restart,
+-                        state: &owned.state,
+-                        extended: owned.extended,
+-                        mesh: shared.mesh_draws.as_ref(),
+-                        draw: owned.draw,
+-                        pair: owned.pair.clone(),
+-                    }
+-                    .record(bound);
++                    recorded += owned.recording(shared, held, *pipeline).record(bound);
+                 }
+                 KeptCommand::Barrier(view_mask) => {
+                     render_target::between_draws(raw, held, *view_mask)
+diff --git a/crates/metal2vulkan-runtime/src/render/pending.rs b/crates/metal2vulkan-runtime/src/render/pending.rs
+index 2ffba8a..c5a7f67 100644
+--- a/crates/metal2vulkan-runtime/src/render/pending.rs
++++ b/crates/metal2vulkan-runtime/src/render/pending.rs
+@@ -86,6 +86,41 @@ pub(super) struct OwnedRecording {
+     pub(super) pair: Option<super::snapshot::Pair>,
+ }
+ 
++impl OwnedRecording {
++    pub(super) fn recording<'a>(
++        &'a self,
++        shared: &'a crate::device::DeviceShared,
++        command_buffer: vk::CommandBuffer,
++        pipeline: vk::Pipeline,
++    ) -> Recording<'a> {
++        Recording {
++            raw: shared.vk(),
++            command_buffer,
++            layout: self.layout,
++            shape: self.shape,
++            pipeline,
++            sets: &self.sets,
++            offsets: &self.offsets,
++            pushed: &self.pushed,
++            push_descriptor: shared.push_descriptor,
++            pushes_after_pipeline_binds: shared.pushes_after_pipeline_binds,
++            heap: self.heap,
++            push: &self.push,
++            vertex_buffers: &self.vertex_buffers,
++            index: self.index,
++            indirect: self.indirect,
++            dynamic: &self.dynamic,
++            topology: self.topology,
++            primitive_restart: self.primitive_restart,
++            state: &self.state,
++            extended: self.extended,
++            mesh: shared.mesh_draws.as_ref(),
++            draw: self.draw,
++            pair: self.pair.clone(),
++        }
++    }
++}
++
+ /// A draw whose pipeline is being made (the module docs).
+ pub(super) struct PendingDraw {
+     /// Its secondary command buffer, begun at the draw against its instance's pass.
+@@ -218,32 +253,7 @@ impl PendingDraw {
+             let mut recorded = Recorded::default();
+             if let Some(pipeline) = &pipeline {
+                 for owned in &self.recordings {
+-                    recorded += Recording {
+-                        raw,
+-                        command_buffer: cb,
+-                        layout: owned.layout,
+-                        shape: owned.shape,
+-                        pipeline: pipeline.raw,
+-                        sets: &owned.sets,
+-                        offsets: &owned.offsets,
+-                        pushed: &owned.pushed,
+-                        push_descriptor: shared.push_descriptor,
+-                        pushes_after_pipeline_binds: shared.pushes_after_pipeline_binds,
+-                        heap: owned.heap,
+-                        push: &owned.push,
+-                        vertex_buffers: &owned.vertex_buffers,
+-                        index: owned.index,
+-                        indirect: owned.indirect,
+-                        dynamic: &owned.dynamic,
+-                        topology: owned.topology,
+-                        primitive_restart: owned.primitive_restart,
+-                        state: &owned.state,
+-                        extended: owned.extended,
+-                        mesh: shared.mesh_draws.as_ref(),
+-                        draw: owned.draw,
+-                        pair: owned.pair.clone(),
+-                    }
+-                    .record(&mut bound);
++                    recorded += owned.recording(shared, cb, pipeline.raw).record(&mut bound);
+                 }
+             }
+             recorded.count(&shared.counts);
+diff --git a/crates/metal2vulkan-runtime/src/render/replay.rs b/crates/metal2vulkan-runtime/src/render/replay.rs
+index cc120f1..b1f9be1 100644
+--- a/crates/metal2vulkan-runtime/src/render/replay.rs
++++ b/crates/metal2vulkan-runtime/src/render/replay.rs
+@@ -659,6 +659,12 @@ impl RenderLowering {
+     /// Log the call `call` makes of the log, before it runs, where the encoder logs (the module
+     /// docs).
+     pub(crate) fn log(&mut self, call: impl FnOnce(&mut CallLog<RenderCall>) -> RenderCall) {
++        self.direct_draw = None;
++        self.log_call(call);
++    }
++
++    /// Log a direct draw or a scissor change, which can use the previous draw's recording.
++    pub(super) fn log_call(&mut self, call: impl FnOnce(&mut CallLog<RenderCall>) -> RenderCall) {
+         if let Some(log) = &mut self.log {
+             let call = call(&mut log.calls);
+             let extra = call.extra();

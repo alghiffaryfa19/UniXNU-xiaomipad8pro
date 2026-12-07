@@ -100,8 +100,11 @@ class ImageBuildTests(unittest.TestCase):
             env = {key: value for key, value in os.environ.items()
                    if not key.startswith(('PIANO_', 'K27_', 'KC_'))}
             env['PATH'] = os.pathsep.join((str(tools), env['PATH']))
+            # PIANO_USBHOST_A2 defaults to 1 since Round 2 (the A2 stack adds PianoUsbHostStackA2 and PianoXhciHost to
+            # the list). This fixture fakes two kexts only; pin the flag off so the descriptor handoff is exercised
+            # on the list as the config file gives it, not on a stack the fake worktree has no builder or descriptor for.
             env.update(PIANO_K27_TREE=str(repo), PIANO_KEXT_LIST=str(config), PIANO_KC_ONLY='1', K27_KERNEL=str(kernel),
-                       LLVM_NM='/usr/bin/true',
+                       LLVM_NM='/usr/bin/true', PIANO_USBHOST_A2='0',
                        PIANO_EXTRA_KEXTS='extra descriptor/PianoPower.json')
             cmd = ['bash', str(k27 / 'build-native-image.sh')]
             for value, expected_extra in ((env['PIANO_EXTRA_KEXTS'], []),

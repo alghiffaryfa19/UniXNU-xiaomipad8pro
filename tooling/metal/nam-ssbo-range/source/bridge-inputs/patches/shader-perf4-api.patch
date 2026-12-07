@@ -1,0 +1,24 @@
+--- a/crates/metal2vulkan/tests/api_surface.rs
++++ b/crates/metal2vulkan/tests/api_surface.rs
+@@ -224,6 +224,7 @@
+         struct StageSimd N;
+         enum ContainmentPolicy N;
+         struct DevicePolicy N;
++        struct ShaderPerf N;
+         enum HeapCompressionPolicy N;
+         enum CompletionPolicy N;
+         enum BatchOrderPolicy N;
+--- a/docs/API.md
++++ b/docs/API.md
+@@ -104,6 +104,11 @@
+   buffer completion and textures over host pages) and the AIR's rounding of each `half` operation
+   on a device without `shaderFloat16` (below), each listed in [FAST-PATHS.md](FAST-PATHS.md)
+   with its bound and the measured cost of its exact form.
++- **`shader_perf`** holds independently opt-in code generation choices. `barrier_scope`
++  bounds workgroup-only barrier memory scope, `fast_divide` selects reciprocal multiplication
++  for AIR `arcp` float divisions, and `pixel_sampler` shares level-zero image dimensions.
++  Each switch defaults off and contributes to the device profile fingerprint.
++  `exact_answers()` clears `fast_divide`.
+ - **`half` chains held at `float` precision without `shaderFloat16`** (`HalfChainPolicy::AtExits`,
+   the default; changes emitted code). A device without 16-bit floats has no `half` arithmetic, so
+   a module computes each `half` `+ - *` in `float` and rounds it by the device's quantize. An

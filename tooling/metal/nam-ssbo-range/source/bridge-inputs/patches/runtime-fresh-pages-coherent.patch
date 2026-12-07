@@ -1,0 +1,83 @@
+--- a/crates/metal2vulkan-runtime/src/fresh_pages.rs
++++ b/crates/metal2vulkan-runtime/src/fresh_pages.rs
+@@ -67,6 +67,24 @@
+     host_visible && size > FRESH_PAGES_PAST && cfg!(unix)
+ }
+ 
++/// Whether memory of a type with `flags` keeps fresh pages coherent between the host and the
++/// device with no cache upkeep, as the runtime does none (it flushes and invalidates no mapped
++/// range, `memory.rs`'s `host_cached`): the type must be one the host caches and that is coherent.
++/// The pages are anonymous memory, which the host maps write-back cached whatever type the import
++/// takes, so only a cached coherent type says the device sees the host's cached lines. A coherent
++/// type the host does not cache says that of the driver's own uncached mappings alone. Turnip on
++/// NativeAdreno (Adreno 830) offers imported pages as its one type, `DEVICE_LOCAL | HOST_VISIBLE
++/// | HOST_COHERENT` without `HOST_CACHED`, and leaves cache upkeep to the importer
++/// (`tu_GetMemoryHostPointerPropertiesEXT`; NativeAdrenoABI `BoImport`): below coherence level 2
++/// the kernel maps a GPU-writable import non-cacheable and maintains it only at map and unmap.
++/// GravityMark's 256 MiB write-combined buffer of per-frame constants took fresh pages there and
++/// the GPU read the DRAM under the CPU's dirty lines: every frame black. MoltenVK offers host
++/// pointers its cached coherent type (`0xf`), so its buffers still take the pages.
++pub(super) fn keeps_pages_coherent(flags: vk::MemoryPropertyFlags) -> bool {
++    use vk::MemoryPropertyFlags as P;
++    flags.contains(P::HOST_VISIBLE | P::HOST_COHERENT | P::HOST_CACHED)
++}
++
+ /// Anonymous private pages the runtime mapped for a buffer of its own, read-write and zero, and
+ /// unmapped as this goes: after the memory imported from them is freed (`memory.rs`'s `Block`).
+ #[derive(Debug)]
+@@ -178,8 +196,12 @@
+                 let types = unsafe { importer.memory_types(raw_device, pages.pointer()) }.ok()?;
+                 // The memory type the buffer would take without the pages: the pages take it, or
+                 // the buffer lies there as ever.
+-                let best = lock(&shared.memory).best_type(requirements.memory_type_bits, class)?;
+-                if types & 1 << best == 0 {
++                let (best, flags) = {
++                    let memory = lock(&shared.memory);
++                    let best = memory.best_type(requirements.memory_type_bits, class)?;
++                    (best, memory.type_flags(best)?)
++                };
++                if types & 1 << best == 0 || !keeps_pages_coherent(flags) {
+                     return None;
+                 }
+                 memory::import_own_pages(&shared.memory, raw_device, pages, best).ok()
+@@ -203,3 +225,40 @@
+         Ok(Some((raw, placement)))
+     }
+ }
++
++#[cfg(test)]
++mod coherence {
++    use super::keeps_pages_coherent;
++    use ash::vk::MemoryPropertyFlags as P;
++
++    /// Turnip on NativeAdreno (Adreno 830, coherence level below 2): the one memory type, which
++    /// `vkGetMemoryHostPointerPropertiesEXT` offers imported pages, is not cached: no fresh pages.
++    #[test]
++    fn adreno830_turnip_type_takes_no_fresh_pages() {
++        assert!(!keeps_pages_coherent(
++            P::DEVICE_LOCAL | P::HOST_VISIBLE | P::HOST_COHERENT
++        ));
++    }
++
++    /// MoltenVK on Apple silicon offers host pointers type 1, `0xf`: still fresh pages.
++    #[test]
++    fn moltenvk_cached_coherent_type_takes_fresh_pages() {
++        assert!(
++            P::from_raw(0xf)
++                == P::DEVICE_LOCAL | P::HOST_VISIBLE | P::HOST_COHERENT | P::HOST_CACHED
++        );
++        assert!(keeps_pages_coherent(P::from_raw(0xf)));
++        // Turnip with IO-coherent BOs (level 2, NativeAdrenoDeviceCachedCoherent): its cached
++        // coherent type takes them again.
++        assert!(keeps_pages_coherent(
++            P::DEVICE_LOCAL | P::HOST_VISIBLE | P::HOST_COHERENT | P::HOST_CACHED
++        ));
++    }
++
++    /// Cached but not coherent (ANV's non-coherent type) or not host-visible: never.
++    #[test]
++    fn incoherent_or_device_only_types_take_no_fresh_pages() {
++        assert!(!keeps_pages_coherent(P::HOST_VISIBLE | P::HOST_CACHED));
++        assert!(!keeps_pages_coherent(P::DEVICE_LOCAL));
++    }
++}

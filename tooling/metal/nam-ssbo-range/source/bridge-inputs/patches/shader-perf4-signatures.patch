@@ -1,0 +1,28 @@
+--- a/crates/metal2vulkan/tests/api_signatures.tsv
++++ b/crates/metal2vulkan/tests/api_signatures.tsv
+@@ -3674,6 +3674,7 @@
+ field	metal2vulkan::device::DevicePolicy.pipeline_waits	pub pipeline_waits: PipelineWaitPolicy
+ field	metal2vulkan::device::DevicePolicy.pointer_domain	pub pointer_domain: PointerDomain
+ field	metal2vulkan::device::DevicePolicy.render_lowering	pub render_lowering: RenderLoweringPolicy
++field	metal2vulkan::device::DevicePolicy.shader_perf	pub shader_perf: ShaderPerf
+ field	metal2vulkan::device::DriverDiagnostic.id	pub id: i32
+ field	metal2vulkan::device::DriverDiagnostic.id_name	pub id_name: &'static str
+ field	metal2vulkan::device::DriverDiagnostic.text	pub text: Cow<'static, str>
+@@ -3875,6 +3876,9 @@
+ field	metal2vulkan::device::Requirements.spirv_capabilities	pub spirv_capabilities: BTreeSet<SpirvCapability>
+ field	metal2vulkan::device::Requirements.spirv_extensions	pub spirv_extensions: BTreeSet<SpirvExtension>
+ field	metal2vulkan::device::Requirements.stage_flags	pub stage_flags: BTreeSet<StageCreateFlag>
++field	metal2vulkan::device::ShaderPerf.barrier_scope	pub barrier_scope: bool
++field	metal2vulkan::device::ShaderPerf.fast_divide	pub fast_divide: bool
++field	metal2vulkan::device::ShaderPerf.pixel_sampler	pub pixel_sampler: bool
+ field	metal2vulkan::device::SimdSupport.fragment	pub fragment: StageSimd
+ field	metal2vulkan::device::SimdSupport.kernel	pub kernel: StageSimd
+ field	metal2vulkan::device::SimdSupport.vertex	pub vertex: StageSimd
+@@ -9575,6 +9579,7 @@
+ struct	metal2vulkan::device::MetalDeviceProperties	#[derive(Clone, Debug, PartialEq, Eq)] #[non_exhaustive] pub struct MetalDeviceProperties
+ struct	metal2vulkan::device::OpBits	#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)] pub struct OpBits(pub u32)
+ struct	metal2vulkan::device::Requirements	#[derive(Clone, Debug, Default, PartialEq, Eq)] #[non_exhaustive] pub struct Requirements
++struct	metal2vulkan::device::ShaderPerf	#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))] #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)] #[non_exhaustive] pub struct ShaderPerf
+ struct	metal2vulkan::device::SimdSupport	#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)] #[non_exhaustive] pub struct SimdSupport
+ struct	metal2vulkan::device::SpirvCapability	#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))] #[cfg_attr(feature = "serde", serde(transparent))] #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)] #[repr(transparent)] pub struct SpirvCapability(u32)
+ struct	metal2vulkan::device::SpirvValidation	#[derive(Clone, Debug, PartialEq, Eq, Hash)] #[non_exhaustive] pub struct SpirvValidation

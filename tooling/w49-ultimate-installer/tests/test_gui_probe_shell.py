@@ -1,11 +1,14 @@
 import json
 import os
 from pathlib import Path
+import sys
 import tempfile
 from time import monotonic
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from pad_gui_alive import BootIdentity, GuiDead, GuiUnverified, pre_deploy_reports, sample_windowserver, verify_metal
 from pad_install import Install
@@ -201,3 +204,7 @@ class GuiProbeShellTests(unittest.TestCase):
         (reports / current).touch()
         with self.assertRaisesRegex(GuiDead, f"new WindowServer crash report {current}"):
             sample_windowserver(self.install, self.log, monotonic() + 5, self.boot)
+
+
+if __name__ == "__main__":
+    unittest.main()

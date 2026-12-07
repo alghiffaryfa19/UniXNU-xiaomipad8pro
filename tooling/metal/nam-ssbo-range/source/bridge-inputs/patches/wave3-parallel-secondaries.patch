@@ -1,0 +1,106 @@
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -2537,9 +2537,23 @@
+         self.state.set_depth_bounds(min, max, self.core.device().properties().depth_bounds)
+     }
+ 
++    fn begin_parallel_children(&mut self) {
++        self.log(|_| RenderCall::BeginParallelChildren);
++        if matches!(self.inline, inline_first::Inline::Open { .. }) {
++            self.inline = inline_first::Inline::Never;
++        }
++    }
++
+     fn next_parallel_child(&mut self) -> Result<(), Error> {
+         self.log(|_| RenderCall::NextParallelChild);
+         self.set_visibility_mode(VisibilityResultMode::Disabled, 0)?;
++        // Each child starts a fresh secondary with no Vulkan binding state.
++        // Its predecessor stays in this attachment instance's execution list.
++        self.begin_current_draws()?;
++        self.current.pieces.push(Piece::Draws(self.current.draws));
++        self.current.draws = vk::CommandBuffer::null();
++        self.current.bound = Bound::default();
++        self.current.rerecord = None;
+         *self.state = EncoderState::metal_defaults(
+             self.rate_map.as_ref().map_or(self.layout.extent, RateMappedPass::area),
+         );
+@@ -5374,7 +5388,7 @@
+                             steps.after(raw, command_buffer, last, tiles);
+                         }
+                         let later = drawn.iter().zip(&objects);
+-                        for (index, ((draws, _, _), (pass, framebuffer))) in (inlined..).zip(later)
++                        for (index, ((draws, pieces, _), (pass, framebuffer))) in (inlined..).zip(later)
+                         {
+                             // Each instance after the first sees everything the one before wrote.
+                             if index > 0 {
+@@ -5382,6 +5396,11 @@
+                             }
+                             steps.before(raw, command_buffer, index);
+                             steps.begin(raw, command_buffer, index, pass.raw, framebuffer.raw);
++                            for piece in pieces {
++                                if let Piece::Draws(child) = piece {
++                                    raw.cmd_execute_commands(command_buffer, &[*child]);
++                                }
++                            }
+                             // An instance whose secondary never began recorded nothing: its
+                             // render pass instance runs its loads and stores alone.
+                             if *draws != vk::CommandBuffer::null() {
+@@ -9954,6 +9973,19 @@
+         }
+     }
+ 
++    /// Begin the children of an `MTLParallelRenderCommandEncoder`. Call
++    /// before encoding draws so every child can use its own secondary.
++    pub fn begin_parallel_children(&mut self) -> Result<(), Error> {
++        if self.lowers_at_call() {
++            self.at_call(|lowering| {
++                lowering.begin_parallel_children();
++                Ok(())
++            })
++        } else {
++            self.defer(|_| RenderCall::BeginParallelChildren)
++        }
++    }
++
+     /// Start another independent child of a parallel render pass. The render
+     /// pass, its attachments, and prior writes stay live across the boundary.
+     pub fn next_parallel_child(&mut self) -> Result<(), Error> {
+diff --git a/crates/metal2vulkan-runtime/src/render/replay.rs b/crates/metal2vulkan-runtime/src/render/replay.rs
+--- a/crates/metal2vulkan-runtime/src/render/replay.rs
++++ b/crates/metal2vulkan-runtime/src/render/replay.rs
+@@ -162,6 +162,7 @@
+ pub(crate) enum RenderCall {
+     Timestamp(crate::CounterSampleBuffer, u64, bool),
+     DebugMarker(std::ffi::CString),
++    BeginParallelChildren,
+     NextParallelChild,
+     PipelineState(Held),
+     Buffer(Table, Option<Held>, u64, u32),
+@@ -343,6 +344,7 @@
+         match self {
+             C::Timestamp(..) => "sampleCountersInBuffer:atSampleIndex:withBarrier:",
+             C::DebugMarker(_) => "debugMarker",
++            C::BeginParallelChildren => "parallelRenderCommandEncoderWithDescriptor:",
+             C::NextParallelChild => "nextParallelChild",
+             C::PipelineState(_) => "setRenderPipelineState:",
+             C::Buffer(table, ..) => staged(
+@@ -714,6 +716,7 @@
+     match call {
+         C::Timestamp(buffer, index, barrier) => encoder.timestamp(buffer, *index, *barrier),
+         C::DebugMarker(name) => encoder.debug_marker(name),
++        C::BeginParallelChildren => { encoder.begin_parallel_children(); Ok(()) }
+         C::NextParallelChild => encoder.next_parallel_child(),
+         C::PipelineState(state) => encoder.set_render_pipeline_state(log.render_state(*state)),
+         C::Buffer(table, buffer, offset, index) => {
+diff --git a/crates/metal2vulkan-runtime/src/render/call_checks.rs b/crates/metal2vulkan-runtime/src/render/call_checks.rs
+--- a/crates/metal2vulkan-runtime/src/render/call_checks.rs
++++ b/crates/metal2vulkan-runtime/src/render/call_checks.rs
+@@ -163,6 +163,7 @@
+                 Ok(Checked::Logged)
+             }
+             C::DebugMarker(_) => Ok(Checked::Logged),
++            C::BeginParallelChildren => Ok(Checked::Logged),
+             C::NextParallelChild => {
+                 for table in &mut self.tables {
+                     table.clear();

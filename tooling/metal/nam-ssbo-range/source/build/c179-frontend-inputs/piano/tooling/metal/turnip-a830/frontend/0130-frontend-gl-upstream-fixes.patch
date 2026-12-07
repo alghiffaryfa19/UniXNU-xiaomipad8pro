@@ -1,0 +1,46 @@
+# SPDX-License-Identifier: MIT
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -2501,6 +2501,15 @@
+ - (id)newFunctionWithPluginData:(NSData *)data bitcodeType:(NSUInteger)kind {
+  if((kind!=1 && kind!=2) || ![data isKindOfClass:NSData.class] || !data.length || data.length>nbGLLimit)
+   return nbGLRefuse(@"invalid renderer variant");
++ if(namRuntimeOptions().glUpstreamFixes) {
++  // GLDPlugin32023 reads a stage-specific prefix and accepts odd lengths above it.
++  const MTLFunctionType stage=self.functionType;
++  const NSUInteger minimum=stage==MTLFunctionTypeVertex ? 0x7c :
++                           stage==MTLFunctionTypeFragment ? 0x6c : 0x18;
++  if(data.length<minimum)
++   return nbGLRefuse([NSString stringWithFormat:@"pluginData length %lu below stage %lu minimum %lu",
++                     (unsigned long)data.length,(unsigned long)stage,(unsigned long)minimum]);
++ }
+  return nbGLFunction(self.glIR,self.functionInputs,self.functionType,[data copy]);
+ }
+ @end
+@@ -8434,6 +8443,15 @@
+   if(n!=2+2*(size_t)count)return nbGLRefuse(@"input description count differs from length");
+  }
+  return nbGLFunction(snapshot,inputs,stage,nil);
++}
++- (id)newFunctionWithGLCoreIR:(const void *)ir functionType:(MTLFunctionType)stage {
++ return [self newFunctionWithGLCoreIR:ir inputsDescription:nil functionType:stage];
++}
++- (id)newFunctionWithGLIR:(const void *)ir inputsDescription:(dispatch_data_t)inputs functionType:(MTLFunctionType)stage {
++ return [self newFunctionWithGLCoreIR:ir inputsDescription:inputs functionType:stage];
++}
++- (id)newFunctionWithGLIR:(const void *)ir functionType:(MTLFunctionType)stage {
++ return [self newFunctionWithGLCoreIR:ir inputsDescription:nil functionType:stage];
+ }
+ - (id<MTLLibrary>)newLibraryWithData:(dispatch_data_t)data error:(NSError **)error {
+  const void *bytes=nullptr;size_t size=0;dispatch_data_t mapped=dispatch_data_create_map(data,&bytes,&size);
+@@ -9136,6 +9154,10 @@
+  const auto &options=namRuntimeOptions();
+  for(unsigned i=0;i<count;i++) {
+   SEL selector=method_getName(methods[i]);
++  if((!options.glCoreIR || !options.glUpstreamFixes) &&
++     (selector==@selector(newFunctionWithGLCoreIR:functionType:) ||
++      selector==@selector(newFunctionWithGLIR:inputsDescription:functionType:) ||
++      selector==@selector(newFunctionWithGLIR:functionType:)))continue;
+   if(!options.glCoreIR && selector==sel_registerName("newFunctionWithGLCoreIR:inputsDescription:functionType:"))continue;
+   if(!options.libraryDescriptor && (selector==@selector(newLibraryWithDescriptor:error:) ||
+      selector==@selector(newLibraryWithDescriptor:destinationBinaryArchive:error:) ||

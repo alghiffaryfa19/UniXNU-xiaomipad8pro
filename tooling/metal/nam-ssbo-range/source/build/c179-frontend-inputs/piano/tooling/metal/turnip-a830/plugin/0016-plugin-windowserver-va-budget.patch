@@ -1,0 +1,37 @@
+Reduce WindowServer address-space use by large BO size classes and image spares.
+
+--- a/NativeAdrenoMetalPlugin.mm
++++ b/NativeAdrenoMetalPlugin.mm
+@@ -395,22 +395,23 @@
+             }
+             setenv("METAL2VULKAN_BLOCK_MIB", text[0] ? text : "16", 0);
+         }
+-        // A client's cache of freed BOs (Turnip's darwin backend: TU_DARWIN_BO_CACHE_MB, 96 by default, and TU_DARWIN_BO_CACHE_SMALL_MB
+-        // for BOs of at most 1 MiB, 16): 16 and 8 MiB in every process but WindowServer, which keeps the defaults, as upstream's plugin
+-        // (NativeMetal 52162a4) for all but its render server. Every BO is wired guest memory and each resident client kept its cache full.
+-        if (strcmp(getprogname(), "WindowServer")) {
+-            setenv("TU_DARWIN_BO_CACHE_MB", "16", 0);
+-            setenv("TU_DARWIN_BO_CACHE_SMALL_MB", "8", 0);
+-        }
++        const bool renderServer = !strcmp(getprogname(), "WindowServer");
++        // Turnip allocates above-budget BOs at their requested size. An 8 MiB large-BO
++        // budget keeps compositor images above the pooled-image cutoff out of size
++        // classes and out of the idle BO cache. Keep the small BOs used by command streams.
++        setenv("TU_DARWIN_BO_CACHE_MB", renderServer ? "8" : "16", 0);
++        setenv("TU_DARWIN_BO_CACHE_SMALL_MB", renderServer ? "16" : "8", 0);
++        if (renderServer)
++            setenv("METAL2VULKAN_IMAGE_SPARE_MIB", "32", 0);
+         // The render server's queue at a high global priority (the board's patches/metal2vulkan/0012, as upstream's plugin does for
+         // backboardd): a Vulkan queue's priority is fixed when the device opens, and the board's Turnip moves the process's ring to it
+         // (patches/mesa/turnip-darwin-queue-priority.patch), so WindowServer's frames do not wait on the GPU behind an app's.
+-        if (!strcmp(getprogname(), "WindowServer"))
++        if (renderServer)
+             setenv("METAL2VULKAN_QUEUE_PRIORITY", "high", 0);
+         // WindowServer's 4:2:0 YCbCr surface textures (video frames: the lock screen's wallpaper) over their planes alone, which its
+         // shaders read in place (patches/metal2vulkan-macos/0001): no 100 MiB image and staging per 4K texture, and no CPU-converted
+         // copy per pool surface (1.2 GB of the guest's memory at the lock screen, which then had none for the hardware decoder).
+-        if (!strcmp(getprogname(), "WindowServer") && access("/private/var/ngpu/debug/no-ycbcr-planes", F_OK) != 0)
++        if (renderServer && access("/private/var/ngpu/debug/no-ycbcr-planes", F_OK) != 0)
+             setenv("METAL2VULKAN_YCBCR_PLANES_ONLY", "1", 0);
+         // The frontend's refusals (a texture it does not make, with the reason) on stderr too, where stderr-log=1 shows them.
+         setenv("NMB_LOG_STDERR", "1", 1);

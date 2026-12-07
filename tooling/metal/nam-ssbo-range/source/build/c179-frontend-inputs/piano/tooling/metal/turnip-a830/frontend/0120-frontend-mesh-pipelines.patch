@@ -1,0 +1,351 @@
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -3034,6 +3034,25 @@
+ extern "C" bool nmb_function_handle_matches(const NmbFunctionHandle *,const NmbFunctionHandle *);
+ extern "C" NmbComputePipeline *nmb_compute_pipeline_add_binary(const NmbComputePipeline *,NmbFunction *const *,size_t);
+ struct NmbFunctionArray {NmbFunction *const *functions;uint64_t count;};
++struct NmbMeshStage {
++ const NmbFunction *function;
++ NmbFunctionArray linked,private_linked,binary;
++};
++struct NmbMeshPipelineDescriptor {
++ NmbMeshStage object,mesh,fragment;
++ NmbColorAttachment colors[8];
++ uint64_t depth_format,stencil_format,samples,rasterization,alpha_to_coverage,alpha_to_one,supports_icb,payload_length;
++ const char *label;
++};
++struct NmbMeshPipelineLimits {uint64_t object_threads,mesh_threads,mesh_groups;};
++extern "C" bool nmb_indirect_render_draw_mesh(const NmbIndirectRenderCommand *,const uint64_t *grid,
++                       const uint64_t *objectThreads,const uint64_t *meshThreads,bool gridIsThreads);
++extern "C" bool nmb_indirect_render_set_object_memory(const NmbIndirectRenderCommand *,uint64_t length,uint64_t index);
++extern "C" NmbRenderPipeline *nmb_mesh_pipeline_new(NmbDevice *,const NmbMeshPipelineDescriptor *,
++                    const NmbPipelineOptions *,NmbReflection **,NmbMeshPipelineLimits *);
++extern "C" bool nmb_render_set_object_memory(NmbEncoder *,uint64_t length,uint64_t index);
++extern "C" bool nmb_render_draw_mesh(NmbEncoder *,const uint64_t *grid,const uint64_t *objectThreads,
++                    const uint64_t *meshThreads,const NmbBuffer *indirect,uint64_t offset,bool gridIsThreads);
+ extern "C" NmbRenderPipeline *nmb_render_pipeline_new_with_binaries(NmbDevice *,const NmbRenderPipelineDescriptor *,const NmbPipelineOptions *,uint64_t,const NmbFunctionArray *);
+ extern "C" NmbComputePipeline *nmb_compute_pipeline_new_with_binaries(NmbDevice *,const NmbComputePipelineDescriptor *,const NmbPipelineOptions *,const NmbFunctionArray *);
+ extern "C" NmbReflection *nmb_render_pipeline_reflection_with_binaries(const NmbRenderPipelineDescriptor *,const NmbFunctionArray *);
+@@ -3211,7 +3230,7 @@
+ }
+ - (void)dealloc {nmb_render_pipeline_release(_handle);}
+ - (MTLResourceID)gpuResourceID {MTLResourceID id_;id_._impl=nmb_render_pipeline_resource_id(_handle);return id_;}
+-// These states have vertex and fragment stages. Tile pipeline creation is unavailable.
++// Tile pipeline creation is unavailable.
+ - (NSUInteger)maxTotalThreadsPerThreadgroup {return 0;}
+ - (BOOL)threadgroupSizeMatchesTileSize {return NO;}
+ - (id<MTLFunctionHandle>)functionHandleWithFunction:(id<MTLFunction>)function stage:(MTLRenderStages)stage {
+@@ -3234,6 +3253,14 @@
+  state.dumpInfo=self.dumpInfo;state.stateFormat=self.stateFormat;
+  if(error)*error=nil;return (id<MTLRenderPipelineState>)state;
+ }
++@end
++@interface NBMeshRenderPipeline : NBRenderPipeline
++@property(nonatomic) NSUInteger maxTotalThreadsPerObjectThreadgroup,maxTotalThreadsPerMeshThreadgroup,maxTotalThreadgroupsPerMeshGrid;
++@property(nonatomic) NSUInteger objectThreadExecutionWidth,meshThreadExecutionWidth;
++@property(nonatomic) MTLSize requiredThreadsPerObjectThreadgroup,requiredThreadsPerMeshThreadgroup;
++@property(nonatomic) BOOL supportIndirectCommandBuffers;
++@end
++@implementation NBMeshRenderPipeline
+ @end
+ @interface NBSampler : NBObject
+ @property(nonatomic) NmbSampler *handle;
+@@ -3367,6 +3394,24 @@
+  icbCheck(nmb_indirect_render_draw_indexed(_handle,p,count,type,[(NBBuffer *)indices handle],offset,instances,baseVertex,baseInstance),
+           "indirect drawIndexedPrimitives");
+ }
++- (void)setObjectThreadgroupMemoryLength:(NSUInteger)n atIndex:(NSUInteger)i {
++ icbCheck(nmb_indirect_render_set_object_memory(_handle,n,i),"indirect setObjectThreadgroupMemoryLength");
++}
++- (void)drawMeshGrid:(MTLSize)grid isThreads:(BOOL)isThreads
++       objectThreads:(MTLSize)objectThreads meshThreads:(MTLSize)meshThreads {
++ const std::array<uint64_t,3> g={grid.width,grid.height,grid.depth};
++ const std::array<uint64_t,3> o={objectThreads.width,objectThreads.height,objectThreads.depth};
++ const std::array<uint64_t,3> m={meshThreads.width,meshThreads.height,meshThreads.depth};
++ icbCheck(nmb_indirect_render_draw_mesh(_handle,g.data(),o.data(),m.data(),isThreads),"indirect draw mesh");
++}
++- (void)drawMeshThreadgroups:(MTLSize)grid threadsPerObjectThreadgroup:(MTLSize)objectThreads
++                        threadsPerMeshThreadgroup:(MTLSize)meshThreads {
++ [self drawMeshGrid:grid isThreads:NO objectThreads:objectThreads meshThreads:meshThreads];
++}
++- (void)drawMeshThreads:(MTLSize)grid threadsPerObjectThreadgroup:(MTLSize)objectThreads
++                    threadsPerMeshThreadgroup:(MTLSize)meshThreads {
++ [self drawMeshGrid:grid isThreads:YES objectThreads:objectThreads meshThreads:meshThreads];
++}
+ - (void)setBarrier {icbCheck(nmb_indirect_render_set_barrier(_handle,true),"indirect render setBarrier");}
+ - (void)clearBarrier {icbCheck(nmb_indirect_render_set_barrier(_handle,false),"indirect render clearBarrier");}
+ - (void)reset {icbCheck(nmb_indirect_render_reset(_handle),"indirect render reset");}
+@@ -4738,6 +4783,7 @@
+ @interface NBRenderEncoder : NBEncoder
+ @property(nonatomic) uint64_t passKey;   // colour 0 format | load << 16 | surface << 18 | big << 19
+ @property(nonatomic) uint64_t passPixels;   // colour attachment 0's pixels
++@property(nonatomic,strong) NBMeshRenderPipeline *meshState;
+ @end
+ // Render-pass barriers off while /Library/Preferences/com.droidvm.nmb-no-render-barrier exists (read once per process; a process
+ // whose sandbox cannot see the file keeps them on): the A/B switch for them without restaging the plugin.
+@@ -4783,6 +4829,15 @@
+  return policy;
+ }
+ static bool nbRenderBarriers() {return nbBarrierPolicy()!=NBBarriersNone;}
++static bool meshThreadsFit(MTLSize threads,MTLSize required,NSUInteger limit) {
++ if(required.width && (threads.width!=required.width || threads.height!=required.height || threads.depth!=required.depth))return false;
++ if(!threads.width || !threads.height || !threads.depth)return true;
++ return threads.width<=limit/threads.height/threads.depth;
++}
++static bool meshRequiredSizeFits(MTLSize size,NSUInteger limit) {
++ if(!size.width && !size.height && !size.depth)return true;
++ return size.width && size.height && size.depth && meshThreadsFit(size,size,limit);
++}
+ @implementation NBRenderEncoder
+ - (void)setVertexVisibleFunctionTable:(id<MTLVisibleFunctionTable>)table atBufferIndex:(NSUInteger)index {
+  id<MTLVisibleFunctionTable> __unsafe_unretained slot=table;
+@@ -4825,7 +4880,9 @@
+  if(dumpDescribes())self.dumpPipeline=state;
+  noteFormats(self.passKey|((uint64_t)((NBRenderPipeline *)state).stateFormat<<32));
+  if(gDrawStats)[self noteState:kDSPipeline key:0 object:(__bridge const void *)state value:0];
+- ENCODE([self check:nmb_render_set_pipeline(self.handle,[(NBRenderPipeline *)state handle]) what:"setRenderPipelineState"]);
++ NBRenderPipeline *pipeline=(NBRenderPipeline *)state;
++ self.meshState=[pipeline isKindOfClass:[NBMeshRenderPipeline class]]?(NBMeshRenderPipeline *)pipeline:nil;
++ ENCODE([self check:nmb_render_set_pipeline(self.handle,pipeline.handle) what:"setRenderPipelineState"]);
+ }
+ - (void)setVertexBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i {[self buffer:b offset:o index:i stage:1];}
+ - (void)setFragmentBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i {[self buffer:b offset:o index:i stage:2];}
+@@ -4878,7 +4935,54 @@
+ - (void)setObjectSamplerStates:(const id<MTLSamplerState> __unsafe_unretained [])s lodMinClamps:(const float [])a lodMaxClamps:(const float [])b withRange:(NSRange)r {
+  for(NSUInteger k=0;k<r.length;k++)[self sampler:s[k] lodMin:a[k] max:b[k] index:r.location+k stage:NMB_ENCODER_STAGE_OBJECT];
+ }
++- (void)setObjectThreadgroupMemoryLength:(NSUInteger)n atIndex:(NSUInteger)i {
++ ENCODE([self check:nmb_render_set_object_memory(self.handle,n,i) what:"setObjectThreadgroupMemoryLength"]);
++}
+ - (void)setMeshBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i {[self buffer:b offset:o index:i stage:NMB_ENCODER_STAGE_MESH];}
++- (void)setMeshBufferOffset:(NSUInteger)o atIndex:(NSUInteger)i {[self offset:o index:i stage:NMB_ENCODER_STAGE_MESH];}
++- (void)setMeshBuffers:(const id<MTLBuffer> __unsafe_unretained [])b offsets:(const NSUInteger [])o withRange:(NSRange)r {
++ for(NSUInteger k=0;k<r.length;k++)[self buffer:b[k] offset:o[k] index:r.location+k stage:NMB_ENCODER_STAGE_MESH];
++}
++- (void)setMeshBytes:(const void *)p length:(NSUInteger)n atIndex:(NSUInteger)i {[self bytes:p length:n index:i stage:NMB_ENCODER_STAGE_MESH];}
++- (void)setMeshTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {[self texture:t index:i stage:NMB_ENCODER_STAGE_MESH];}
++- (void)setMeshTextures:(const id<MTLTexture> __unsafe_unretained [])t withRange:(NSRange)r {
++ for(NSUInteger k=0;k<r.length;k++)[self texture:t[k] index:r.location+k stage:NMB_ENCODER_STAGE_MESH];
++}
++- (void)setMeshSamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)i {[self sampler:s index:i stage:NMB_ENCODER_STAGE_MESH];}
++- (void)setMeshSamplerState:(id<MTLSamplerState>)s lodMinClamp:(float)a lodMaxClamp:(float)b atIndex:(NSUInteger)i {[self sampler:s lodMin:a max:b index:i stage:NMB_ENCODER_STAGE_MESH];}
++- (void)setMeshSamplerStates:(const id<MTLSamplerState> __unsafe_unretained [])s withRange:(NSRange)r {
++ for(NSUInteger k=0;k<r.length;k++)[self sampler:s[k] index:r.location+k stage:NMB_ENCODER_STAGE_MESH];
++}
++- (void)setMeshSamplerStates:(const id<MTLSamplerState> __unsafe_unretained [])s lodMinClamps:(const float [])a lodMaxClamps:(const float [])b withRange:(NSRange)r {
++ for(NSUInteger k=0;k<r.length;k++)[self sampler:s[k] lodMin:a[k] max:b[k] index:r.location+k stage:NMB_ENCODER_STAGE_MESH];
++}
++- (void)drawMeshGrid:(MTLSize)grid isThreads:(BOOL)isThreads indirect:(NBBuffer *)buffer offset:(NSUInteger)offset
++       objectThreads:(MTLSize)objectThreads meshThreads:(MTLSize)meshThreads {
++ NBMeshRenderPipeline *state=self.meshState;
++ if(state && (!meshThreadsFit(meshThreads,state.requiredThreadsPerMeshThreadgroup,state.maxTotalThreadsPerMeshThreadgroup) ||
++    (state.maxTotalThreadsPerObjectThreadgroup &&
++     !meshThreadsFit(objectThreads,state.requiredThreadsPerObjectThreadgroup,state.maxTotalThreadsPerObjectThreadgroup)))) {
++  [self.commandBuffer refuse:@"mesh draw threadgroup size exceeds or differs from the pipeline size"];return;
++ }
++ const std::array<uint64_t,3> g={grid.width,grid.height,grid.depth};
++ const std::array<uint64_t,3> o={objectThreads.width,objectThreads.height,objectThreads.depth};
++ const std::array<uint64_t,3> m={meshThreads.width,meshThreads.height,meshThreads.depth};
++ if(buffer)[self.commandBuffer.resourceOwners addObject:buffer];
++ ENCODE([self check:nmb_render_draw_mesh(self.handle,g.data(),o.data(),m.data(),buffer.handle,offset,isThreads) what:"draw mesh"]);
++}
++- (void)drawMeshThreadgroups:(MTLSize)grid threadsPerObjectThreadgroup:(MTLSize)objectThreads
++                        threadsPerMeshThreadgroup:(MTLSize)meshThreads {
++ [self drawMeshGrid:grid isThreads:NO indirect:nil offset:0 objectThreads:objectThreads meshThreads:meshThreads];
++}
++- (void)drawMeshThreads:(MTLSize)grid threadsPerObjectThreadgroup:(MTLSize)objectThreads
++                    threadsPerMeshThreadgroup:(MTLSize)meshThreads {
++ [self drawMeshGrid:grid isThreads:YES indirect:nil offset:0 objectThreads:objectThreads meshThreads:meshThreads];
++}
++- (void)drawMeshThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)buffer indirectBufferOffset:(NSUInteger)offset
++                     threadsPerObjectThreadgroup:(MTLSize)objectThreads threadsPerMeshThreadgroup:(MTLSize)meshThreads {
++ if(![(id)buffer isKindOfClass:[NBBuffer class]]){[self.commandBuffer refuse:@"invalid mesh indirect buffer"];return;}
++ [self drawMeshGrid:MTLSizeMake(0,0,0) isThreads:NO indirect:(NBBuffer *)buffer offset:offset objectThreads:objectThreads meshThreads:meshThreads];
++}
+ - (void)setDepthStencilState:(id<MTLDepthStencilState>)state {
+  if(state && ![(id)state isKindOfClass:[NBDepthStencil class]]){[self.commandBuffer refuse:@"foreign depth/stencil state"];return;}
+  if(dumpDescribes())self.dumpDepth=state;
+@@ -6424,6 +6528,26 @@
+  return true;
+ }
+ static bool linkedHandles(NSArray<id<MTLFunction>> *functions,std::vector<NmbFunction *> &out);
++namespace {
++struct NBMeshStageLinks {
++ std::vector<NmbFunction *> functions,privateFunctions,binaries;
++ bool read(id<MTLFunction> function,MTLFunctionType type,MTLLinkedFunctions *links,NmbMeshStage &out,NSError **error) {
++  if(function && (![(id)function isKindOfClass:[NBFunction class]] || function.functionType!=type ||
++                  ![(NBFunction *)function handle])) {
++   if(error)*error=nbError(@"invalid function for mesh pipeline stage");
++   return false;
++  }
++  if(links.groups.count || !linkedHandles(links.functions,functions) ||
++     !linkedHandles(links.privateFunctions,privateFunctions) || !linkedHandles(links.binaryFunctions,binaries)) {
++   if(error)*error=nbError(@"invalid or grouped linked functions in mesh pipeline");
++   return false;
++  }
++  out={[(NBFunction *)function handle],{functions.data(),functions.size()},
++       {privateFunctions.data(),privateFunctions.size()},{binaries.data(),binaries.size()}};
++  return true;
++ }
++};
++}
+ static bool renderDescriptor(MTLRenderPipelineDescriptor *d,NBRenderDescriptor *p,NSError **error) {
+  if(![(id)d.vertexFunction isKindOfClass:[NBFunction class]] || (d.fragmentFunction && ![(id)d.fragmentFunction isKindOfClass:[NBFunction class]])) {
+   if(error)*error=nbError(@"foreign function");return false;
+@@ -6651,11 +6775,18 @@
+ @end
+ @implementation NBReflectedThreadgroup
+ @end
++@interface NBReflectedObjectPayload : NBArgument
++@end
++@implementation NBReflectedObjectPayload
++- (NSUInteger)objectPayloadAlignment {return reflectionValue(self.json[@"payload"],@"alignment");}
++- (NSUInteger)objectPayloadDataSize {return reflectionValue(self.json[@"payload"],@"size");}
++@end
+ static Class reflectedBindingClass(MTLBindingType type) {
+  switch(type) {
+   case MTLBindingTypeBuffer:return [NBReflectedBuffer class];
+   case MTLBindingTypeTexture:return [NBReflectedTexture class];
+   case MTLBindingTypeThreadgroupMemory:return [NBReflectedThreadgroup class];
++  case MTLBindingTypeObjectPayload:return [NBReflectedObjectPayload class];
+   default:return [NBArgument class];
+  }
+ }
+@@ -6665,7 +6796,7 @@
+  return arguments;
+ }
+ @interface NBRenderPipelineReflection : MTLRenderPipelineReflection
+-@property(nonatomic,strong) NSArray *vertexList,*fragmentList;
++@property(nonatomic,strong) NSArray *vertexList,*fragmentList,*objectList,*meshList;
+ @end
+ @implementation NBRenderPipelineReflection
+ NB_REFLECTION_ANSWERS_MISSING
+@@ -6675,8 +6806,8 @@
+ - (NSArray *)vertexBindings {return _vertexList;}
+ - (NSArray *)fragmentBindings {return _fragmentList;}
+ - (NSArray *)tileBindings {return @[];}
+-- (NSArray *)objectBindings {return @[];}
+-- (NSArray *)meshBindings {return @[];}
++- (NSArray *)objectBindings {return _objectList?:@[];}
++- (NSArray *)meshBindings {return _meshList?:@[];}
+ @end
+ @interface NBComputePipelineReflection : MTLComputePipelineReflection
+ @property(nonatomic,strong) NSArray *argumentList;
+@@ -6709,14 +6840,19 @@
+ }
+ // Metal answers a reflection where the options ask for argument or buffer type information.
+ static bool wantsReflection(MTLPipelineOption options) {return options&(MTLPipelineOptionBindingInfo|MTLPipelineOptionBufferTypeInfo);}
+-static id renderReflection(const NBRenderDescriptor *p) {
+- const auto binaries=p->binaryLinks();
+- NSDictionary *json=reflectionJSON(nmb_render_pipeline_reflection_with_binaries(p,binaries.data()),"render pipeline");
++static MTLRenderPipelineReflection *renderReflectionFromHandle(NmbReflection *handle,const char *what) {
++ NSDictionary *json=reflectionJSON(handle,what);
+  if(!json)return nil;
+  NBRenderPipelineReflection *reflection=[NBRenderPipelineReflection new];
+  reflection.vertexList=reflectionArguments(json[@"vertex"]);reflection.fragmentList=reflectionArguments(json[@"fragment"]);
++ if(NSArray *bindings=json[@"object"])reflection.objectList=reflectionArguments(bindings);
++ if(NSArray *bindings=json[@"mesh"])reflection.meshList=reflectionArguments(bindings);
+  return reflection;
+ }
++static MTLRenderPipelineReflection *renderReflection(const NBRenderDescriptor *p) {
++ const auto binaries=p->binaryLinks();
++ return renderReflectionFromHandle(nmb_render_pipeline_reflection_with_binaries(p,binaries.data()),"render pipeline");
++}
+ static id computeReflection(const NmbComputePipelineDescriptor *p,const NmbFunctionArray *binaries=nullptr) {
+  NSDictionary *json=reflectionJSON(nmb_compute_pipeline_reflection_with_binaries(p,binaries),"compute pipeline");
+  if(!json)return nil;
+@@ -8278,6 +8414,84 @@
+  compileAsync(^{
+   NSError *error=nil;MTLComputePipelineReflection *reflection=nil;
+   id<MTLComputePipelineState> state=[(id<MTLDevice>)self newComputePipelineStateWithDescriptor:descriptor options:options reflection:&reflection error:&error];
++  completeCompilation(^{handler(state,reflection,error);});
++ });
++}
++- (id<MTLRenderPipelineState>)newRenderPipelineStateWithMeshDescriptor:(MTLMeshRenderPipelineDescriptor *)d options:(MTLPipelineOption)options
++                                                        reflection:(MTLAutoreleasedRenderPipelineReflection *)reflection error:(NSError **)error {
++ if(reflection)*reflection=nil;
++ if(!d.meshFunction){if(error)*error=nbError(@"mesh pipeline needs a mesh function");return nil;}
++ if(d.maxVertexAmplificationCount>1) {
++  if(error)*error=nbError(@"mesh pipelines support a single view");
++  return nil;
++ }
++ NmbMeshPipelineDescriptor mesh={};
++ NBMeshStageLinks objectLinks,meshLinks,fragmentLinks;
++ if(!objectLinks.read(d.objectFunction,MTLFunctionTypeObject,d.objectLinkedFunctions,mesh.object,error) ||
++    !meshLinks.read(d.meshFunction,MTLFunctionTypeMesh,d.meshLinkedFunctions,mesh.mesh,error) ||
++    !fragmentLinks.read(d.fragmentFunction,MTLFunctionTypeFragment,d.fragmentLinkedFunctions,mesh.fragment,error))return nil;
++ for(NSUInteger i=0;i<8;i++) {
++  MTLRenderPipelineColorAttachmentDescriptor *a=d.colorAttachments[i];
++  mesh.colors[i]={(uint64_t)a.pixelFormat,(uint64_t)a.writeMask,(uint64_t)a.blendingEnabled,
++      (uint64_t)a.sourceRGBBlendFactor,(uint64_t)a.destinationRGBBlendFactor,(uint64_t)a.rgbBlendOperation,
++      (uint64_t)a.sourceAlphaBlendFactor,(uint64_t)a.destinationAlphaBlendFactor,(uint64_t)a.alphaBlendOperation};
++ }
++ mesh.depth_format=d.depthAttachmentPixelFormat;
++ mesh.stencil_format=d.stencilAttachmentPixelFormat;
++ mesh.samples=d.rasterSampleCount;
++ mesh.rasterization=d.rasterizationEnabled;
++ mesh.alpha_to_coverage=d.alphaToCoverageEnabled;
++ mesh.alpha_to_one=d.alphaToOneEnabled;
++ mesh.supports_icb=d.supportIndirectCommandBuffers;
++ mesh.payload_length=d.payloadMemoryLength;
++ NSString *label=d.label;
++ mesh.label=label.UTF8String;
++ std::vector<NmbBinaryArchive *> archives;
++ if([d respondsToSelector:@selector(binaryArchives)] && !pipelineArchives(d.binaryArchives,archives,error))return nil;
++ const NmbPipelineOptions creation={(uint64_t)options,archives.data(),archives.size()};
++ NmbReflection *reflected=nullptr;
++ NmbMeshPipelineLimits limits={};
++ const uint64_t began=nowUs();
++ NmbRenderPipeline *handle=nmb_mesh_pipeline_new(gDevice,&mesh,&creation,reflection && wantsReflection(options)?&reflected:nullptr,&limits);
++ gTimePipeline.add(began);
++ if(!handle)return failWith<id<MTLRenderPipelineState>>(error,@"mesh pipeline",nil);
++ NBMeshRenderPipeline *state=[NBMeshRenderPipeline new];
++ state.handle=handle;
++ state.label=label;
++ state.stateFormat=(uint32_t)d.colorAttachments[0].pixelFormat;
++ state.supportIndirectCommandBuffers=mesh.supports_icb;
++ state.maxTotalThreadsPerObjectThreadgroup=d.maxTotalThreadsPerObjectThreadgroup?:limits.object_threads;
++ state.maxTotalThreadsPerMeshThreadgroup=d.maxTotalThreadsPerMeshThreadgroup?:limits.mesh_threads;
++ state.maxTotalThreadgroupsPerMeshGrid=d.maxTotalThreadgroupsPerMeshGrid?:limits.mesh_groups;
++ state.objectThreadExecutionWidth=limits.object_threads?32:0;
++ state.meshThreadExecutionWidth=32;
++ if([d respondsToSelector:@selector(requiredThreadsPerMeshThreadgroup)]) {
++  state.requiredThreadsPerObjectThreadgroup=d.requiredThreadsPerObjectThreadgroup;
++  state.requiredThreadsPerMeshThreadgroup=d.requiredThreadsPerMeshThreadgroup;
++ }
++ const MTLSize objectSize=state.requiredThreadsPerObjectThreadgroup,meshSize=state.requiredThreadsPerMeshThreadgroup;
++ if(state.maxTotalThreadsPerObjectThreadgroup>limits.object_threads || state.maxTotalThreadsPerMeshThreadgroup>limits.mesh_threads ||
++    state.maxTotalThreadgroupsPerMeshGrid>limits.mesh_groups ||
++    !meshRequiredSizeFits(objectSize,state.maxTotalThreadsPerObjectThreadgroup) ||
++    !meshRequiredSizeFits(meshSize,state.maxTotalThreadsPerMeshThreadgroup)) {
++  if(reflected)nmb_reflection_release(reflected);
++  if(error)*error=nbError(@"mesh pipeline exceeds a backend threadgroup limit");
++  return nil;
++ }
++ if(reflected)*reflection=renderReflectionFromHandle(reflected,"mesh pipeline");
++ if(error)*error=nil;
++ gPipelines++;
++ return (id<MTLRenderPipelineState>)state;
++}
++- (void)newRenderPipelineStateWithMeshDescriptor:(MTLMeshRenderPipelineDescriptor *)d options:(MTLPipelineOption)options
++                              completionHandler:(MTLNewRenderPipelineStateWithReflectionCompletionHandler)handler {
++ if(!handler)return;
++ MTLMeshRenderPipelineDescriptor *descriptor=[d copy];
++ compileAsync(^{
++  NSError *error=nil;
++  MTLRenderPipelineReflection *reflection=nil;
++  id<MTLRenderPipelineState> state=[(id<MTLDevice>)self newRenderPipelineStateWithMeshDescriptor:descriptor
++      options:options reflection:&reflection error:&error];
+   completeCompilation(^{handler(state,reflection,error);});
+  });
+ }
+@@ -8614,7 +8828,8 @@
+    {"NBComputeEncoder","MTLComputeCommandEncoder"},{"NBRenderEncoder","MTLRenderCommandEncoder"},{"NBBlitEncoder","MTLBlitCommandEncoder"},
+    {"NBHeap","MTLHeap"},{"NBResidencySet","MTLResidencySet"},{"NBBinaryArchive","MTLBinaryArchive"},{"NBBinaryArchive","MTL4Archive"},{"NBCompiler","MTL4Compiler"},{"NBFunctionHandle","MTLFunctionHandle"},{"NBBinaryFunction","MTL4BinaryFunction"},{"NBArgumentEncoder","MTLArgumentEncoder"},
+    {"NBArgument","MTLBinding"},{"NBReflectedBuffer","MTLBufferBinding"},
+-   {"NBReflectedTexture","MTLTextureBinding"},{"NBReflectedThreadgroup","MTLThreadgroupBinding"}};
++   {"NBReflectedTexture","MTLTextureBinding"},{"NBReflectedThreadgroup","MTLThreadgroupBinding"},
++   {"NBReflectedObjectPayload","MTLObjectPayloadBinding"}};
+   for(const auto &c:conformances){Class k=objc_getClass(c[0]);Protocol *pr=objc_getProtocol(c[1]);if(k&&pr)class_addProtocol(k,pr);}}
+  guardMetalSuperclass(cls,&gDeviceMetalFallbacks);
+  objc_registerClassPair(cls);

@@ -56,3 +56,13 @@ tooling/w49-ultimate-installer/tests/test_pad_install.py ^192\.168\.88\.2$  # ex
 tooling/w49-ultimate-installer/tests/test_pad_install.py ^10\.80\.1\.46$  # expectation for the owner-approved USB pool endpoint
 tooling/w49-ultimate-installer/tests/fixtures/pad2-gui-ssh.log ^02:00:00:00:00:00$  # all-zero locally administered fixture MAC
 scripts/ci/privacy-scan.allow ^02:00:00:00:00:00$  # the literal all-zero fixture shape allowed immediately above
+# The nam-ssbo-range bridge inputs are byte-pinned: bridge-manifest.json carries the SHA-256 of every patch and feeds them
+# into the runtime ID the shipped executable carries, and the adapter trees are digested whole. Their text is therefore
+# carried as is, and the two shapes below are entered per file (same practice as patches/k27/0083 above).
+tooling/metal/nam-ssbo-range/source/bridge-inputs/patches/adapter-nam-census-gap-bridges.patch ^device\.private$  # Rust method on the Metal adapter quoted by a pinned patch, not a network hostname
+tooling/metal/nam-ssbo-range/source/bridge-inputs/patches/bridge-base-limits.patch ^device\.private$  # Rust method on the Metal adapter quoted by a pinned patch, not a network hostname
+tooling/metal/nam-ssbo-range/source/bridge-inputs/patches/wave1-device-answers-abi.patch ^device\.private$  # Rust method on the Metal adapter quoted by a pinned patch, not a network hostname
+tooling/metal/nam-ssbo-range/source/bridge-inputs/patches/wave1-raster-order-capability.patch ^device\.private$  # Rust method on the Metal adapter quoted by a pinned patch, not a network hostname
+tooling/metal/nam-ssbo-range/source/build/c179-frontend-inputs/AdrenoMetal/bridge/NativeMetalObjects.rs ^device\.private$  # Rust method on the Metal adapter, not a network hostname
+tooling/metal/nam-ssbo-range/source/work/adapter/bridge/NativeMetalObjects.rs ^device\.private$  # Rust method on the Metal adapter, not a network hostname
+tooling/metal/nam-ssbo-range/source/work/adapter/bridge/NativeMetalObjects.rs.orig ^device\.private$  # the same method in the backup the manifest digest covers

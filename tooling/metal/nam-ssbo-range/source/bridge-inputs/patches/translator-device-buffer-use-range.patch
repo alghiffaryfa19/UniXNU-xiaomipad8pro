@@ -1,0 +1,298 @@
+diff --git a/crates/metal2vulkan-validation/fixtures/public/device_reach/object_buffer_reach.ll b/crates/metal2vulkan-validation/fixtures/public/device_reach/object_buffer_reach.ll
+--- a/crates/metal2vulkan-validation/fixtures/public/device_reach/object_buffer_reach.ll
++++ b/crates/metal2vulkan-validation/fixtures/public/device_reach/object_buffer_reach.ll
+@@ -10,9 +10,9 @@ target triple = "air64_v28-apple-macosx26.0.0"
+ define void @reference_reach(i32 noundef %0, ptr addrspace(1) noundef readonly align 16 captures(none) dereferenceable(64) "air-buffer-no-alias" %1, ptr addrspace(1) noundef writeonly captures(none) "air-buffer-no-alias" %2) local_unnamed_addr #0 {
+   %4 = zext i32 %0 to i64
+   %5 = getelementptr inbounds %struct.ObjectBuffer, ptr addrspace(1) %1, i64 0, i32 0, i64 %4, i32 3
+-  %6 = load <4 x float>, ptr addrspace(1) %5, align 16, !tbaa !26, !alias.scope !29, !noalias !32
++  %6 = load <4 x float>, ptr addrspace(1) %5, align 16, !tbaa !29, !alias.scope !32, !noalias !35
+   %7 = getelementptr inbounds <4 x float>, ptr addrspace(1) %2, i64 %4
+-  store <4 x float> %6, ptr addrspace(1) %7, align 16, !tbaa !26, !alias.scope !32, !noalias !29
++  store <4 x float> %6, ptr addrspace(1) %7, align 16, !tbaa !29, !alias.scope !35, !noalias !32
+   ret void
+ }
+ 
+@@ -20,20 +20,43 @@ define void @reference_reach(i32 noundef %0, ptr addrspace(1) noundef readonly a
+ define void @pointer_reach(i32 noundef %0, ptr addrspace(1) noundef readonly captures(none) "air-buffer-no-alias" %1, ptr addrspace(1) noundef writeonly captures(none) "air-buffer-no-alias" %2) local_unnamed_addr #0 {
+   %4 = zext i32 %0 to i64
+   %5 = getelementptr inbounds %struct.ObjectData, ptr addrspace(1) %1, i64 %4, i32 3
+-  %6 = load <4 x float>, ptr addrspace(1) %5, align 16, !tbaa !26, !alias.scope !34, !noalias !37
++  %6 = load <4 x float>, ptr addrspace(1) %5, align 16, !tbaa !29, !alias.scope !37, !noalias !40
+   %7 = getelementptr inbounds <4 x float>, ptr addrspace(1) %2, i64 %4
+-  store <4 x float> %6, ptr addrspace(1) %7, align 16, !tbaa !26, !alias.scope !37, !noalias !34
++  store <4 x float> %6, ptr addrspace(1) %7, align 16, !tbaa !29, !alias.scope !40, !noalias !37
+   ret void
+ }
+ 
++; Function Attrs: mustprogress nofree nosync nounwind willreturn memory(argmem: write)
++define void @reference_write(i32 noundef %0, ptr addrspace(1) noundef writeonly align 16 captures(none) dereferenceable(64) "air-buffer-no-alias" %1) local_unnamed_addr #1 {
++  %3 = tail call fast float @air.convert.f.f32.u.i32(i32 %0) #3
++  %4 = fadd fast float %3, 1.000000e+00
++  %5 = insertelement <4 x float> undef, float %4, i64 0
++  %6 = fadd fast float %3, 1.000000e+02
++  %7 = insertelement <4 x float> %5, float %6, i64 1
++  %8 = fadd fast float %3, 1.000000e+03
++  %9 = insertelement <4 x float> %7, float %8, i64 2
++  %10 = fadd fast float %3, 5.000000e-01
++  %11 = insertelement <4 x float> %9, float %10, i64 3
++  %12 = zext i32 %0 to i64
++  %13 = getelementptr inbounds %struct.ObjectBuffer, ptr addrspace(1) %1, i64 0, i32 0, i64 %12, i32 3
++  store <4 x float> %11, ptr addrspace(1) %13, align 16, !tbaa !29, !alias.scope !42
++  ret void
++}
++
++; Function Attrs: mustprogress nofree nosync nounwind willreturn memory(none)
++declare float @air.convert.f.f32.u.i32(i32) local_unnamed_addr #2
++
+ attributes #0 = { mustprogress nofree norecurse nosync nounwind willreturn memory(argmem: readwrite) "approx-func-fp-math"="true" "frame-pointer"="all" "min-legal-vector-width"="0" "no-builtins" "no-infs-fp-math"="true" "no-nans-fp-math"="true" "no-signed-zeros-fp-math"="true" "no-trapping-math"="true" "stack-protector-buffer-size"="8" "unsafe-fp-math"="true" }
++attributes #1 = { mustprogress nofree nosync nounwind willreturn memory(argmem: write) "approx-func-fp-math"="true" "frame-pointer"="all" "min-legal-vector-width"="0" "no-builtins" "no-infs-fp-math"="true" "no-nans-fp-math"="true" "no-signed-zeros-fp-math"="true" "no-trapping-math"="true" "stack-protector-buffer-size"="8" "unsafe-fp-math"="true" }
++attributes #2 = { mustprogress nofree nosync nounwind willreturn memory(none) }
++attributes #3 = { nounwind willreturn memory(none) }
+ 
+ !llvm.module.flags = !{!0, !1, !2, !3, !4, !5, !6, !7, !8}
+-!air.vertex = !{!9, !17}
+-!air.compile_options = !{!20, !21, !22}
+-!llvm.ident = !{!23}
+-!air.version = !{!24}
+-!air.language_version = !{!25}
++!air.vertex = !{!9, !17, !20}
++!air.compile_options = !{!23, !24, !25}
++!llvm.ident = !{!26}
++!air.version = !{!27}
++!air.language_version = !{!28}
+ 
+ !0 = !{i32 2, !"SDK Version", [2 x i32] [i32 27, i32 2]}
+ !1 = !{i32 1, !"wchar_size", i32 4}
+@@ -55,22 +78,28 @@ attributes #0 = { mustprogress nofree norecurse nosync nounwind willreturn memor
+ !17 = !{ptr @pointer_reach, !10, !18}
+ !18 = !{!12, !19, !16}
+ !19 = !{i32 1, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.struct_type_info", !15, !"air.arg_type_size", i32 64, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"ObjectData", !"air.arg_name", !"objects"}
+-!20 = !{!"air.compile.denorms_disable"}
+-!21 = !{!"air.compile.fast_math_enable"}
+-!22 = !{!"air.compile.framebuffer_fetch_enable"}
+-!23 = !{!"Apple metal version 32023.922 (metalfe-32023.922.4)"}
+-!24 = !{i32 2, i32 8, i32 0}
+-!25 = !{!"Metal", i32 3, i32 1, i32 0}
+-!26 = !{!27, !27, i64 0}
+-!27 = !{!"omnipotent char", !28, i64 0}
+-!28 = !{!"Simple C++ TBAA"}
+-!29 = !{!30}
+-!30 = distinct !{!30, !31, !"air-alias-scope-arg(1)"}
+-!31 = distinct !{!31, !"air-alias-scopes(reference_reach)"}
++!20 = !{ptr @reference_write, !10, !21}
++!21 = !{!12, !22}
++!22 = !{i32 1, !"air.buffer", !"air.buffer_size", i32 64, !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.struct_type_info", !14, !"air.arg_type_size", i32 64, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"ObjectBuffer", !"air.arg_name", !"objects"}
++!23 = !{!"air.compile.denorms_disable"}
++!24 = !{!"air.compile.fast_math_enable"}
++!25 = !{!"air.compile.framebuffer_fetch_enable"}
++!26 = !{!"Apple metal version 32023.922 (metalfe-32023.922.4)"}
++!27 = !{i32 2, i32 8, i32 0}
++!28 = !{!"Metal", i32 3, i32 1, i32 0}
++!29 = !{!30, !30, i64 0}
++!30 = !{!"omnipotent char", !31, i64 0}
++!31 = !{!"Simple C++ TBAA"}
+ !32 = !{!33}
+-!33 = distinct !{!33, !31, !"air-alias-scope-arg(2)"}
+-!34 = !{!35}
+-!35 = distinct !{!35, !36, !"air-alias-scope-arg(1)"}
+-!36 = distinct !{!36, !"air-alias-scopes(pointer_reach)"}
++!33 = distinct !{!33, !34, !"air-alias-scope-arg(1)"}
++!34 = distinct !{!34, !"air-alias-scopes(reference_reach)"}
++!35 = !{!36}
++!36 = distinct !{!36, !34, !"air-alias-scope-arg(2)"}
+ !37 = !{!38}
+-!38 = distinct !{!38, !36, !"air-alias-scope-arg(2)"}
++!38 = distinct !{!38, !39, !"air-alias-scope-arg(1)"}
++!39 = distinct !{!39, !"air-alias-scopes(pointer_reach)"}
++!40 = !{!41}
++!41 = distinct !{!41, !39, !"air-alias-scope-arg(2)"}
++!42 = !{!43}
++!43 = distinct !{!43, !44, !"air-alias-scope-arg(1)"}
++!44 = distinct !{!44, !"air-alias-scopes(reference_write)"}
+diff --git a/crates/metal2vulkan-validation/fixtures/public/device_reach/object_buffer_reach.metal b/crates/metal2vulkan-validation/fixtures/public/device_reach/object_buffer_reach.metal
+--- a/crates/metal2vulkan-validation/fixtures/public/device_reach/object_buffer_reach.metal
++++ b/crates/metal2vulkan-validation/fixtures/public/device_reach/object_buffer_reach.metal
+@@ -4,7 +4,9 @@
+ // buffer by the bound buffer, not by the pointee type: instance i reads the i-th record of the
+ // bound buffer. Rasterization-disabled points; instance `iid` stores the marker of record `iid` to
+ // out[iid], through the reference (`reference_reach`) and through a plain pointer
+-// (`pointer_reach`, whose window is the whole binding already). Loop-free.
++// (`pointer_reach`, whose window is the whole binding already). `reference_write` stores
++// instance `iid`'s marker into record `iid` through the one-record reference, for a later pass to
++// read (the use the runtime tracks for hazards must cover the record). Loop-free.
+ // Compiled from stdin: xcrun metal -std=metal3.1 -mmacosx-version-min=26.0 -c -x metal - -o x.air,
+ // then llvm-dis < x.air -o object_buffer_reach.ll (LLVM 23.1.6).
+ #include <metal_stdlib>
+@@ -34,3 +36,10 @@ vertex void pointer_reach(uint iid [[instance_id]],
+ {
+     out[iid] = objects[iid].marker;
+ }
++
++vertex void reference_write(uint iid [[instance_id]],
++                            device ObjectBuffer &objects [[buffer(0)]])
++{
++    objects.m_objects[iid].marker = float4(float(iid) + 1.0f, float(iid) + 100.0f,
++                                           float(iid) + 1000.0f, float(iid) + 0.5f);
++}
+diff --git a/crates/metal2vulkan-validation/src/runtime_lane/object_buffer_reach.rs b/crates/metal2vulkan-validation/src/runtime_lane/object_buffer_reach.rs
+--- a/crates/metal2vulkan-validation/src/runtime_lane/object_buffer_reach.rs
++++ b/crates/metal2vulkan-validation/src/runtime_lane/object_buffer_reach.rs
+@@ -118,3 +118,82 @@ fn device_buffers_are_read_past_their_declared_size() {
+         }
+     });
+ }
++
++/// A draw of `entry` over `instances` instances from `base_instance`, with `buffers` bound at
++/// their offsets to vertex slots 0, 1, ..., in its own render command encoder of `command_buffer`.
++fn encode(
++    device: &Device,
++    command_buffer: &metal2vulkan_runtime::CommandBuffer,
++    entry: &str,
++    buffers: &[(&metal2vulkan_runtime::Buffer, u64)],
++    instances: u32,
++    base_instance: u32,
++) {
++    let state = state(device, entry);
++    let mut pass = RenderPassDescriptor::new();
++    pass.render_target_width = 1;
++    pass.render_target_height = 1;
++    pass.default_raster_sample_count = 1;
++    let mut encoder = command_buffer.render_command_encoder(&pass).unwrap();
++    encoder.set_render_pipeline_state(&state).unwrap();
++    for (index, (buffer, offset)) in buffers.iter().enumerate() {
++        encoder
++            .set_vertex_buffer(Some(buffer), *offset, index as u32)
++            .unwrap();
++    }
++    encoder
++        .draw_primitives(PrimitiveType::Point, 0, 1, instances, base_instance)
++        .unwrap_or_else(|e| panic!("{entry}: {e}"));
++    encoder.end_encoding().unwrap();
++}
++
++/// Pass 1 writes records 2 to 5 through the one-record reference (instances 2 to 5 of
++/// `reference_write`, the buffer bound at `OBJECTS_AT`); pass 2, a later encoder, reads them
++/// through a plain pointer bound four records further on, past every byte the reference's type
++/// declares. The writes are the binding's bytes Metal orders before the read: the runtime's use of
++/// the writing slot must cover them, so a barrier orders pass 2 after pass 1. The lane's
++/// synchronization validation (`METAL2VULKAN_LANE_VALIDATION=sync`) reports the hazard of a use
++/// of the declared 64 bytes alone; the read must see the written markers either way.
++#[test]
++fn writes_past_the_declared_size_are_ordered_before_a_later_pass() {
++    on_device(|device, _| {
++        let objects = vec![SENTINEL; (OBJECTS_AT / 4) as usize + (RECORDS as usize) * 16];
++        let objects = buffer_with(device, &floats(&objects)).unwrap();
++        let out = buffer_with(device, &floats(&vec![SENTINEL; 4 * 4])).unwrap();
++        let queue = device.new_command_queue().unwrap();
++        let command_buffer = queue.command_buffer().unwrap();
++        encode(
++            device,
++            &command_buffer,
++            "reference_write",
++            &[(&objects, OBJECTS_AT)],
++            INSTANCES,
++            BASE_INSTANCE,
++        );
++        encode(
++            device,
++            &command_buffer,
++            "pointer_reach",
++            &[
++                (&objects, OBJECTS_AT + 64 * u64::from(BASE_INSTANCE)),
++                (&out, 0),
++            ],
++            INSTANCES,
++            0,
++        );
++        command_buffer.commit().unwrap();
++        command_buffer.wait_until_completed_for(WAIT).unwrap();
++        assert_eq!(command_buffer.error(), None);
++        let bytes = read_buffer(&out, 0, out.length()).unwrap();
++        for (i, slot) in bytes.chunks_exact(16).enumerate() {
++            let f = |k: usize| f32::from_le_bytes(slot[4 * k..4 * k + 4].try_into().unwrap());
++            assert_eq!(
++                [f(0), f(1), f(2), f(3)],
++                marker(BASE_INSTANCE + i as u32),
++                "record {} on {}",
++                BASE_INSTANCE + i as u32,
++                device.name()
++            );
++        }
++    });
++}
+diff --git a/crates/metal2vulkan/src/bind/plan/slots.rs b/crates/metal2vulkan/src/bind/plan/slots.rs
+--- a/crates/metal2vulkan/src/bind/plan/slots.rs
++++ b/crates/metal2vulkan/src/bind/plan/slots.rs
+@@ -780,21 +780,27 @@ pub(crate) fn range_variant(slot: SlotRef, bound: BoundKind, profile: &DevicePro
+         && matches!(bound, BoundKind::Buffer { length_class, .. } if !class_fits(length_class, storage))
+ }
+ 
++// Device-buffer use range change licensed under MIT. See the release NOTICE for provenance.
+ /// The `uses` entry of a bound buffer slot: its proven access, `Uniform` for a uniform view and
+ /// `Storage` otherwise, `stages`, and the window as a range when it starts at or after the bind
+-/// offset.
++/// offset and the slot is read through a uniform view. A storage slot (a storage descriptor or a
++/// device address) reaches the rest of the bound buffer, past its pointee's declared size, as
++/// Metal lets it and as its descriptor range covers (`instantiate::storage_descriptor_range`): its
++/// use is the whole buffer from the bind offset, so hazards, staging and writeback see every byte
++/// it may read or write.
+ pub(crate) fn buffer_use(b: &PlannedBuffer, stages: vk::PipelineStageFlags2) -> ResourceUse {
++    let uniform = b.form.uniform_view();
+     ResourceUse {
+         resource: UseTarget::Slot(b.slot),
+         access: b.access,
+-        class: if b.form.uniform_view() {
++        class: if uniform {
+             AccessClass::Uniform
+         } else {
+             AccessClass::Storage
+         },
+         stages,
+         range: match b.window {
+-            Window::Bounded { start, len } if start >= 0 => Some(ByteRange {
++            Window::Bounded { start, len } if uniform && start >= 0 => Some(ByteRange {
+                 offset: start as u64,
+                 len,
+             }),
+diff --git a/crates/metal2vulkan/src/bind/plan/slots/tests.rs b/crates/metal2vulkan/src/bind/plan/slots/tests.rs
+--- a/crates/metal2vulkan/src/bind/plan/slots/tests.rs
++++ b/crates/metal2vulkan/src/bind/plan/slots/tests.rs
+@@ -939,3 +939,37 @@ fn the_planes_image_variant_takes_a_slot_the_device_s_sampler_reads() {
+     let none = std::collections::BTreeSet::new();
+     assert!(ycbcr_planes_sampled_variant(&deps, &s, &none).is_empty());
+ }
++
++/// A storage slot's use is the whole buffer from the bind offset, whatever window its pointee's
++/// declared size proves (a storage descriptor's range reaches the rest of the binding, and a
++/// function may index past the declared size there); a uniform view's use keeps its window.
++#[test]
++fn storage_uses_reach_the_rest_of_the_binding() {
++    let bound = BoundKind::Buffer {
++        device_address: false,
++        length_class: crate::bind::state::length_class(4096),
++    };
++    let object = Window::Bounded { start: 0, len: 64 };
++    let stages = vk::PipelineStageFlags2::VERTEX_SHADER;
++    for form in [
++        BufferForm::Descriptor(DescriptorView::Storage),
++        BufferForm::Psb,
++    ] {
++        let mut b = planned(0, bound, form);
++        b.window = object;
++        let used = buffer_use(&b, stages);
++        assert_eq!(used.range, None, "{form:?}");
++        assert_eq!(used.class, AccessClass::Storage, "{form:?}");
++    }
++    for view in [DescriptorView::UniformWords, DescriptorView::UniformVec4] {
++        let mut b = planned(0, bound, BufferForm::Descriptor(view));
++        b.window = object;
++        let used = buffer_use(&b, stages);
++        assert_eq!(
++            used.range,
++            Some(ByteRange { offset: 0, len: 64 }),
++            "{view:?}"
++        );
++        assert_eq!(used.class, AccessClass::Uniform, "{view:?}");
++    }
++}
