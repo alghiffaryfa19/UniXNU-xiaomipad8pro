@@ -14,16 +14,16 @@ and the guard that refuses it on unexpected state):
   esp      the ESP image onto the profile's esp partition (maint-session.py esp; the M8 args are computed here and the build
            record is checked against them: -H, --esp-blocks, --store-bounds, data-store-lba, the pool-only arguments)
   shared   the host-made HFSX volume metadata onto shared_data: the first MiB + the last 8 KiB (maint-session.py shared-format;
-           pad1's recipe: newfs_hfs -s -v Shared, no -J, Owners disabled on first mount)
+           pad1's recipe: newfs_hfs -s -v Shared, no -J, Owners disabled on first mount). The triple-os policy only: the
+           full-disk-macos table (the 128 GB class) has no shared_data, so no such write is planned
   rootfs   the optional Ubuntu root image onto linux_rootfs (maint-session.py linux-data-root --root-part linux_rootfs);
-           without --rootfs-image the partition stays empty (the macOS entry needs no root: it boots the pool)
-  boot_a   the signed selector (LUN 4) via maint-session.py boot-a; the FD/ADT pins are checked here (the pair rule: the
-           selector's DarwinBoot bound must take the ESP's RAM window — pad1's selector bytes are unit-agnostic, the pins are
-           unit state, and this is where that is enforced)
+           without --rootfs-image the partition stays empty (the macOS entry needs no root: it boots the pool). The
+           triple-os policy only: full-disk-macos has no linux_rootfs. --shared-image / --rootfs-image for a profile whose
+           table lacks the partition are refused
 
 Every kind is READY (its inputs exist and validate) or MISSING (named producer, so the install refuses the stage until the
 input is built). The plan refuses itself: no write may touch entries 1-33, the reserved tail, any _b or firmware partition,
-or another LUN than 0 and boot_a's.
+or another LUN than 0 and boot_a's. Only the write kinds whose partition the selected policy's table holds are emitted.
 
   write-plan-pad2.py --profile PROFILE.json --check PLAN.json   re-verify an emitted plan against the profile, unchanged
 """
@@ -190,6 +190,10 @@ def main():
         raise SystemExit(f'REFUSED: {exc}') from None
     if layout.legacy:
         raise SystemExit(f'{a.profile}: the fixed pad1 layout never comes from a profile')
+    installable, refused = layout.installable
+    if not installable:   # the A/B size rule: a table of names the installed driver refuses has no write plan
+        raise SystemExit(f'{a.profile}: refused for install — its table names {", ".join(refused)}, partitions the installed '
+                         'driver refuses (RootLayout.h); no plan is derived from it')
     if a.emit_header:
         if not a.esp_record:
             raise SystemExit('--emit-header needs --esp-record (the pool ESP record carries the seed identity)')
@@ -332,49 +336,59 @@ def main():
             notes.append(f'esp: {record.get("image")} missing or not its record\'s sha256')
     writes['esp'] = [esp_entry]
 
+    # -- the kinds of the triple-os policy only: full-disk-macos (the 128 GB class) has neither partition ----------------
+    present = {e['name'] for e in table['entries']}
+    for option, name, given in (('--shared-image', 'shared_data', a.shared_image), ('--rootfs-image', 'linux_rootfs', a.rootfs_image)):
+        if name not in present and given:
+            raise SystemExit(f'{a.profile}: its {table.get("policy", "pad2-size-rule")} table has no {name} partition, so '
+                             f'{option} has nothing to write (the triple-os policy has it; rebuild the profile with that '
+                             'policy, or drop the option)')
+
     # -- shared: the host-made HFSX metadata ---------------------------------------------------------
-    shared_e = entry_of(layout, 'shared_data')
-    guard_write(layout, shared_e['first'], shared_e['blocks'], 'shared_data')
-    shared_entry = {'what': f'shared_data #{shared_e["number"]} (LBA {shared_e["first"]}+{shared_e["blocks"]}, '
-                            f'{shared_e["blocks"] * B >> 30} GiB): the host-made HFSX volume metadata',
-                    'step': f'maint-session.py shared-format --shared-image IMG --shared-head-mib 64',
-                    'recipe': 'newfs_hfs -s -v Shared <full-size sparse image> (no -J: non-journaled; -s: case-sensitive, '
-                              'the HX signature); Owners disabled on the tablet\'s first macOS (vsdbutil -d / mount policy), '
-                              'pad1\'s TRIPLE-OS doc section 7; Ubuntu mounts PARTLABEL=shared_data hfsplus rw,force',
-                    'first_lba': shared_e['first'], 'blocks': shared_e['blocks'], 'head_mib': 64, 'status': 'MISSING'}
-    if a.shared_image:
-        n = Path(a.shared_image).stat().st_size
-        if n != shared_e['blocks'] * B:
-            raise SystemExit(f'{a.shared_image}: {n} bytes, the partition is {shared_e["blocks"] * B}')
-        with Path(a.shared_image).open('rb') as f:
-            f.seek(1024)   # the HFS+ volume header sits 1024 bytes into the volume
-            vh = f.read(512)
-        if vh[0:2] != b'HX':
-            raise SystemExit(f'{a.shared_image}: no HX signature at 1024 (got {vh[0:2]!r})')
-        jib, block_size, total_blocks = common.hfsx_volume_header(vh)   # the HFS+ volume header is big-endian
-        if jib != 0 or total_blocks * block_size != shared_e['blocks'] * B:
-            raise SystemExit(f'{a.shared_image}: journaled (jib {jib}) or wrong size ({total_blocks} x {block_size})')
-        shared_entry.update({'image': str(a.shared_image), 'sha256': sha(a.shared_image), 'status': 'READY'})
-    writes['shared'] = [shared_entry]
-    if not a.shared_image:
-        notes.append('shared: --shared-image (format it: truncate a full-size sparse file, newfs_hfs -s -v Shared FILE)')
+    if 'shared_data' in present:
+        shared_e = entry_of(layout, 'shared_data')
+        guard_write(layout, shared_e['first'], shared_e['blocks'], 'shared_data')
+        shared_entry = {'what': f'shared_data #{shared_e["number"]} (LBA {shared_e["first"]}+{shared_e["blocks"]}, '
+                                f'{shared_e["blocks"] * B >> 30} GiB): the host-made HFSX volume metadata',
+                        'step': f'maint-session.py shared-format --shared-image IMG --shared-head-mib 64',
+                        'recipe': 'newfs_hfs -s -v Shared <full-size sparse image> (no -J: non-journaled; -s: case-sensitive, '
+                                  'the HX signature); Owners disabled on the tablet\'s first macOS (vsdbutil -d / mount policy), '
+                                  'pad1\'s TRIPLE-OS doc section 7; Ubuntu mounts PARTLABEL=shared_data hfsplus rw,force',
+                        'first_lba': shared_e['first'], 'blocks': shared_e['blocks'], 'head_mib': 64, 'status': 'MISSING'}
+        if a.shared_image:
+            n = Path(a.shared_image).stat().st_size
+            if n != shared_e['blocks'] * B:
+                raise SystemExit(f'{a.shared_image}: {n} bytes, the partition is {shared_e["blocks"] * B}')
+            with Path(a.shared_image).open('rb') as f:
+                f.seek(1024)   # the HFS+ volume header sits 1024 bytes into the volume
+                vh = f.read(512)
+            if vh[0:2] != b'HX':
+                raise SystemExit(f'{a.shared_image}: no HX signature at 1024 (got {vh[0:2]!r})')
+            jib, block_size, total_blocks = common.hfsx_volume_header(vh)   # the HFS+ volume header is big-endian
+            if jib != 0 or total_blocks * block_size != shared_e['blocks'] * B:
+                raise SystemExit(f'{a.shared_image}: journaled (jib {jib}) or wrong size ({total_blocks} x {block_size})')
+            shared_entry.update({'image': str(a.shared_image), 'sha256': sha(a.shared_image), 'status': 'READY'})
+        writes['shared'] = [shared_entry]
+        if not a.shared_image:
+            notes.append('shared: --shared-image (format it: truncate a full-size sparse file, newfs_hfs -s -v Shared FILE)')
 
     # -- rootfs: optional (left empty unless --rootfs-image) -----------------------------------------
-    rootfs_e = entry_of(layout, 'linux_rootfs')
-    guard_write(layout, rootfs_e['first'], rootfs_e['blocks'], 'linux_rootfs')
-    rootfs_entry = {'what': f'linux_rootfs #{rootfs_e["number"]} (LBA {rootfs_e["first"]}+{rootfs_e["blocks"]}, '
-                            f'{rootfs_e["blocks"] * B >> 30} GiB)',
-                    'policy': 'left empty unless --rootfs-image: the macOS entry needs no root (it boots the pool)',
-                    'step': 'maint-session.py linux-data-root --root-part linux_rootfs --root-image IMG --root-sha256 SHA',
-                    'grow_producer': 'the prepared 80 GiB Ubuntu v1.6.4 root.ext4 grown to this partition: e2fsck -fy IMG && '
-                                     f'resize2fs IMG {rootfs_e["blocks"]} (4096-byte blocks), then e2fsck -fn',
-                    'first_lba': rootfs_e['first'], 'blocks': rootfs_e['blocks'], 'status': 'EMPTY'}
-    if a.rootfs_image:
-        n = Path(a.rootfs_image).stat().st_size
-        if n % B or n > rootfs_e['blocks'] * B or n == 0:
-            raise SystemExit(f'{a.rootfs_image}: {n} bytes, a whole number of 4 KiB blocks inside linux_rootfs')
-        rootfs_entry.update({'image': str(a.rootfs_image), 'bytes': n, 'sha256': sha(a.rootfs_image), 'status': 'READY'})
-    writes['rootfs'] = [rootfs_entry]
+    if 'linux_rootfs' in present:
+        rootfs_e = entry_of(layout, 'linux_rootfs')
+        guard_write(layout, rootfs_e['first'], rootfs_e['blocks'], 'linux_rootfs')
+        rootfs_entry = {'what': f'linux_rootfs #{rootfs_e["number"]} (LBA {rootfs_e["first"]}+{rootfs_e["blocks"]}, '
+                                f'{rootfs_e["blocks"] * B >> 30} GiB)',
+                        'policy': 'left empty unless --rootfs-image: the macOS entry needs no root (it boots the pool)',
+                        'step': 'maint-session.py linux-data-root --root-part linux_rootfs --root-image IMG --root-sha256 SHA',
+                        'grow_producer': 'the prepared 80 GiB Ubuntu v1.6.4 root.ext4 grown to this partition: e2fsck -fy IMG && '
+                                         f'resize2fs IMG {rootfs_e["blocks"]} (4096-byte blocks), then e2fsck -fn',
+                        'first_lba': rootfs_e['first'], 'blocks': rootfs_e['blocks'], 'status': 'EMPTY'}
+        if a.rootfs_image:
+            n = Path(a.rootfs_image).stat().st_size
+            if n % B or n > rootfs_e['blocks'] * B or n == 0:
+                raise SystemExit(f'{a.rootfs_image}: {n} bytes, a whole number of 4 KiB blocks inside linux_rootfs')
+            rootfs_entry.update({'image': str(a.rootfs_image), 'bytes': n, 'sha256': sha(a.rootfs_image), 'status': 'READY'})
+        writes['rootfs'] = [rootfs_entry]
 
     # -- boot_a: the selector, with the FD/ADT pins checked ------------------------------------------
     esp_record = json.loads(Path(a.esp_record).read_text()) if a.esp_record else None

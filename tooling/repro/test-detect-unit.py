@@ -316,9 +316,9 @@ class CapacityClasses(unittest.TestCase):
             self.assertEqual((r.returncode, p['ram_class']), (0, gib), f'{gib} GiB class')
 
 
-class RefusedDetection(unittest.TestCase):
-    """A REFUSED profile (detect-unit.py keeps the computed layout so a partial read is never lost) is consumed by nothing:
-    unit_profile.profile_of refuses the verdict before it looks at the layout, so every consumer does. Saved files only."""
+class SavedFiles(unittest.TestCase):
+    """detect-unit.py over saved files only (no fastboot/adb is ever invoked): the fixtures' getprop and meminfo, a
+    synthetic `tablet.sh map` for the block count, a saved getvar."""
 
     @classmethod
     def setUpClass(cls):
@@ -329,13 +329,30 @@ class RefusedDetection(unittest.TestCase):
         (cls.dir / 'meminfo.txt').write_text(MEMINFO)
         (cls.dir / 'locked.txt').write_text(GETVAR.replace('unlocked:yes', 'unlocked:no'))
 
+    def stock_getvar(self, blocks):
+        """A saved getvar of a stock unit of BLOCKS: ABL's userdata size agrees with the disk (the cross-check passes)."""
+        path = self.dir / f'getvar-{blocks}.txt'
+        path.write_text(GETVAR.replace('0xF2853FB000', hex((blocks - 3632133) * 4096)))
+        return path
+
     def detect(self, blocks, getvar, out):
-        """detect-unit.py for a stock unit of BLOCKS whose saved getvar is GETVAR (the userdata size agrees with the disk)."""
+        """detect-unit.py for a LUN 0 of BLOCKS with the saved getvar GETVAR; the profile goes to OUT."""
         map_file = self.dir / f'map-{blocks}.txt'
         map_file.write_text(stock_map(blocks))
         return subprocess.run([sys.executable, str(SCRIPT), '--no-device', '--map', str(map_file), '--getvar', str(getvar),
                                '--getprop', str(self.dir / 'getprop.txt'), '--meminfo', str(self.dir / 'meminfo.txt'),
                                '--out', str(out)], capture_output=True, text=True, timeout=120)
+
+    def session(self, *extra, env=None):
+        """maint-session.py's dry run of step map with EXTRA arguments (nothing is sent)."""
+        return subprocess.run([sys.executable, str(PERSIST / 'maint-session.py'), '--dry-run', '--session',
+                               str(self.dir / 'session'), *extra, 'map'], capture_output=True, text=True, timeout=120,
+                               env=dict(os.environ, PIANO_PERSIST_OUT=str(self.dir / 'persist'), **(env or {})))
+
+
+class RefusedDetection(SavedFiles):
+    """A REFUSED profile (detect-unit.py keeps the computed layout so a partial read is never lost) is consumed by nothing:
+    unit_profile.profile_of refuses the verdict before it looks at the layout, so every consumer does."""
 
     def refused_profile(self, blocks=32083968):
         out = self.dir / f'refused-{blocks}.json'
@@ -389,13 +406,118 @@ class RefusedDetection(unittest.TestCase):
                             '--profile', str(out), '--out', str(gpt)], capture_output=True, text=True, timeout=120)
         self.assertEqual((r.returncode, 'REFUSED detection' in r.stderr, gpt.exists()), (1, True, False), r.stderr)
         session = [sys.executable, str(PERSIST / 'maint-session.py'), '--dry-run', '--session', str(self.dir / 'session'), 'map']
-        r = subprocess.run([*session, '--profile', str(out)], capture_output=True, text=True, timeout=120)
+        r = self.session('--profile', str(out))
         self.assertEqual(r.returncode, 1)
         self.assertIn('REFUSED: ' + out.name + ': a REFUSED detection', r.stderr + r.stdout)
-        env = dict(os.environ, PIANO_PERSIST_OUT=str(self.dir / 'persist'))
-        r = subprocess.run([*session, '--profile', str(ok)], capture_output=True, text=True, timeout=120, env=env)
+        r = self.session('--profile', str(ok))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn('done (dry run: nothing was sent)', r.stdout)
+
+
+class FullDiskMacrosPlan(SavedFiles):
+    """The 128 GB class is Android + macOS only (the full-disk-macos policy: userdata, esp, macos_data — no shared_data, no
+    linux_rootfs). Its detected profile is installable, so write-plan-pad2.py derives its write plan (review P1-4: the plan
+    stopped on the partitions that policy does not have): only the kinds whose partition the table holds are emitted, and
+    a maint-session dry run maps the detected unit. The triple-os policy keeps its shared and rootfs kinds and their guards."""
+
+    BLOCKS = 32083968
+
+    def plan(self, profile, out, *extra, code=0):
+        """write-plan-pad2.py for PROFILE into OUT: (completed process, the plan JSON or None)."""
+        r = subprocess.run([sys.executable, str(PERSIST / 'write-plan-pad2.py'), '--profile', str(profile), '--out', str(out),
+                            *extra], capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, code, r.stdout + r.stderr)
+        return r, json.loads((Path(out) / 'pad2-write-plan.json').read_text()) if code == 0 else None
+
+    def detected(self, blocks):
+        """A stock unit of BLOCKS detected over saved files: (its profile path, the profile)."""
+        out = self.dir / f'profile-{blocks}.json'
+        r = self.detect(blocks, self.stock_getvar(blocks), out)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return out, json.loads(out.read_text())
+
+    def test_the_128gb_class_detect_plan_and_dry_session(self):
+        out, profile = self.detected(self.BLOCKS)
+        self.assertEqual((profile['verdict'], profile['layout_policy'], profile['installable'], profile['serial']),
+                         ('OK', 'full-disk-macos', True, '0123abcd'))
+        entries = {e['name']: e for e in profile['layout']['entries']}
+        self.assertEqual(sorted(entries), ['esp', 'macos_data', 'userdata'])
+        stock = self.dir / 'stock'
+        stock.mkdir()
+        (stock / 'sda-gpt-head.bin').write_bytes(b'fixture head')
+        (stock / 'sda-gpt-tail.bin').write_bytes(b'fixture tail')
+        r, plan = self.plan(out, self.dir / 'plan-128', '--backup-dir', str(stock))
+        self.assertEqual(sorted(plan['writes']), ['boot_a', 'esp', 'gpt', 'store'])   # neither shared nor rootfs: not in the policy
+        self.assertEqual(plan['layout'], profile['layout'])
+        for kind, partition in (('esp', 'esp'), ('store', 'macos_data')):
+            write = plan['writes'][kind][0]
+            inside = [name for name, e in entries.items() if e['first'] <= write['first_lba']
+                      and write['first_lba'] + write['blocks'] - 1 <= e['last']]
+            self.assertEqual(inside, [partition], kind)                 # every write inside its own partition (guard_write)
+        self.assertEqual(plan['writes']['esp'][0]['first_lba'], entries['esp']['first'])
+        self.assertEqual(plan['writes']['store'][0]['first_lba'], profile['layout']['data_store_lba'])
+        self.assertEqual((plan['writes']['gpt'][0]['status'], plan['writes']['store'][0]['status']), ('READY', 'MISSING'))
+        self.assertEqual([note.split(':')[0] for note in plan['notes']], ['store'])
+        text = (self.dir / 'plan-128' / 'pad2-write-plan.txt').read_text()
+        self.assertNotIn('shared', text)
+        self.assertNotIn('rootfs', text)
+        r = subprocess.run([sys.executable, str(PERSIST / 'write-plan-pad2.py'), '--profile', str(out), '--check',
+                            str(self.dir / 'plan-128' / 'pad2-write-plan.json')], capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('the plan matches the profile (boot_a, esp, gpt, store)', r.stdout)
+        # the options of the kinds this policy does not have name a partition that is not there: refused, nothing written
+        image = self.dir / 'image.img'
+        image.write_bytes(b'x')
+        for option, name in (('--shared-image', 'shared_data'), ('--rootfs-image', 'linux_rootfs')):
+            r, _ = self.plan(out, self.dir / f'refused-{name}', option, str(image), code=1)
+            self.assertIn(f'{out.name}: its full-disk-macos table has no {name} partition, so {option} has nothing to write',
+                          r.stderr)
+            self.assertFalse((self.dir / f'refused-{name}').exists())
+        # a maint-session dry run takes the detected unit's layout; so does unit_profile by the serial
+        r = self.session('--profile', str(out), '--serial', profile['serial'])
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f'layout pad2 (--profile {out})', r.stdout)
+        self.assertIn(f'serial {profile["serial"]}', r.stdout)
+        self.assertIn('done (dry run: nothing was sent)', r.stdout)
+        sys.path.insert(0, str(PERSIST))
+        import unit_profile
+        saved = unit_profile.PROFILES_DIR
+        try:
+            unit_profile.PROFILES_DIR = out.parent
+            out.rename(out.with_name(f'{profile["serial"]}.json'))      # detect-unit's default output place
+            layout, _ = unit_profile.resolve(None, profile['serial'])
+        finally:
+            unit_profile.PROFILES_DIR = saved
+        self.assertEqual((layout.lun0_blocks, layout.esp_first, layout.esp_blocks, layout.data_store_lba, layout.installable),
+                         (self.BLOCKS, 7827456, 524288, 10323327, (True, [])))
+
+    def test_the_triple_os_policy_keeps_its_two_kinds_and_their_guards(self):
+        out, profile = self.detected(257933312)
+        self.assertEqual(profile['layout_policy'], 'triple-os')
+        _, plan = self.plan(out, self.dir / 'plan-1tb')
+        self.assertEqual(sorted(plan['writes']), ['boot_a', 'esp', 'gpt', 'rootfs', 'shared', 'store'])
+        self.assertEqual((plan['writes']['shared'][0]['status'], plan['writes']['rootfs'][0]['status']), ('MISSING', 'EMPTY'))
+        image = self.dir / 'image.img'
+        image.write_bytes(b'x')
+        r, _ = self.plan(out, self.dir / 'refused-size', '--shared-image', str(image), code=1)   # the guard stays
+        self.assertIn('bytes, the partition is', r.stderr)
+        shared = next(e for e in profile['layout']['entries'] if e['name'] == 'shared_data')
+        whole = self.dir / 'shared-unformatted.img'                    # the partition's size, no HFSX volume header
+        with open(whole, 'wb') as f:
+            f.truncate(shared['blocks'] * 4096)
+        r, _ = self.plan(out, self.dir / 'refused-hx', '--shared-image', str(whole), code=1)
+        self.assertIn('no HX signature at 1024', r.stderr)
+        # the A/B size rule (names the installed driver refuses) is not installable: no plan is derived from it
+        ruled = self.dir / 'ruled.json'
+        r = subprocess.run([sys.executable, str(PERSIST / 'layout_pad2.py'), '--blocks', '257933312', '--policy', 'size-rule',
+                            '--json', str(ruled)], capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        table = json.loads(ruled.read_text())['layout']
+        rule_profile = self.dir / 'size-rule.json'
+        rule_profile.write_text(json.dumps({'layout_kind': 'pad2-size-rule', 'serial': '', 'layout': table}))
+        r, _ = self.plan(rule_profile, self.dir / 'refused-rule', code=1)
+        self.assertIn('refused for install — its table names linux_area, macos_root_a, macos_root_b, macos_store', r.stderr)
+        self.assertFalse((self.dir / 'refused-rule').exists())
 
 
 if __name__ == '__main__':
