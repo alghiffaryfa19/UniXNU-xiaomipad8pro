@@ -218,6 +218,9 @@ struct Harness {
   Header lastImageAck{};
   int dinvStatus=999,dfinStatus=999;
   bool target=true,invalidating=false,holdAck=false,dropAck=false,failSend=false;
+  // Row 66: synchronous originals (the aerials client's session). An image Demt then carries ,inf 0, and an
+  // original that fails after its Demt is released by one error dfrm reply behind that error Demt.
+  bool syncOriginals=false;
   uint32_t dropMessageType=0;
   uint64_t epoch=20;
   std::thread workerThread;
@@ -499,7 +502,7 @@ struct Harness {
         assert(native.cancelled&&native.closes==1&&!native.loans);
         {std::lock_guard<std::mutex> l(lookup.mutex);assert(!lookup.held);}
         ++errors;terminalHeaders.push_back(h);
-      }else{assert(!invalidating&&image&&flags==1);lastImageAck=h;++images;}
+      }else{assert(!invalidating&&image&&(flags==1||(syncOriginals&&!flags)));lastImageAck=h;++images;}
       if(holdAck||dropAck)return true;
       assert(!acknowledge(h,ackError));
     }else if(h.type==cc("dinv")){
@@ -512,8 +515,12 @@ struct Harness {
       assert(h.flags==FlagReply&&!std::memcmp(h.uuid,session()->uuid,16)&&h.request>100);
       if(status){
         assert(status==kDecodeError);
-        const auto t=token(unsigned(h.request-100));assert(completions.count(t)&&completions[t]++==0&&pending);
-        ++originalErrors;--pending;
+        const auto t=token(unsigned(h.request-100));assert(completions.count(t));
+        // A synchronous original released behind its own error Demt: that Demt already counted the completion.
+        const bool afterErrorDemt=syncOriginals&&completions[t]==1;
+        assert(afterErrorDemt||(completions[t]++==0&&pending));
+        if(!afterErrorDemt)--pending;
+        ++originalErrors;
       }else ++admissions;
     }
     return true;
@@ -1989,12 +1996,14 @@ static int replyStatus(const Harness &h) {
   return error;
 }
 
-// Row 66 (REA-row66-vt-invalidate-in-emit): WallpaperAerialsExtension releases its VTDecompressionSession without an
-// Invalidate while asynchronous frames are tracked; Apple's paravirtualized decoder then re-enters its storage lock when
-// the tracked frame completes (_os_unfair_lock_recursive_abort). The kernel name is p_comm, 16 characters:
-// "WallpaperAerials". +dec for that client answers kUnsupported before any park, retire or Session, and VideoToolbox takes
-// its software decoder. Every other client name, and the decs/dcap inventory the aerials client still sees, is what it was.
-static void aerialsRefusalCase(){
+// Row 66 (REA-row66-keep-hwdecode): WallpaperAerialsExtension releases its VTDecompressionSession without an
+// Invalidate while asynchronous frames are tracked; Apple's paravirtualized decoder then re-enters its storage lock
+// when the tracked frame completes (_os_unfair_lock_recursive_abort). Its DecodeFrame sends the final dfrm fragment
+// sync-with-reply and blocks on our answer even for an async-flagged frame, so that client (p_comm "WallpaperAerials")
+// runs on the legacy synchronous path: the async flag is cleared at admission, the pipeline is off for its session and
+// each dfrm reply follows its Demt ACK. When DecodeFrame returns the callback has run and no frame is tracked. Hardware
+// decode stays; one row66 sync-completion line per process. Every other client name keeps the pipelined admission reply.
+static void aerialsSynchronousCase(){
   native.reset();
   const auto nameClient=[](Harness &h,const char *name){
     std::memset(h.client->name,0,sizeof h.client->name);std::strcpy(h.client->name,name);
@@ -2002,63 +2011,167 @@ static void aerialsRefusalCase(){
   const auto logged=[](const std::vector<std::string> &log,const char *needle){
     return std::count_if(log.begin(),log.end(),[&](const std::string &line){return line.find(needle)!=std::string::npos;});
   };
+  const auto queued=[](Harness &h,uint32_t type){   // the receive queue's waiting messages of one wire type
+    std::lock_guard<std::mutex> l(h.queueMutex);unsigned n=0;
+    for(const auto &m:h.messages){Header header;if(vtwire::header(m.data(),uint32_t(m.size()),header)&&header.type==type)++n;}
+    return n;
+  };
+  const auto front=[](Harness &h){   // waits for the next wire message and returns a copy; pump() still consumes it
+    std::vector<uint8_t> b;std::unique_lock<std::mutex> l(h.queueMutex);
+    assert(h.cv.wait_for(l,std::chrono::seconds(3),[&]{return !h.messages.empty();}));
+    b=h.messages.front();return b;
+  };
+  const auto settled=[](Session *s){   // the record is retired and nothing is current: no frame remains tracked
+    IOLockLock(s->lock);const bool idle=!s->frames.pending&&!s->frames.published()&&!s->current;IOLockUnlock(s->lock);return idle;
+  };
+  const auto until=[](auto ready){   // bounded wait for the worker's next step
+    const auto end=std::chrono::steady_clock::now()+std::chrono::seconds(3);
+    while(!ready()){assert(std::chrono::steady_clock::now()<end);std::this_thread::sleep_for(std::chrono::milliseconds(1));}
+  };
+  const auto replyBytes=[](const uint8_t *uuid,uint64_t request,int32_t error,uint32_t info){
+    uint8_t b[128];Writer w(b,sizeof b);w.header(cc("dfrm"),FlagReply,uuid,request);w.s32(cc(",err"),error);w.u32(cc(",inf"),info);
+    return std::vector<uint8_t>(b,b+w.size());
+  };
   const uint32_t sessions=droidvm_vthost_sessions;const auto created=gVt.created;
   assert(!strcmp(kAerialsName,"WallpaperAerials") && sizeof kAerialsName==17);   // p_comm: the 25-character name never reaches us
-  // The aerials client: avc1 and hvc1 both refused; no Session, park or native lease; one refusal line for the process.
+  assert(piano_video_vt_pipeline==1 && pianovideo::decodeQuiet==1);   // the defaults every other client runs under
+  // 1. The aerial's own shape: hvc1 +dec creates a Session (status 0, no refusal line, no decline) and the 4K Main10
+  //    dsta opens the native decoder with the pipeline off. One row66 sync-completion line per process, across the
+  //    client's decoder churn: its second decoder starts the same way and logs nothing more.
   {
     Harness h(false);nameClient(h,"WallpaperAerials");
+    const hevcfixture::Fixture main10(10,true,3840,2160,150);
     const auto before=h.client->stats();
     std::vector<std::string> log;ioLogCapture=&log;
-    assert(!h.createDecoder(cc("avc1")) && !h.session() && replyStatus(h)==kUnsupported);
-    ++h.epoch;
-    assert(!h.createDecoder(cc("hvc1")) && !h.session() && replyStatus(h)==kUnsupported);
-    ioLogCapture=nullptr;
+    assert(!h.createDecoder(cc("hvc1")) && h.session() && replyStatus(h)==0);
+    auto *s=h.session();
+    assert(s->syncCompletion && logged(log,"row66")==0 && droidvm_vthost_sessions==sessions+1 && gVt.created==created+1);
+    assert(h.client->stats().admitted==before.admitted && h.client->stats().declined==before.declined);
     for(const auto *p:h.client->parked)assert(!p);
-    assert(droidvm_vthost_sessions==sessions && gVt.created==created && h.messages.size()==2);
-    assert(h.client->stats().admitted==before.admitted && h.client->stats().declined==before.declined+2 && h.client->stats().frames==before.frames);
-    assert(!native.opens && !native.prepares && !native.submits && !native.closes && !native.cancelled);
-    assert(logged(log,"PianoVideoVT row66: +dec pid 1 name WallpaperAerials refused status -12910")==1);
-    assert(logged(log,"reply +dec request")==2);   // status()'s own line, one per request as for every refusal
-  }
-  // A relaunched aerials process opens its own client and logs its one line too.
-  {
-    Harness h(false);nameClient(h,"WallpaperAerials");
-    std::vector<std::string> log;ioLogCapture=&log;
-    assert(!h.createDecoder() && !h.session() && replyStatus(h)==kUnsupported);
+    for(unsigned round=1;round<=2;++round){
+      wideHeld=true;
+      assert(!h.startAvc(3840,2160,main10.hvcc.data(),unsigned(main10.hvcc.size()),true));
+      wideHeld=false;
+      assert(replyStatus(h)==0 && s->started && s->syncCompletion && !s->pipeline && native.opens==round && native.prepares==round);
+      assert(h.client->stats().admitted==before.admitted+round && h.client->stats().declined==before.declined);
+      h.messages.clear();   // the +dec reply, Dpba attributes and dsta reply
+      assert(logged(log,"row66 sync-completion: dsta pid 1 name WallpaperAerials native session ")==1);
+      assert(logged(log,"codec 68766331 async-flag-cleared 1 pipeline 0 dfrm-reply-after-Demt-ACK 1 hardware-decode 1")==1);
+      h.invalidating=true;h.dinvReplies=0;h.requestType(cc("dinv"),300+round);
+      while(!h.dinvReplies)h.pump();
+      h.workerThread.join();h.drain();
+      assert(h.dinvStatus==0&&!h.pending&&native.closes==round&&!native.loans&&native.cancelled&&!s->workerRunning&&!s->native);
+      h.requestType(cc("-dec"),310+round);assert(!h.client->session);
+      if(round==1){
+        ++h.epoch;assert(!h.createDecoder(cc("hvc1")) && replyStatus(h)==0);
+        s=h.session();assert(s&&s->syncCompletion&&logged(log,"row66")==1&&gVt.created==created+2);h.invalidating=false;
+      }
+    }
     ioLogCapture=nullptr;
-    assert(logged(log,"row66: +dec pid 1 name WallpaperAerials refused")==1 && droidvm_vthost_sessions==sessions);
+    assert(droidvm_vthost_sessions==sessions+2 && logged(log,"refused")==0);
   }
-  // With no decoder to own, its frame and teardown requests fail alone: the existing no-session path, no native work.
+  // 2. Frames, direct output (the tablet's mode): an async-flagged dfrm (,dfl 9) from the aerials client gets no reply at
+  //    admission. Dbuf, Demt, and only after the guest's Demt ACK exactly one dfrm reply ",err 0 ,,inf 0" for that request
+  //    (the legacy synchronous path); its record is retired with it, so nothing of the frame is tracked once DecodeFrame
+  //    can return. A failed picture: one error Demt, then one error original. A declined dfrm: its error return alone.
+  //    Invalidate with a picture in the hardware: one error original and no Demt, and the dinv reply still goes out.
   {
     Harness h(false);nameClient(h,"WallpaperAerials");
-    assert(!h.createDecoder() && replyStatus(h)==kUnsupported);
-    uint8_t b[128],uuid[16]={};std::memcpy(uuid,&h.epoch,sizeof h.epoch);
-    Writer w(b,sizeof b);w.header(cc("dfrm"),FlagRequest,uuid,77);assert(h.ingress(w,b)==kBadState && !native.submits);
-    Writer v(b,sizeof b);v.header(cc("dinv"),FlagRequest,uuid,78);assert(!h.ingress(v,b) && replyStatus(h)==kBadState);
+    native.reset();native.direct=true;native.plan=0;native.submitLimit=1000;IOMemoryDescriptor::allowInOut=true;IOMemoryDescriptor::inOut=0;
+    {std::lock_guard<std::mutex> l(lookup.mutex);lookup.entered=false;lookup.proceed=true;lookup.locked=false;
+     lookup.held=lookup.invalidated=lookup.released=lookup.closed=lookup.locks=lookup.unlocks=0;}
+    uint8_t avcc[38];Harness::avcConfig(avcc);
+    std::vector<std::string> log,workerLog;ioLogCapture=&log;workerLogCapture=&workerLog;pianovideo::decodeQuiet=0;
+    assert(!h.createDecoder(cc("avc1")) && !h.startAvc(320,240,avcc,sizeof avcc));
+    auto *s=h.session();s->surfaces=new TestSurface;s->surfaceOpens=1;h.allowEmpty=true;h.syncOriginals=true;
+    const uint8_t *uuid=s->uuid;
+    assert(replyStatus(h)==0 && s->started && s->syncCompletion && !s->pipeline && s->direct && native.opens==1);
+    assert(logged(log,"row66 sync-completion: dsta pid 1 name WallpaperAerials")==1);   // this process's one line
+    h.messages.clear();
+    for(unsigned i=1;i<=6;++i){
+      assert(!h.submitFrame(uuid,h.token(i),i,9));
+      {IOLockLock(s->lock);auto *f=s->frames.find(h.token(i));
+       assert(f&&f->completion.synchronous&&f->completion.request==100+i&&!(f->flags&1));IOLockUnlock(s->lock);}
+      assert(h.admissions==i-1 && !queued(h,cc("dfrm")));   // no reply at admission, whatever reaches the wire first
+      while(h.images<i)h.pump();
+      assert(front(h)==replyBytes(uuid,100+i,0,0));   // after the Demt ACK: the one original release, ,err 0 ,inf 0
+      assert(h.pump() && h.admissions==i);
+      until([&]{return settled(s);});
+      {IOLockLock(s->lock);assert(!s->frames.find(h.token(i))&&s->frames.highWater==1);IOLockUnlock(s->lock);}
+    }
+    assert(h.images==6&&h.dbufs==6&&native.submits==6&&native.armsDirect==6&&native.releases==6&&s->directPictures==6);
+    // A failed picture: the guest refuses the destination; one error Demt completes it, one error original releases the call.
+    h.dbufError=kDecodeError;
+    assert(!h.submitFrame(uuid,h.token(7),7,9));
+    while(h.errors<1)h.pump();
+    assert(h.pump()&&h.originalErrors==1&&h.admissions==6&&h.empties==1&&h.completions[h.token(7)]==1);
+    until([&]{return settled(s);});
+    h.dbufError=0;
+    // A declined dfrm (ssiz off the sample length): the error return is its only answer; no Demt, no reply, no record.
+    assert(h.submitFrame(uuid,h.token(8),8,9,4)==kBadData);
+    {IOLockLock(s->lock);assert(!s->frames.find(h.token(8)));IOLockUnlock(s->lock);}
+    assert(settled(s));
+    {std::lock_guard<std::mutex> l(h.queueMutex);assert(h.messages.empty());}
+    assert(h.admissions==6&&h.originalErrors==1&&h.images==6&&h.empties==1&&h.errors==1&&!h.completions.count(h.token(8)));
+    assert(logged(log,"dfrm refused request 108")==1 && logged(log,"V7e: admission reply")==0 && logged(log,"V7e: admission held")==0);
+    // Invalidate with a picture armed in the hardware: its original gets one error reply and no Demt; dinv answers after it.
+    native.hold=true;
+    assert(!h.submitFrame(uuid,h.token(8),8,9));
+    {const auto end=std::chrono::steady_clock::now()+std::chrono::seconds(3);   // answer its Dbuf on the way
+     while(!native.armed){assert(std::chrono::steady_clock::now()<end);h.pump(false);std::this_thread::yield();}}
+    assert(native.armsDirect==7);
+    {std::lock_guard<std::mutex> l(lookup.mutex);assert(lookup.locked&&lookup.held==1);}
+    h.invalidating=true;h.allowEmpty=false;h.requestType(cc("dinv"),140);
+    while(!h.dinvReplies)h.pump();
+    h.workerThread.join();h.drain();
+    assert(h.dinvStatus==0&&!h.pending&&h.originalErrors==2&&h.admissions==6&&h.images==6&&h.errors==1&&h.empties==1);
+    assert(native.closes==1&&!native.loans&&native.cancelled&&native.releases==7&&s->directPictures==6&&s->directEmpty==1);
+    assert(!s->workerRunning&&!s->native&&s->frames.pending==0);
+    for(const auto &[t,n]:h.completions){(void)t;assert(n==1);}
+    {std::lock_guard<std::mutex> l(lookup.mutex);assert(!lookup.held&&!lookup.locked&&lookup.closed==1);}
+    assert(logged(log,"V6: accepted session")==8 && logged(log,"V9: sync admitted token")==8);   // eight frames, each a synchronous original
+    assert(logged(workerLog,"V9: sync reply token")==8 && logged(workerLog,"status 0 after-Demt-ACK 1 sent 1")==6);
+    assert(logged(workerLog,"after-Demt-ACK 1")==7);   // six images and the failed picture: released behind their ACKed Demt
+    ioLogCapture=nullptr;workerLogCapture=nullptr;pianovideo::decodeQuiet=1;IOMemoryDescriptor::allowInOut=false;
   }
-  // WebKit, QuickTime, IINA, the decoder XPC service and the near-miss wallpaper names get a decoder exactly as before
-  // (avc1 under every identity, hvc1 wherever it is not the WebKit GPU identity's own gate), with no refusal line.
+  // 3. The nine other names under five identities: +dec creates a Session without syncCompletion, dsta turns the pipeline
+  //    on as before, and an async-flagged dfrm is answered at admission, byte-for-byte ",err 0 ,,inf 1" (WebKit, QuickTime,
+  //    IINA, the decoder XPC service and the near-miss wallpaper names; hvc1 +dec wherever it is not a WebKit gate).
   unsigned unchanged=0;
-  const auto decoderAsBefore=[&](const char *name,vtclient::Identity identity,uint32_t codec){
-    Harness h(false,identity);nameClient(h,name);
-    const auto before=h.client->stats();   // per Kind, counted across the whole run: compare with before
-    std::vector<std::string> log;ioLogCapture=&log;
-    const bool got=!h.createDecoder(codec) && h.session() && replyStatus(h)==0;
-    ioLogCapture=nullptr;
-    assert(got && !h.session()->started);
-    assert(h.client->stats().declined==before.declined && h.client->stats().admitted==before.admitted);
-    assert(logged(log,"row66")==0 && !native.opens);
-    ++unchanged;
-  };
   const vtclient::Identity identities[]={{},{vtclient::Kind::WebKitGpu,true},{vtclient::Kind::Other,true},
                                          {vtclient::Kind::ChromeGpu,false},{vtclient::Kind::VtXpc,false}};
+  uint8_t avcc[38];Harness::avcConfig(avcc);
   for(const auto *name:{"com.apple.WebKit","QuickTime","IINA","VTDecoderXPCServ","WallpaperAgent","Wallpaper","WallpaperAerial","WallpaperAerialsExte",""}){
     for(const auto &identity:identities){
-      decoderAsBefore(name,identity,cc("avc1"));
-      if(!identity.webKitFamily)decoderAsBefore(name,identity,cc("hvc1"));
+      native.reset();
+      Harness h(false,identity);nameClient(h,name);
+      const auto before=h.client->stats();   // per Kind, counted across the whole run: compare with before
+      std::vector<std::string> log;ioLogCapture=&log;
+      assert(!h.createDecoder(cc("avc1")) && !h.startAvc(320,240,avcc,sizeof avcc));
+      auto *s=h.session();
+      assert(replyStatus(h)==0 && s->started && !s->syncCompletion && s->pipeline && logged(log,"row66")==0);
+      assert(h.client->stats().declined==before.declined && h.client->stats().admitted==before.admitted+1);
+      h.messages.clear();
+      assert(!h.submitFrame(s->uuid,h.token(1),1,9));
+      {std::lock_guard<std::mutex> l(h.queueMutex);
+       assert(h.messages.size()==1 && h.messages.front()==replyBytes(s->uuid,101,0,1));}   // answered at admission
+      assert(h.pump() && h.admissions==1);
+      h.invalidating=true;h.requestType(cc("dinv"),140);
+      while(!h.dinvReplies)h.pump();
+      h.workerThread.join();ioLogCapture=nullptr;
+      assert(h.dinvStatus==0&&h.errors==1&&!h.pending&&native.closes==1&&!native.loans);
+      if(!identity.webKitFamily){
+        h.requestType(cc("-dec"),141);assert(!h.client->session);
+        std::vector<std::string> log2;ioLogCapture=&log2;
+        assert(!h.createDecoder(cc("hvc1")) && h.session() && !h.session()->syncCompletion && !h.session()->started);
+        assert(replyStatus(h)==0 && logged(log2,"row66")==0);
+        ioLogCapture=nullptr;
+      }
+      ++unchanged;
     }
   }
-  // decs/dcap: the aerials client sees the inventory every other client sees (VideoToolbox selects us, then falls back).
+  assert(unchanged==45);
+  // decs/dcap: the aerials client sees the inventory every other client sees (VideoToolbox selects us, and now keeps us).
   const auto inventory=[&](const char *name){
     Harness h(false);nameClient(h,name);
     std::vector<std::vector<uint8_t>> replies;
@@ -2075,7 +2188,9 @@ static void aerialsRefusalCase(){
   InventoryView view(list.value,list.size);uint64_t entries=0;view.body(view.top,10,entries);
   assert(entries>=2);   // at least the qualified AVC and HEVC entries
   native.reset();
-  std::printf("Row 66 aerials: +dec refused kUnsupported x4, no session, one line per process; %u other decoders unchanged; decs/dcap byte-identical\n",unchanged);
+  assert(pianovideo::decodeQuiet==1 && !ioLogCapture && !workerLogCapture && !IOMemoryDescriptor::allowInOut && !wideHeld);
+  std::printf("Row 66 aerials: synchronous completion on the legacy path, hardware decode kept, one line per process; "
+              "%u other decoders keep the ,inf 1 admission reply byte-for-byte; decs/dcap byte-identical\n",unchanged);
 }
 
 static void chromeVp9Default() {
@@ -2705,7 +2820,7 @@ int main(int argc,char **argv){
     std::snprintf(expected,sizeof expected,"%s admitted %llu declined %llu frames-out %llu\n",name,stats.admitted,stats.declined,stats.frames);
     assert(stats.admitted && stats.declined && stats.frames>=4 && std::strstr(state,expected));
   }
-  aerialsRefusalCase();
+  aerialsSynchronousCase();
   quietWorkerCase();
   for(const auto *scenario:pipelineScenarios)pipelineCase(scenario);
   serialSwitchCase();
