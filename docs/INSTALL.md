@@ -65,11 +65,25 @@ SKILL §2.4。放在 `private/`（git 忽略），绝不贴到 issue。GPU、键
 - **四项构建输入尚未公开**（SKILL「Known gaps」G1-G4）：KDK 头文件与 `ld-classic`，以及四组原生 kext 头文件（后者目前既没有
   公开下载也没有生成脚本）；基础信任包（`K273_BASE_TRUST`）；干净的 Data 种子（`K273_SEED`，开发者的种子含账户数据，永不分发）；
   GPU 驱动输入（Mesa/Turnip、Metal 翻译层、绑定辅助程序、arm64e bridge，[tooling/metal/UPSTREAM](../tooling/metal/UPSTREAM)）。
-- **写盘安装只支持两台参考设备**（G6-G8）：写入工具绑定了参考设备的存储几何、GPT 哈希、AVB 公钥与已有安装记录，会**有意拒绝**
-  其他任何平板。
+- **写盘安装：仅两台参考设备已实测，四种存储容量按规则计算**（G6-G8）。布局工具不再写死磁盘容量或某一台设备的原厂 GPT：容量等级是按设备自身
+  LUN 0 块数划分的区间，默认分区表（可启动的三系统布局）只由这个数字按等级推算。对以下平板，写入工具仍会**有意拒绝**：缺少设备配置文件、
+  原厂 GPT 与其自身记录的哈希不符、或 Android 前缀分区不是原厂布局；日常更新器仍绑定参考设备的 AVB 公钥与安装记录。
+
+  | 存储等级 | Android `userdata` | ESP | macOS 池 | Linux | `shared_data` | 预留尾部 | 布局 |
+  |---|---|---|---|---|---|---|---|
+  | 128 GB（约 122 GiB） | 16 GiB | 2 GiB | 其余空间，约 88 GiB（80 GiB Data 种子） | — | — | 2 GiB | 仅 Android + macOS |
+  | 256 GB（约 245 GiB） | 32 GiB | 2 GiB | 128 GiB | 32 GiB | 约 34 GiB | 2 GiB | 三系统 |
+  | 512 GB（约 475 GiB） | 64 GiB | 2 GiB | 128 GiB | 128 GiB | 约 136 GiB | 2 GiB | 三系统 |
+  | 1 TB（约 984 GiB） | 128 GiB | 2 GiB | 512 GiB | 128 GiB | 约 197 GiB | 2 GiB | 三系统 |
+
+  **未在真实的 128 / 256 / 512 GB 设备上验证。** 512 GB 与 1 TB 两行是规则对两台参考设备所报告块数给出的结果；从未读取过 128 GB 或 256 GB
+  设备，同一标称容量的其他 UFS 颗粒可能报告不同的块数（区间会吸收这种差异，尺寸随之按同一规则移动）。已安装的设备保留各自的分区表：
+  1 TB 参考设备在其配置文件中为 Windows 预留 199 GiB，512 GB 设备沿用原有布局、不重新分区。**128 GB 等级只有 Android + macOS**
+  （没有 Linux，没有共享卷）：macOS 需要至少 16 GiB 的 Data 池；放不下 Android 的 16 GiB `userdata`、2 GiB ESP、这样的池和 2 GiB
+  尾部的设备会被点名拒绝。
 - **没有 Linux 构建主机路径**（见上表）。
-- **没有「原厂 Android → 直接安装」的公开路径。** 工具中的三系统安装器（`tooling/persist/install-pad2.sh`）绑定一台参考设备的
-  原厂 GPT，没有用户文档，请勿运行。
+- **没有「原厂 Android → 直接安装」的公开路径。** 工具中的三系统安装器（`tooling/persist/install-pad2.sh`）只在带有该设备自身
+  原厂 GPT 哈希的设备配置文件下运行，没有用户文档，请勿运行。
 
 ## 安装
 

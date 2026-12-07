@@ -71,11 +71,28 @@ them at your own copies. **This project ships no vendor firmware in the reposito
   kext-header sets with no public download or generator yet; the base trust bundle (`K273_BASE_TRUST`); a clean Data seed
   (`K273_SEED`; the developers' seeds hold account data and are never shipped); the GPU driver inputs (Mesa/Turnip, the Metal
   translation layer, the bind helper, the arm64e bridge, [tooling/metal/UPSTREAM](../tooling/metal/UPSTREAM)).
-- **Disk install on the two reference units only** (G6-G8): the write tools are pinned to the reference units' storage
-  geometry, GPT hashes, AVB public key and existing install records, and **refuse** any other tablet on purpose.
+- **Disk install: verified on the two reference units only; four storage classes computed** (G6-G8). The layout tooling no longer pins a
+  disk size or one unit's stock GPT: a capacity class is a band over the unit's own LUN 0 block count, and the default table (the bootable
+  triple-OS layout) is sized per class from that number alone. The write tools still **refuse** on purpose any tablet whose unit profile is
+  missing, whose stock GPT does not hash to its own recorded pins, or whose Android prefix is not the stock one; the daily updater stays
+  bound to the reference units' AVB public key and install records.
+
+  | Storage class | Android `userdata` | ESP | macOS pool | Linux | `shared_data` | Reserved tail | Layout |
+  |---|---|---|---|---|---|---|---|
+  | 128 GB (about 122 GiB) | 16 GiB | 2 GiB | the rest, about 88 GiB (an 80 GiB Data seed) | — | — | 2 GiB | Android + macOS only |
+  | 256 GB (about 245 GiB) | 32 GiB | 2 GiB | 128 GiB | 32 GiB | about 34 GiB | 2 GiB | triple-OS |
+  | 512 GB (about 475 GiB) | 64 GiB | 2 GiB | 128 GiB | 128 GiB | about 136 GiB | 2 GiB | triple-OS |
+  | 1 TB (about 984 GiB) | 128 GiB | 2 GiB | 512 GiB | 128 GiB | about 197 GiB | 2 GiB | triple-OS |
+
+  **Not verified on real 128 / 256 / 512 GB units.** The 512 GB and 1 TB rows are what the rule gives for the block counts the two reference
+  units report; no 128 GB or 256 GB unit was ever read, and another UFS part of the same nominal capacity may report another block count (the
+  band absorbs that and the sizes shift by the same rule). The installed units keep their own tables: the 1 TB reference unit reserves 199 GiB
+  for Windows in its profile, and the 512 GB unit runs its original layout and is not re-tabled. **The 128 GB class gets Android + macOS
+  only** (no Linux, no shared volume): macOS needs a Data pool of at least 16 GiB, and a unit that cannot hold Android's 16 GiB `userdata`,
+  a 2 GiB ESP, such a pool and the 2 GiB tail is refused by name.
 - **No Linux build host** (table above).
-- **No public "stock Android → installed" path.** The triple-OS installer in the tooling (`tooling/persist/install-pad2.sh`) is
-  pinned to one reference unit's stock GPT and has no user documentation; do not run it.
+- **No public "stock Android → installed" path.** The triple-OS installer in the tooling (`tooling/persist/install-pad2.sh`) runs only
+  from a unit profile carrying that unit's own stock-GPT pins and has no user documentation; do not run it.
 
 ## Install
 
