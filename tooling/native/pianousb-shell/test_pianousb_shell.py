@@ -350,11 +350,13 @@ class PianoUsbShellTest(unittest.TestCase):
 
     def test_backpressure_in_one_direction_keeps_other_direction_live(self):
         marker = self.directory / 'read-under-backpressure'
+        diagnostics = self.directory / 'backpressure-shell-stderr'
         self.start(self.device)
         self.assertIn(b'a new shell', self.read_until(b'(exit starts another)', 5))
         command = (
             "set +m; stty -echo; "
             "if [ -n \"${DYLD_INSERT_LIBRARIES+x}\" ]; then printf 'pressure-injection-%s\\n' leaked; exit 97; fi; "
+            f"exec 2>{shlex.quote(str(diagnostics))}; "
             "printf 'pressure%sready\\n' -; "
             "(printf 'pressure-flood%sstart\\n' -; head -c 131072 /dev/zero | tr '\\000' Q; "
             "printf '\\npressure-flood%send\\n' -) & "
@@ -374,12 +376,12 @@ class PianoUsbShellTest(unittest.TestCase):
         while not marker.exists() and time.monotonic() < until:
             time.sleep(0.025)
         self.assertTrue(marker.exists(), 'the shell must receive input while its output is backed up')
-        # Job-control mode is off: an interactive shell can otherwise put `[1] PID` between the flood's own markers, and
-        # `[1]+ Done ...` after them. Those are shell chatter, not relay bytes. The background subshell still brackets the
-        # flood itself; locate start, end and drained in order and compare only the bracketed bytes, rather than searching
-        # the whole transcript for a longest Q run and mistaking shell chatter for relay bytes.
+        # Job-control notices and prompts are shell stderr, not relay stdout. Even `set +m` does not suppress every
+        # interactive `[1] PID` notice on a loaded host, so keep that stream in a separate file. The background subshell
+        # still brackets the flood itself; compare exactly its stdout bytes, and keep any tool refusal loud below.
         got += self.read_until(b'pressure-drained\r\n', 30)
         self.assertEqual(marker.read_bytes(), b'fragmented')
+        self.assertNotIn(b'dyld[', diagnostics.read_bytes(), 'a platform tool refused the test interposer')
         started = got.find(b'pressure-flood-start\r\n')
         self.assertGreaterEqual(started, 0, 'the flood never started')
         ended = got.find(b'\r\npressure-flood-end\r\n', started + len(b'pressure-flood-start\r\n'))
