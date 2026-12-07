@@ -31,6 +31,23 @@ inline uint32_t roleReadySlots(uint32_t ready, unsigned baseSlot)
   return (ready >> baseSlot & 1u) | (ready & 2u);
 }
 
+// The direct-scanout slot state transition used by program_hardware_gated. Keeping it here lets the host test drive the same
+// active/ready state as production instead of reimplementing the loop with a different mask rule.
+inline uint8_t trackDirectSlots(const SwapLayers &view, uint32_t ready, bool roleMapped, uint8_t &active, uint8_t &readyActive)
+{
+  const uint8_t changes = uint8_t(view.mask & (roleMapped ? 3u : 0xffu));
+  if (roleMapped) {
+    active &= 3u;
+    readyActive &= 3u;
+  }
+  active &= ~changes;
+  readyActive = uint8_t((readyActive & ~changes) | (ready & changes));
+  const unsigned count = roleMapped ? 2 : kLayers;
+  for (unsigned i = 0; i < count; ++i)
+    if (view.surface[i]) active |= 1u << i;
+  return changes;
+}
+
 struct LayerRoles {
   static constexpr unsigned kNoSlot = kLayers;
   SlotKind kind[kLayers] = {};     // what CA has on each slot (none: empty). No surface pointers: the class is size-capped and

@@ -123,17 +123,30 @@ int main()
     kindsOf(s, k);
     SwapLayers view = r.resolve(s, k);
     view.mask &= 3u;   // as program_hardware_gated: slots 2 and 3 are not part of the scanout view
-    uint8_t rawActive = 0, active = 0;
-    for (unsigned i = 0; i < kLayers; ++i) {
+    uint8_t rawActive = 0, active = 0, ready = 0;
+    for (unsigned i = 0; i < kLayers; ++i)
       if (s.surface[i]) rawActive |= 1u << i;
-      if ((view.mask >> i & 1) && view.surface[i]) active |= 1u << i;
-    }
     assert(!gopdirect::supportedShadow(rawActive, false) && "the raw slots are what dropped the swap");
     assert(rawActive == 0x6 && !s.surface[0]);
-    assert(gopdirect::supportedShadow(active, view.surface[1] != nullptr) && active == 1);
+    const uint8_t changes = trackDirectSlots(view, roleReadySlots(0x6, r.baseSlot), true, active, ready);
+    assert(changes == 3 && active == 1 && ready == 3 && "an unmasked slot-2 pointer must not poison direct state");
+    assert(gopdirect::supportedShadow(active, view.surface[1] != nullptr));
     assert(view.surface[0] == &lossless && "the scanout source of layer 0 is the composed desktop");
     assert(roleReadySlots(0x6, r.baseSlot) == 0x3 && roleReadySlots(0x1, 0) == 0x1 && roleReadySlots(0x5, 2) == 0x1);
-    // The video-only follow-up changes nothing in the role view: no job, no refusal.
+    // Clearing only the video cannot leave its high active/ready bits behind; an ordinary desktop swap then remains supported.
+    const SwapLayers clearVideo{.mask = 0x4, .surface = {}, .dirty = {}};
+    kindsOf(clearVideo, k);
+    view = r.resolve(clearVideo, k);
+    view.mask &= 3u;
+    trackDirectSlots(view, roleReadySlots(0, r.baseSlot), true, active, ready);
+    assert(active == 1 && ready == 3);
+    const SwapLayers ordinary{.mask = 0x3, .surface = {&desktop2, &arrow}, .x1 = 7, .y1 = 8, .dirty = {}};
+    kindsOf(ordinary, k);
+    view = r.resolve(ordinary, k);
+    view.mask &= 3u;
+    trackDirectSlots(view, roleReadySlots(0x3, r.baseSlot), true, active, ready);
+    assert(active == 3 && ready == 3 && gopdirect::supportedShadow(active, true));
+    // A video-only follow-up changes nothing in the role view: no job, no refusal.
     const SwapLayers videoOnly{.mask = 0x4, .surface = {nullptr, nullptr, &video}, .dirty = {}};
     kindsOf(videoOnly, k);
     auto next = r.resolve(videoOnly, k);
@@ -141,7 +154,7 @@ int main()
     assert(!next.mask);
     // The driver's wiring of that view (masks, ready bits, sources, no handoff of a promoted or covered desktop).
     const std::string driver = DRIVER_SOURCE;
-    for (const char *needle : {"rawChanges = uint8_t(scanoutView.mask);", "(readySlots & rawChanges)",
+    for (const char *needle : {"trackDirectSlots(scanoutView, readySlots, roleMapped, fDirectSlots, fDirectReadySlots)",
                                "static_cast<const IOSurface *>(scanoutView.surface[i])",
                                "job.base && !fRoles.baseSlot && !detachedOther"})
       assert(driver.find(needle) != std::string::npos);

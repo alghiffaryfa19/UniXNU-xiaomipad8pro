@@ -3529,12 +3529,7 @@ void NativeGopDisplay::program_hardware_gated()
     const gopcompose::SwapLayers &scanoutView = composed;   // == layers on the one-layer contract
     uint8_t rawChanges = 0;
     if (fDirectEnabled || fPhysical) {
-        rawChanges = uint8_t(scanoutView.mask);
-        fDirectSlots &= ~rawChanges;
-        fDirectReadySlots = uint8_t((fDirectReadySlots & ~rawChanges) | (readySlots & rawChanges));
-        for (unsigned i = 0; i < kSwapLayerCount; ++i)
-            if (scanoutView.surface[i])
-                fDirectSlots |= 1u << i;
+        rawChanges = gopcompose::trackDirectSlots(scanoutView, readySlots, roleMapped, fDirectSlots, fDirectReadySlots);
     }
     gopcompose::SwapLayers composedJob = composed;
     if (roleMapped)
