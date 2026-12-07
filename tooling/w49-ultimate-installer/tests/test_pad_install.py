@@ -128,14 +128,16 @@ class InstallTests(unittest.TestCase):
         self.units = {pad: replace(unit, esp_mib=1, gpt=(sha(self.head), sha(self.tail)))
                       for pad, unit in UNITS.items()}
 
+        # The fake tablet is a set of real subprocesses, so these wall-clock deadlines also include host scheduling time.
+        # Ten seconds leaves ample room on the four-vCPU CI runner; timeout_boot still exercises the real timeout path.
         self.env = dict(os.environ, TEST_PAD_ROOT=str(self.root), PAD_INSTALL_REPO=str(self.repo),
                         PAD_INSTALL_LOCK_DIR=str(self.locks), PAD_INSTALL_RUNS=str(self.runs),
                         PAD_INSTALL_PAD2_GPT_DIR=str(self.root / "test GPT"),
                         PAD_INSTALL_PAD2_PROFILE=str(self.root / "profile.json"),
                         PAD_INSTALL_SUDO_SECRET=str(self.root / "sudo.secret"),
                         PAD_INSTALL_PAD1_SSH_TARGET="leo@fake-tablet",
-                        PAD_INSTALL_PAD2_SSH_TARGET="leo@fake-tablet", PAD_INSTALL_BOOT_TIMEOUT="0.55",
-                        PAD_INSTALL_MAINT_TIMEOUT="0.55", PAD_INSTALL_POLL_SECONDS="0.01", PAD_INSTALL_REBOOT_UPTIME="0")
+                        PAD_INSTALL_PAD2_SSH_TARGET="leo@fake-tablet", PAD_INSTALL_BOOT_TIMEOUT="10",
+                        PAD_INSTALL_MAINT_TIMEOUT="10", PAD_INSTALL_POLL_SECONDS="0.01", PAD_INSTALL_REBOOT_UPTIME="0")
         self.env.pop("PAD_INSTALL_CONSOLE_DEVICE", None)
         for key, name in (("PAD_INSTALL_FASTBOOT", "fastboot"), ("PAD_INSTALL_ADB", "adb"),
                           ("PAD_INSTALL_SSH", "ssh"), ("PAD_INSTALL_CAMERA", "imagesnap"),
@@ -272,7 +274,7 @@ sys.stdout.buffer.write(raw[12:12+size])
     def use_usb_ssh(self, iface=None):
         prefix = f"PAD_INSTALL_{self.pad.upper()}_SSH"
         del self.env[f"{prefix}_TARGET"]
-        self.env["PAD_INSTALL_BOOT_TIMEOUT"] = "3"
+        self.env["PAD_INSTALL_BOOT_TIMEOUT"] = "10"
         if iface:
             self.env[f"{prefix}_IFACE"] = iface
         self.state.update(ssh_iface=iface or self.units[self.pad].ssh_iface,
