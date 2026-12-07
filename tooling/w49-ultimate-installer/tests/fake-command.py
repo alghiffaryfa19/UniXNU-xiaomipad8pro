@@ -503,6 +503,13 @@ elif name == "ssh":
                      bindfs_changed_on_boot=state["boot"] if bindfs_changed else None)
                 if state.get("deploy_error_after_apply"):
                     sys.exit(1)
+    elif "CGSSessionScreenIsLocked" in command and "pgrep -x SecurityAgent" in command:
+        # desk-login.sh's own session read (no sudo): the state line "C=<uid> U=1 L=0 S=<n> F=<pids>".
+        assert sys.stdin.buffer.read() == b""
+        assert "/usr/bin/stat -f %u /dev/console" in command and "pgrep -u 501 -x Finder" in command
+        logged_in = state.get("console_user") == "leo" and state.get("finder")
+        print(f"C={501 if logged_in else 0} U=1 L=0 S={0 if logged_in else 1} F={81 if logged_in else ''}",
+              end=",\n" if logged_in else "\n")
     elif "/dev/console" in command:
         if state.get("abl_at_final_state") and not state.get("rollback_written"):
             save(mode="abl")

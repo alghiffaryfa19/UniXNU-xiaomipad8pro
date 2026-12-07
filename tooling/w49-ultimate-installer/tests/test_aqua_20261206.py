@@ -173,7 +173,7 @@ class NoAutoLoginDeployTests(Base):
         with self.assertRaisesRegex(ValueError, "Cannot verify the console Aqua session after 180 s"):
             aqua_session(run, self.log, "deploy", BOOT, login=lambda: True)
 
-    def test_deploy_boot_hands_the_probe_a_login_through_the_boot2_sequence(self):
+    def deploy_boot(self, desk_login):
         install = pad_install.Install.__new__(pad_install.Install)
         install.run = self.root / "run"
         install.args = SimpleNamespace(login_secret=Path("/fixture/secret"), input_device="/fixture/input")
@@ -181,22 +181,33 @@ class NoAutoLoginDeployTests(Base):
         install.rollback_plan = None
         install.expected_userland = {}
         install.log = lambda line: None
-        typed = []
-        install.qualify_deployment_console = lambda identity, folder, try_login=True: typed.append(try_login) or True
         seen = {}
 
         def fake_deploy(run, changes, **kwargs):
             seen.update(kwargs)
-            kwargs["login"]()
+            seen["result"] = kwargs["login"]()
             return None, True
         identity = SimpleNamespace(session=BOOT, epoch=1)
         with patch.object(pad_install, "deploy", fake_deploy), \
+                patch.object(pad_install, "desk_login", return_value=desk_login) as script, \
                 patch.object(pad_install.pad_gui_alive, "pre_deploy_reports", return_value=[]), \
+                patch.object(install, "ensure_keep_awake", create=True) as awake, \
                 patch.object(install, "finish_deployment_boot", create=True) as finish:
             self.assertEqual(install.deploy_boot(identity, {}, install.run / "boot-01"), "DEPLOYED")
+        folder = install.run / "boot-01"
+        script.assert_called_once_with(install, folder / "desk-login.log")
+        self.assertEqual(awake.call_args_list, [((folder / "agents.log",),)] if desk_login else [])
         self.assertTrue(callable(seen["login"]))
-        self.assertEqual(typed, [True])
-        finish.assert_called_once_with(identity, install.run / "boot-01", try_login=False)
+        self.assertEqual(seen["result"], desk_login)
+        finish.assert_called_once_with(identity, folder, try_login=not desk_login)
+
+    def test_deploy_boot_hands_the_probe_a_login_through_desk_login(self):
+        # 12-07: the probe's login is desk-login.sh over the installer's SSH transport and the run's input device.
+        # A proven login keeps the tablet awake for the deployment and needs no second login afterwards.
+        self.deploy_boot(True)
+
+    def test_deploy_boot_keeps_the_later_login_when_desk_login_fails(self):
+        self.deploy_boot(False)
 
     def test_wrong_secret_path_is_a_clear_argument_error(self):
         argv = ["pad-install.sh", "--pad", "pad1", "--resume", str(self.root), "--login-secret",

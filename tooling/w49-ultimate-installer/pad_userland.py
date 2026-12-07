@@ -451,6 +451,11 @@ DEPLOY_WAIT = 180
 DEPLOY_PROBE_TIMEOUT = 10
 # After a typed login, keep sampling long enough for the new console session to appear.
 DEPLOY_AFTER_LOGIN = 60
+# The deployment probe's HID login: tooling/native/desk-login.sh with its own --timeout budget (two submissions at
+# most); its last ssh read and camera frame may outlast that budget by the grace before the host stops it.
+DESK_LOGIN = "tooling/native/desk-login.sh"
+DESK_LOGIN_TIMEOUT = 150
+DESK_LOGIN_GRACE = 30
 
 
 def deployment_session(run, log, boot_session="", login=None):
@@ -481,15 +486,19 @@ def deployment_session(run, log, boot_session="", login=None):
             pending = state == "PENDING" and account == "-"
             # The probe reports PENDING with auto "-" or "?" only while a login-window
             # user owns the console. Without auto-login nobody else will log in:
-            # type the HID login (the boot-2 sequence) instead of waiting it out.
+            # type the HID login (desk_login: the installer's SSH transport and input
+            # device) instead of waiting it out.
             if pending and auto in ("-", "?") and login is not None and not login_tried:
                 login_tried = True
                 run.log("Console at the login window without a confirmed auto-login user. "
                         "Typing the HID login before live deployment.")
+                logged_in = False
                 try:
-                    login()
+                    logged_in = login()
                 except (OSError, ValueError, subprocess.SubprocessError) as error:
                     run.log(f"HID login before deployment did not complete ({type(error).__name__}).")
+                if logged_in:
+                    run.log("Aqua: logged in through HID")
                 deadline = max(deadline, time.monotonic() + DEPLOY_AFTER_LOGIN)
                 continue
             if pending and auto == "-":
@@ -819,6 +828,37 @@ def login_with_retry(run, session, log):
             time.sleep(max(0, min(2, deadline - time.monotonic())))
     run.log("Keyboard login unconfirmed after two attempts. Per-user qualification awaits login.")
     return False
+
+
+def desk_login(run, log, timeout=DESK_LOGIN_TIMEOUT):
+    """One HID login through tooling/native/desk-login.sh: this installer's SSH transport and the run's input device.
+
+    True when the script proved a new Finder of the login UID on the console (it exits 0 only then). The 12-07 pad1
+    install sat 180 s at the login window with --login-secret and --input-device given: the manual script reached only
+    the default tablet, so nothing was typed. The secret is handed over as a file (--secret) and goes to
+    piano-input.py on stdin, never argv; the script's own output carries nothing of piano-input's, so all of it may
+    be logged.
+    """
+    target = run.resolve_ssh_target(log, time.monotonic() + 10)
+    check(target is not None, "No SSH destination for the HID login")
+    words = [str(word) for word in (*run.ssh_args, target)]
+    # desk-login.sh splits --ssh on whitespace and evaluates nothing: a word that needs quoting cannot go through.
+    check(all(re.fullmatch(r"[^\s'\"`\\$]+", word) for word in words),
+          "The SSH transport is not whitespace-separated plain words")
+    # --now: the Aqua probe is this installer's readiness (uptime, loginwindow and WindowServer up, the console at the
+    # window); the script still reads the state itself before typing and proves the Finder afterwards.
+    command = ["/bin/bash", str(run.repo / DESK_LOGIN), "--ssh", " ".join(words), "--device", str(run.args.input_device),
+               "--secret", str(run.args.login_secret), "--now", "--timeout", str(int(timeout))]
+    try:
+        result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                text=True, errors="replace", cwd=run.repo, env=getattr(run, "env", None),
+                                timeout=timeout + DESK_LOGIN_GRACE)
+    except subprocess.TimeoutExpired:
+        result = subprocess.CompletedProcess(command, 124, "desk-login.sh did not end within its budget\n", "")
+    with log.open("a") as handle:
+        handle.write(result.stdout or "")
+        print(f"[exit {result.returncode}]", file=handle)
+    return result.returncode == 0
 
 
 def required_agents_loaded(manifest, session):

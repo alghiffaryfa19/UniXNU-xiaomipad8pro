@@ -1682,16 +1682,31 @@ finally:
             clock.monotonic.side_effect = lambda: sum(elapsed)
             return self.run_tool(*args, continue_run=continue_run)
 
+    def stage_desk_login(self):
+        """The real desk-login.sh and panel-lit.sh in the fixture repo; the fake camera and an ffmpeg that grades its
+        frame lit come first on PATH (desk-login.sh finds its tools there; the installer's own keep their paths)."""
+        (self.repo / "tooling/native").mkdir(parents=True, exist_ok=True)
+        for name in ("desk-login.sh", "panel-lit.sh"):
+            shutil.copyfile(HERE.parents[1] / "native" / name, self.repo / "tooling/native" / name)
+        self.write("ffmpeg", "#!/bin/sh\necho 'lavfi.signalstats.YAVG=130'\n")
+        (self.root / "ffmpeg").chmod(0o700)
+        self.env["PATH"] = f"{self.root}:{self.env['PATH']}"
+
     def check_login_precedes_panel(self, *, deploy):
         self.prepare_manual_login(deploy=deploy)
         self.state["login_window_on_boots"] = [1, 2]
-        secret = self.write("login with spaces.secret", "fixture-panel-password\n")
+        # Under the fixture repo's private/: where desk-login.sh accepts a secret from (boot 1's deployment probe).
+        secret = self.write("repo/private/login with spaces.secret", "fixture-panel-password\n")
         args = ("--userland", self.root / "userland") if deploy else ("--boots", "2")
+        if deploy:
+            self.stage_desk_login()
         with patch("pad_userland.read_login_secret", wraps=read_login_secret) as read_secret:
             rc, output = self.run_panel_fixture(*args, "--login-secret", os.path.relpath(secret),
                                                 "--input-device", "/fixture/input")
         self.assertEqual(rc, 0, output)
-        self.assertEqual([call.args for call in read_secret.call_args_list], [(secret,), (secret,)])
+        # Boot 1's deployment probe logs in through desk-login.sh (the script reads the secret itself); every other
+        # login is the boot-2 sequence.
+        self.assertEqual([call.args for call in read_secret.call_args_list], [(secret,)] * (1 if deploy else 2))
         calls = self.calls()
         submits = [i for i, (name, args, *_) in enumerate(calls) if name == "piano-input" and "--stdin" in args]
         panels = [i for i, (name, args, *_) in enumerate(calls) if name == "ssh" and args[-1] == "/bin/sh -s"]
@@ -1711,6 +1726,41 @@ finally:
 
     def test_login_precedes_panel_on_each_boot_without_deployment(self):
         self.check_login_precedes_panel(deploy=False)
+
+    def test_deployment_probe_logs_in_through_desk_login_at_the_login_window(self):
+        # 12-07, run 20261207-111836-pad1: --login-secret and --input-device were given, yet the probe waited 180 s at
+        # the window and stopped on "new ESP, old userland". The probe now logs in once through desk-login.sh with this
+        # installer's SSH transport and the run's input device (the secret by file), then the Aqua session is READY.
+        self.prepare_manual_login()
+        self.state["login_window_on_boots"] = [1]
+        self.write("repo/tooling/native/piano-input.py", (HERE / "fake-command.py").read_text())
+        self.stage_desk_login()
+        secret = self.write("repo/private/login.secret", "fixture-panel-password\n")
+        rc, output = self.run_panel_fixture("--userland", self.root / "userland", "--login-secret", secret,
+                                            "--input-device", "/fixture/input")
+        self.assertEqual(rc, 0, output)
+        for line in ("Console at the login window without a confirmed auto-login user. Typing the HID login before "
+                     "live deployment.", "Aqua: logged in through HID", "Aqua READY for console user leo in gui/501",
+                     "Boot 1: DEPLOYED"):
+            self.assertIn(line, output)
+        self.assertNotIn("Attempting keyboard login", output)
+        run = self.run_folder()
+        self.assertEqual((run / "boot-01/outcome").read_text(), "DEPLOYED\n")
+        self.assertEqual((run / "boot-02/outcome").read_text(), "PASS\n")
+        log = (run / "boot-01/desk-login.log").read_text()
+        self.assertIn("the desktop: the Finder opened (new PID and console user confirmed)", log)
+        self.assertTrue(log.endswith("[exit 0]\n"), log)
+        reads = [args for _, args, *_ in self.calls("ssh") if "CGSSessionScreenIsLocked" in args[-1]]
+        self.assertEqual(len(reads), 2)                      # --now: the state before typing, then the proof
+        self.assertEqual([args[-2] for args in reads], ["leo@fake-tablet"] * 2)
+        self.assertTrue(all("BatchMode=yes" in args for args in reads))
+        keys = [args for _, args, *_ in self.calls("piano-input")]
+        self.assertEqual(keys[0], ["--device", "/fixture/input", "status"])
+        self.assertIn(["--device", "/fixture/input", "key", "shift"], keys)
+        self.assertEqual(keys.count(["--device", "/fixture/input", "type", "--stdin", "--enter"]), 1)
+        self.assertNotIn(secret.read_text().strip(), output)
+        for path in [self.root / "calls.jsonl", self.root / "keyboard.jsonl", *run.rglob("*.log")]:
+            self.assertNotIn(secret.read_bytes().rstrip(), path.read_bytes(), path.name)
 
     def test_panel_passes_at_login_window_without_input_options(self):
         self.prepare_manual_login()
