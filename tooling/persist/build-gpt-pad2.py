@@ -21,8 +21,11 @@ primary, each with a read-back hash (INSTALL.en.md §6; persistent-boot.md §5 s
   build-gpt-pad2.py --backup-dir DIR [--out DIR] [--guid NAME=GUID ...] [--profile UNIT_PROFILE.json]
 
 --backup-dir holds the stock sda-gpt-head.bin / sda-gpt-tail.bin (env PIANO_PAD2_STOCK_GPT); it defaults to the NAS backup and
-must never be written to — the script refuses an --out inside it. --profile takes a unit layout profile (unit_profile.py: the
-size-rule marker or pad2-triple-os, LAYOUT.md "Layout v3"): its verified table replaces the default size rule's.
+must never be written to — the script refuses an --out inside it. --profile is REQUIRED: a unit layout profile (unit_profile.py:
+the default policy, an explicit triple-os / full-disk-macos spec, or a size-rule profile, which is refused for install) whose
+table replaces any default and whose stock_gpt pins prove the bins are this unit's stock tables (no pin lives in this module:
+one unit's sha256 pinned every other unit out; 2026-12-07 storage-SKU design D3). A profile without stock_gpt pins is refused:
+record them from the unit's own backup set (install-pad2.sh's backup stage prints them).
 """
 import argparse
 import os
@@ -39,9 +42,10 @@ import layout_pad2  # noqa: E402
 B = common.LBA
 ENTRY = 128
 ENTRY_COUNT = 64
-# The stock tables of the 1 TB unit (backup-20261130, HyperOS 4.0.5.0): every other capacity's stock tables need their own pins.
-STOCK_HEAD_SHA256 = '03b04375a9d472f4f6b2254de35442b4b29816e398d74e85d7d8d9e608b77ccf'
-STOCK_TAIL_SHA256 = 'ef99968bd93b7647c9c0c1cd5a0e3ad2595098788bf14bf1f774fe2b10b0ef3e'
+# No stock-table pin lives in this module: a GPT's disk GUID and every unique GUID are per-unit random, so a module-wide
+# sha256 accepted exactly ONE tablet (the 2026-12-07 storage-SKU design D3). The pins — the head bin's sha256 and the tail
+# bin's LAST 5 LBAs — come from the unit profile's stock_gpt (unit_profile._gpt_pins), recorded from that unit's own backup
+# set; read_stock refuses unpinned bins. Structure (not identity) is proven by parse_tables and build_tables' checks.
 STOCK_HEAD, STOCK_TAIL = 'sda-gpt-head.bin', 'sda-gpt-tail.bin'
 HEADER_FIELDS = [('signature', 0, '8s'), ('revision', 8, 'I'), ('header_size', 12, 'I'), ('header_crc32', 16, 'I'),
                  ('reserved', 20, 'I'), ('my_lba', 24, 'Q'), ('alternate_lba', 32, 'Q'), ('first_usable_lba', 40, 'Q'),
@@ -129,21 +133,34 @@ def parse_tables(head0, tail0):
     return h1, entries_blob, blocks, first_usable, last_usable
 
 
-def read_stock(backup_dir):
+def read_stock(backup_dir, pins=None):
+    """The stock tables of ONE unit from its backup dir, identity proven by PINS = (head sha256, sha256 of the tail bin's
+    LAST 5 LBAs) — the unit profile's stock_gpt (unit_profile._gpt_pins; install-pad2.sh's backup stage checks the same
+    set against the same pins). Without pins there is nothing to prove the bins are this unit's stock tables: refused.
+    Returns (head0, tail0, h1, entries_blob, blocks, first_usable, last_usable); the parsed geometry proves the structure."""
+    if not pins or len(pins) != 2:
+        raise SystemExit('no stock_gpt pins: pass --profile with this unit\'s stock_gpt (the head bin\'s sha256 and the '
+                         'tail bin\'s LAST 5 LBAs, recorded from the unit\'s own backup set) — a stock table is never '
+                         'accepted unpinned')
     head0 = (backup_dir / STOCK_HEAD).read_bytes()
     tail0 = (backup_dir / STOCK_TAIL).read_bytes()
-    if common.hashlib.sha256(head0).hexdigest() != STOCK_HEAD_SHA256 or common.hashlib.sha256(tail0).hexdigest() != STOCK_TAIL_SHA256:
-        raise SystemExit(f'{backup_dir}: {STOCK_HEAD} / {STOCK_TAIL} are not the stock tables this builder is pinned to '
-                         f'(sha256 {STOCK_HEAD_SHA256[:16]} / {STOCK_TAIL_SHA256[:16]})')
     if len(head0) != 6 * B or len(tail0) != 6 * B:
         raise SystemExit('unexpected stock bin sizes (6 blocks each expected)')
+    got = (common.hashlib.sha256(head0).hexdigest(), common.hashlib.sha256(tail0[B:]).hexdigest())
+    for name, have, want in ((STOCK_HEAD, got[0], pins[0]), (f'{STOCK_TAIL} (its last 5 LBAs)', got[1], pins[1])):
+        if have != want:
+            raise SystemExit(f'{backup_dir}: {name} is not this unit\'s stock table (sha256 {have[:16]}; the profile\'s '
+                             f'stock_gpt pin says {str(want)[:16]}) — the backup set and the profile are not one unit\'s')
     h1, entries_blob, blocks, first_usable, last_usable = parse_tables(head0, tail0)
     return head0, tail0, h1, entries_blob, blocks, first_usable, last_usable
 
 
 def build_tables(head0, tail0, h1, entries_blob, blocks, first_usable, last_usable, guid_overrides, table_override=None):
-    if blocks not in layout_pad2.CAPACITIES:
-        raise SystemExit(f'a {blocks}-block LUN 0 is no measured capacity (layout-pad2.CAPACITIES)')
+    """The new LUN 0 tables of a unit's STOCK tables and its layout TABLE (table_override; a unit profile's). Without one
+    the default policy of layout_pad2.default_table(blocks) is built — never the A/B size rule, whose names the installed
+    driver refuses (the CLI refuses such a table; this function stays usable for the phase-a rehearsal fixtures)."""
+    if layout_pad2.capacity_of(blocks) is None:
+        raise SystemExit(f'a {blocks}-block LUN 0 is outside every capacity band (layout_pad2.capacity_of): refused')
     old = entries_of(entries_blob, ENTRY_COUNT)
     check_table(old, first_usable, last_usable)
     by_index = {e['index']: e for e in old}
@@ -156,7 +173,7 @@ def build_tables(head0, tail0, h1, entries_blob, blocks, first_usable, last_usab
     if not ud or (ud['name'], ud['first_lba'], ud['last_lba'], ud['type']) != (
             'userdata', layout_pad2.USERDATA_FIRST, last_usable, layout_pad2.USERDATA_TYPE):
         raise SystemExit(f'entry index 33 is not userdata {layout_pad2.USERDATA_FIRST}-{last_usable}: {ud}')
-    t = table_override if table_override is not None else layout_pad2.table(blocks)
+    t = table_override if table_override is not None else layout_pad2.default_table(blocks)
     if t['blocks'] != blocks:
         raise SystemExit(f'the layout is for a {t["blocks"]}-block LUN 0, the stock tables are {blocks}')
     disk_guid = uuid.UUID(bytes_le=h1['disk_guid'])
@@ -237,18 +254,29 @@ def main():
     if not a.backup_dir:
         raise SystemExit('--backup-dir (or env PIANO_PAD2_STOCK_GPT) is required: the folder with the stock '
                          'sda-gpt-head.bin / sda-gpt-tail.bin')
+    if not a.profile:
+        raise SystemExit('--profile is required: the unit profile (layout_pad2.py --blocks LUN0_BLOCKS --json, or '
+                         '--triple-os SPEC.json --json) carrying this unit\'s stock_gpt pins — a stock table is never '
+                         'accepted unpinned, and no layout is a module default')
     a.backup_dir = Path(a.backup_dir)
     overrides = {}
     for item in a.guid:
         name, _, guid = item.partition('=')
         overrides[name.strip().lower()] = str(uuid.UUID(guid)).upper()
-    head0, tail0, h1, entries_blob, blocks, first_usable, last_usable = read_stock(a.backup_dir)
-    override = None
-    if a.profile:
-        import unit_profile
-        override = unit_profile.profile_of(a.profile).table
+    import unit_profile
+    try:
+        layout = unit_profile.profile_of(a.profile)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from None
+    refused = layout_pad2.uninstallable_names(layout.table)
+    if refused:
+        raise SystemExit(f'{a.profile}: refused for install — its {layout.table.get("policy", "pad2-size-rule")} table names '
+                         f'{", ".join(refused)}, partitions the installed driver refuses (RootLayout.h); rebuild the unit '
+                         'profile from the default policy or an explicit triple-os / full-disk-macos spec')
+    pins = layout.gpt_old_pins
+    head0, tail0, h1, entries_blob, blocks, first_usable, last_usable = read_stock(a.backup_dir, pins)
     head, tail, old, new, new_parts, t, ecrc, lines = build_tables(head0, tail0, h1, entries_blob, blocks, first_usable,
-                                                                   last_usable, overrides, override)
+                                                                   last_usable, overrides, layout.table)
     out_backup = tail[B:6 * B]           # LBAs B-5..B-1; userdata's last block (tail[:B]) is not part of the output
     if a.out.resolve().is_relative_to(a.backup_dir.resolve()):
         raise SystemExit(f'--out {a.out} is inside the backup dir {a.backup_dir}: the NAS is never written')
@@ -262,7 +290,7 @@ def main():
         'layout_kind': t.get('kind', 'pad2-size-rule'),
         'disk_blocks': blocks, 'disk_guid': str(uuid.UUID(bytes_le=h1['disk_guid'])).upper(),
         'first_usable_lba': first_usable, 'last_usable_lba': last_usable,
-        'originals': {STOCK_HEAD: STOCK_HEAD_SHA256, STOCK_TAIL: STOCK_TAIL_SHA256},
+        'stock_gpt_pins': {STOCK_HEAD: pins[0], f'{STOCK_TAIL} (last 5 LBAs)': pins[1]},
         'new-primary.bin': {'sha256': common.hashlib.sha256(head).hexdigest(), 'bytes': len(head), 'lba': 0, 'blocks': 6,
                             'dd': 'dd if=new-primary.bin of=/dev/sda bs=4096 seek=0 conv=fsync'},
         'new-backup.bin': {'sha256': common.hashlib.sha256(out_backup).hexdigest(), 'bytes': len(out_backup),
@@ -282,8 +310,8 @@ def main():
         'differing_bytes': len(lines),
     }
     common.write_json(a.out / 'pad2-gpt.json', record)
-    report = [f'# LUN 0 GPT ({t["capacity"]}): new tables against the stock {STOCK_HEAD} ({STOCK_HEAD_SHA256[:16]}) and '
-              f'{STOCK_TAIL} ({STOCK_TAIL_SHA256[:16]})',
+    report = [f'# LUN 0 GPT ({t["capacity"]}): new tables against the stock {STOCK_HEAD} ({pins[0][:16]}) and '
+              f'{STOCK_TAIL}, last 5 LBAs ({pins[1][:16]}) — this unit\'s stock_gpt pins',
               f'# new-primary.bin {record["new-primary.bin"]["sha256"]}  new-backup.bin {record["new-backup.bin"]["sha256"]}',
               f'# data-store-lba {t["data_store_lba"]}, ESP -H {t["esp_first"]}, store bounds {t["store_bounds"][0]}..{t["store_bounds"][1]}',
               f'# {len(lines)} differing bytes; every other byte of both stock copies is identical (checked)', ''] + lines + ['',
