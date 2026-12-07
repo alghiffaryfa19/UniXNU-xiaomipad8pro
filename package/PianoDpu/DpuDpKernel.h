@@ -21,6 +21,8 @@ struct Source {
 
 bool startDpScanout(bool fixedPanel);
 void dpPanelReady();
+// True while the DP scanout routes that kPipes index (a staged or online lease): that pipe is not the cursor plane's.
+bool dpScanoutHoldsPipe(unsigned pipe);
 IOReturn dpDmaHealth(bool wait);
 bool mapDpDma(unsigned slot, uint32_t bytes, void *&pixels);
 bool retireDpDma(bool fetchRetired);

@@ -1438,6 +1438,7 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
   const bool hardwarePair = bootArg("native-gop-display-builtin", 1) != 1 && bootArg("piano-dpu-dyn-refresh", 0) == 1;
   cfg.directScanout = pianoDpuDirectEnabled(bootArg("piano-dpu-direct-scanout", kPianoDpuDirectDefault), autonomousRefresh,
                                            hardwarePair, bootArg("piano-dp-stream", 0));
+  cfg.dpHoldsPipe = dp::dpScanoutHoldsPipe;
   cfg.flush = bootArg("piano-dpu-flush", 0);
   cfg.underrun = bootArg("piano-dpu-underrun", 1) != 0;
   cfg.latchMs = bootArg("piano-dpu-latch", 50);

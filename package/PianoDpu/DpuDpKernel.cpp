@@ -7,6 +7,7 @@
 #include "DpuBandwidth.h"
 #include "DpuClockRead.h"
 #include "DpuDpKernel.h"
+#include "PianoDpuFlipClient.h"
 
 namespace pianodpu::dp {
 
@@ -169,6 +170,9 @@ struct Live {
     // clock. Allow PLL quantization around the top OPP.
     budget = {uint64_t(modes::scanoutAvgKBps(kModes[1])) * 1000, kSplashPeakKBps * 1000,
               uint32_t(rate > 575000000 ? 575000000 : rate), 18900000000ull, 28500000000ull, 575000000};
+    // The cursor plane holds DMA4 by configuration (its switch, as NativeGopDisplay and the flip path read it): no CTL bit shows it
+    // between two cursor-only swaps, so the lease never chooses that pipe. A two-pipe (4K) mode then needs the plane off.
+    budget.reservedFetch = pianoirq::bootArg(kPianoDpuCursorSwitch, 1) == 1 ? 1u << kPipes[overlay::kCursorPipe].activeBit : 0;
     return true;
   }
 
@@ -273,6 +277,10 @@ struct Live {
 };
 
 Live gLive;
+
+// The SSPPs the DP scanout routes (kPipes indices, one bit each): published under the DP lock after every request, read without
+// that lock by the cursor plane's request path (which holds the flip transaction lock and must never wait for the DP lock).
+uint32_t gHeldPipes = 0;
 
 const Backend kBackend{
   &gLive,
@@ -395,9 +403,15 @@ IOReturn dpScanoutRequest(void *request, const void *connection, const void *sou
     gOwner = nullptr;
     gLive.source = {};
   }
+  __atomic_store_n(&gHeldPipes, gScanout.heldPipes(), __ATOMIC_RELEASE);
   IOLockUnlock(gLock);
   OSSafeReleaseNULL(release);
   return status;
+}
+
+bool dpScanoutHoldsPipe(unsigned pipe)
+{
+  return (__atomic_load_n(&gHeldPipes, __ATOMIC_ACQUIRE) >> pipe) & 1u;
 }
 
 }  // namespace pianodpu::dp

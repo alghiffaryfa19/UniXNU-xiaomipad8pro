@@ -1391,6 +1391,8 @@ struct StreamFixture {
   pianodpu::smmu::BankPlan bank;
   pianodpu::dp::DmaArena arena;
   unsigned tlbiCount = 0, synced = 0;
+  // With the cursor plane on (the daily line) its pipe is reserved: the lease stages DMA5 (kPipes 9) instead of DMA4.
+  uint32_t reservedFetch = 0, firstPipe = 8;
   bool mapped = false, stream = false, halted = false, holdDrain = false, detachOnLatch = false;
   unsigned flips = 0;
   static constexpr uint32_t intf = 0x34000, flush = 0x16018;
@@ -1471,8 +1473,9 @@ struct StreamFixture {
     return {
       this,
       [](void *p, uint64_t gen) { return get(p).session.current(gen); },
-      [](void *, Occupancy &, Budget &b) {
+      [](void *p, Occupancy &, Budget &b) {
         b = {4257792000, 4257792000, 575000000, 7000000000, 4500000000, 575000000};
+        b.reservedFetch = get(p).reservedFetch;
         return true;
       },
       [](void *p, uint32_t reg, uint32_t &out) { out = get(p).regs[reg]; return true; },
@@ -1481,7 +1484,7 @@ struct StreamFixture {
         const bool external = (reg >= 0x16000 && reg < 0x17000) ||
                               (reg >= intf && reg < intf + 0x1000) ||
                               (reg >= 0x48000 && reg < 0x49000) ||
-                              (reg >= 0x2c000 && reg < 0x2d000) ||
+                              (reg >= kPipes[8].base && reg < kPipes[9].base + 0x400) ||
                               (reg >= 0x50000 && reg <= 0x50004);
         CHECK(external && f.stream);
         if (reg == 0x16000 + kCtlSwReset || (reg == intf + kIntfEn && !value))
@@ -1557,20 +1560,21 @@ struct StreamFixture {
   // While the lease is up, each DP pipe carries the words the live DMA4 cursor and the reference use (op-mode override, format,
   // unpack, a zero pixel extension whose window is the source size), and sits on its mixer's first numbered stage under the opaque
   // blend: the base stage and the stages above it blend nothing. The mixers' other op-mode bits are the ones they were found with.
-  void checkStagedPipe(unsigned count, uint32_t width, uint32_t height) const
+  void checkStagedPipe(unsigned count, uint32_t width, uint32_t height)
   {
     using namespace pianodpu;
     constexpr uint32_t foundOpMode = 0x3;   // what the unused mixers were found with (above)
     const uint32_t w = width / count, size = height << 16 | w;
+    CHECK(regs.count(kPipes[8].base + kSrcFormat) == (firstPipe == 8) && regs.count(kPipes[9].base + kSrcFormat) == (firstPipe == 9));
     for (unsigned i = 0; i < count; ++i) {
-      const uint32_t s = kPipes[8 + i].base, m = kLmBase + (4 + i) * kLmStride;
+      const uint32_t s = kPipes[firstPipe + i].base, m = kLmBase + (4 + i) * kLmStride;
       CHECK(regs.at(s + kOpMode) == dp::kPipeOpMode && regs.at(s + kSrcFormat) == dp::kPipeFormat &&
             regs.at(s + kUnpack) == dp::kPipeUnpack && regs.at(s + kMultirect) == 0);
       CHECK(regs.at(s + kSrcSize) == size && regs.at(s + kOutSize) == size && regs.at(s + kSrcXy) == i * w && regs.at(s + kOutXy) == 0);
       for (uint32_t ext : dp::kPipePixelExt)
         CHECK(regs.at(s + ext) == 0 && regs.at(s + ext + 4) == 0 && regs.at(s + ext + 8) == size);
       CHECK(regs.at(m + kLmBgSrcSel) == 0xc0c0 && regs.at(m + kLmOutSize) == size);
-      CHECK(regs.at(m + lmStage(0) + kLmFgSrcSel) == (0xc000u | kPipes[8 + i].id) &&
+      CHECK(regs.at(m + lmStage(0) + kLmFgSrcSel) == (0xc000u | kPipes[firstPipe + i].id) &&
             regs.at(m + lmStage(0) + kLmBlendOp) == dp::kPipeStageBlend && regs.at(m + lmStage(0) + kLmConstAlpha) == dp::kPipeStageAlpha);
       for (unsigned stage = 1; stage < kLmStages; ++stage) CHECK(regs.at(m + lmStage(stage) + kLmFgSrcSel) == 0xc0c0);
       CHECK(regs.at(m + kLmOpMode) == ((i ? 0x80000000u : 0u) | (foundOpMode & 0x7fffffffu)));
@@ -1647,6 +1651,9 @@ void testStreamLifecycle()
       auto combo = DpComboPhy(link.ops());
       DpAuxEngine aux(2, combo);
       StreamFixture f(aux, flip);
+      // The reversed orientation runs as the daily line does, the cursor plane's pipe reserved to it.
+      f.reservedFetch = flip ? (1u << pianodpu::kPipes[8].activeBit) : 0;
+      f.firstPipe = flip ? 9 : 8;
       const auto panel = f.regs;
       uint64_t previous = 0;
       for (unsigned cycle = 0; cycle < 16; ++cycle) {

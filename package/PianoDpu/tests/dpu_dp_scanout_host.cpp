@@ -152,6 +152,7 @@ struct Board {
   uint64_t epoch = 1;
   uint32_t ctl = ctl1;
   uint32_t skipStore = UINT32_MAX, ignoreStore = UINT32_MAX;
+  uint32_t reserveFetch = 0;   // SSPPs reserved to another owner by configuration (the cursor plane's pipe on the daily line)
   unsigned writes = 0, delays = 0, dropAfter = 0;
   bool vote = false, refuseAcquire = false, refuseFrame = false, refuseSend = false, refuseIdle = false,
        refuseRetire = false, refuseRelease = false, stuckStart = false, stuckFlush = false, stuckStop = false,
@@ -228,6 +229,7 @@ struct Board {
         auto &board = at(p);
         if (board.loseDuringInspect) ++board.epoch;
         b = budget;
+        b.reservedFetch = board.reserveFetch;
         return !board.inspectDenied;
       },
       [](void *p, uint32_t off, uint32_t &value) {
@@ -317,16 +319,16 @@ void seedUnusedMixers(Board &b)
 // While the lease is up each pipe carries the live DMA4 cursor's words (the op-mode override, format, unpack, a zero pixel
 // extension whose window is the source size) and sits on its mixer's first numbered stage under the opaque blend; the base stage
 // and the stages above blend nothing, and each mixer keeps the op-mode bits it was found with.
-void stagedWords(const Board &b, unsigned count, uint32_t width, uint32_t height)
+void stagedWords(const Board &b, unsigned count, uint32_t width, uint32_t height, unsigned firstPipe = 8)
 {
   const uint32_t w = width / count, size = height << 16 | w;
   for (unsigned i = 0; i < count; ++i) {
-    const uint32_t s = kPipes[8 + i].base, m = kLmBase + (4 + i) * kLmStride;
+    const uint32_t s = kPipes[firstPipe + i].base, m = kLmBase + (4 + i) * kLmStride;
     CHECK(b.read(s + kOpMode) == kPipeOpMode && b.read(s + kSrcFormat) == kPipeFormat && b.read(s + kUnpack) == kPipeUnpack);
     CHECK(b.read(s + kSrcSize) == size && b.read(s + kOutSize) == size && b.read(s + kSrcXy) == i * w);
     for (uint32_t ext : kPipePixelExt) CHECK(b.read(s + ext) == 0 && b.read(s + ext + 4) == 0 && b.read(s + ext + 8) == size);
     CHECK(b.read(m + kLmBgSrcSel) == 0xc0c0 && b.read(m + kLmOutSize) == size);
-    CHECK(b.read(m + lmStage(0) + kLmFgSrcSel) == (0xc000u | kPipes[8 + i].id) &&
+    CHECK(b.read(m + lmStage(0) + kLmFgSrcSel) == (0xc000u | kPipes[firstPipe + i].id) &&
           b.read(m + lmStage(0) + kLmBlendOp) == kPipeStageBlend && b.read(m + lmStage(0) + kLmConstAlpha) == kPipeStageAlpha);
     for (unsigned stage = 1; stage < kLmStages; ++stage) CHECK(b.read(m + lmStage(stage) + kLmFgSrcSel) == 0xc0c0);
     CHECK(b.read(m + kLmOpMode) == ((i ? 0x80000000u : 0u) | (kFoundOpMode[i] & 0x7fffffffu)));
@@ -342,6 +344,43 @@ void restoredWords(const Board &b, unsigned count)
     CHECK(b.read(m + lmStage(0) + kLmBlendOp) == kFoundBlend && b.read(m + lmStage(0) + kLmConstAlpha) == kFoundAlpha &&
           b.read(m + kLmOpMode) == kFoundOpMode[i]);
   }
+}
+
+// The cursor plane's pipe (DMA4) is reserved by configuration: a one-pipe mode takes DMA5 beside it, a two-pipe (4K) mode needs
+// both and is refused with nothing written. Without the reservation the lease takes the first free pipe and reports what it holds.
+void reservedPipe()
+{
+  constexpr uint32_t cursorPipe = 1u << kPipes[overlay::kCursorPipe].activeBit;
+  static_assert(overlay::kCursorPipe == 8);
+  Board free;
+  free.connect(uhd);
+  CHECK(free.engine.heldPipes() == ((1u << 8) | (1u << 9)));
+  CHECK(free.engine.disconnect(1) == Result::ok && free.engine.heldPipes() == 0);
+  free.epoch = 2;
+  free.connect();
+  CHECK(free.engine.heldPipes() == (1u << 8) && free.read(kPipes[8].base + kSrc0Addr) == slotIova(0));
+  CHECK(free.engine.disconnect(2) == Result::ok && free.engine.heldPipes() == 0);
+
+  Board wide;
+  seedUnusedMixers(wide);
+  wide.reserveFetch = cursorPipe;
+  CHECK(wide.engine.connect(1, uhd, wide.backend()) == Result::resources && !wide.writes && wide.events.empty() &&
+        !wide.engine.ownsLease() && !wide.engine.heldPipes());
+  wide.epoch = 2;
+  wide.connect();
+  CHECK(wide.engine.heldPipes() == (1u << 9) && wide.read(kPipes[9].base + kSrc0Addr) == slotIova(0));
+  CHECK(!wide.read(kPipes[8].base + kSrc0Addr) && !wide.read(kPipes[8].base + kSrcFormat) && !wide.read(kPipes[8].base + kOpMode));
+  stagedWords(wide, 1, hd.mode.horizontal.active, hd.mode.vertical.active, 9);
+  CHECK(wide.engine.disconnect(2) == Result::ok && !wide.engine.heldPipes());
+  restoredWords(wide, 1);
+
+  // A held pipe is published only while the lease routes it: not in the acquired or retired states.
+  Board publishing;
+  publishing.connect();
+  publishing.refuseRetire = true;
+  CHECK(publishing.engine.disconnect(1) == Result::held && publishing.engine.heldPipes() == (1u << 8));
+  publishing.refuseRetire = false;
+  CHECK(publishing.engine.disconnect(1) == Result::ok && publishing.engine.heldPipes() == 0);
 }
 
 void hotplug()
@@ -512,6 +551,7 @@ void failures()
 int main()
 {
   modesAndReservations();
+  reservedPipe();
   hotplug();
   failures();
   std::printf("PianoDpu DP scanout: %u checks, 0 failures\n", checks);

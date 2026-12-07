@@ -228,6 +228,9 @@ struct Config {
   uint32_t cadenceS = 0;      // piano-dpu-cadence=S (default 0 off): a "cadence N:" line every S s of flips (DpuCadence.h)
   uint32_t cleanThreads = 1;  // piano-dpu-clean-threads=N (1..8, default 1): the clean of a flip split over N threads (DpuFlip.cpp)
   bool latch2Stage = false;   // piano-dpu-latch-2stage=1: adaptive polling when the vsync IRQ is unavailable
+  // The DP scanout's pipe query (dp::dpScanoutHoldsPipe, DpuDpKernel.h; null on the host model): the cursor plane refuses a pipe
+  // a DP lease routes. The DP lease in turn never chooses the cursor plane's pipe while that plane is enabled (DpuDpKernel.cpp).
+  bool (*dpHoldsPipe)(unsigned) = nullptr;
 };
 
 enum class State : uint8_t { off, ready, failed };
@@ -1266,7 +1269,7 @@ class Flipper {
       return r.result = ok ? R::shown : R::readback;
     }
     if (!cursorDisplayOn || quarantined() || needsNativeCopy()) return refuseCursor(R::paused);
-    if (directBusy()) return refuseCursor(R::direct);
+    if (directBusy() || (cfg.dpHoldsPipe && cfg.dpHoldsPipe(overlay::kCursorPipe))) return refuseCursor(R::direct);
     if (current.scale.scaled() || scalerStaged) return refuseCursor(R::scaled);
     if (state != State::ready || !smmuOn) return refuseCursor(R::off);
     if (cursorShown.visible() && !overlay::cursorStageReads(hw, path.flushPa() - kCtlFlush, true))

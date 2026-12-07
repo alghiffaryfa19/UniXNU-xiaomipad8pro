@@ -36,6 +36,8 @@ struct Budget {
   uint32_t inheritedMdpHz = 0; // actual core rate, pinned for the lease
   uint64_t maxAverageBps = 0, maxPeakBps = 0;
   uint32_t maxMdpHz = 0;
+  // SSPPs another owner holds by configuration, not by a CTL bit (the CTL_FETCH_PIPE_ACTIVE numbering): never chosen for a pipe.
+  uint32_t reservedFetch = 0;
 };
 
 struct Vote {
@@ -111,6 +113,14 @@ struct Backend {
 class Scanout {
  public:
   bool ownsLease() const { return state != State::free; }
+  // The SSPPs a staged or online lease routes (one bit per kPipes index): what the cursor plane's request path must not take.
+  uint32_t heldPipes() const
+  {
+    if (state != State::staged && state != State::online) return 0;
+    uint32_t mask = 0;
+    for (unsigned i = 0; i < active.path.count; ++i) mask |= 1u << active.path.pipe[i];
+    return mask;
+  }
   pianodpd::Result connect(uint64_t generation, const Connection &, const Backend &);
   pianodpd::Result present(uint64_t generation, unsigned slot);
   pianodpd::Result disconnect(uint64_t generation);

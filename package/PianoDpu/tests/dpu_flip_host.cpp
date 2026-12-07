@@ -2444,6 +2444,40 @@ static void testCursorRefusals()
   std::puts("PianoDpu DMA4: 14 refusals leave no cursor staged");
 }
 
+// A DP lease that routes the cursor plane's pipe is the plane's other owner: the cursor request is refused like one beside a direct
+// scanout (the cursor is composed), and the plane comes back as soon as the lease no longer holds the pipe.
+static void testCursorDpLease()
+{
+  using R = PianoDpuCursorResult;
+  Rig r;
+  CHECK(readyCursor(r));
+  FakeSurface glyph(kXnuDramBase + 0x6000000, 65536), alt(kXnuDramBase + 0x7000000, 65536);
+  auto show = cursorReq(&glyph), next = cursorReq(&alt, 1701);
+  CHECK(r.f.requestCursor(show) == R::shown);
+  static bool held = true;
+  static unsigned asked = 0;
+  held = true;
+  asked = 0;
+  r.f.cfg.dpHoldsPipe = [](unsigned pipe) {
+    ++asked;
+    return held && pipe == overlay::kCursorPipe;
+  };
+  CHECK(r.f.requestCursor(next) == R::direct && asked == 1 && !next.flushed);
+  checkCursorStage(r, false);
+  // Another pipe of a DP lease is not this plane's: the cursor is shown again.
+  held = false;
+  CHECK(r.f.requestCursor(next) == R::shown && asked == 2);
+  held = true;
+  CHECK(r.f.requestCursor(show) == R::direct && asked == 3);
+  checkCursorStage(r, false);
+  r.f.cfg.dpHoldsPipe = nullptr;
+  CHECK(r.f.requestCursor(show) == R::shown);
+  CHECK(r.f.clearCursor());
+  if (r.f.smmuOn) r.f.revert("model done");
+  CHECK(!glyph.refs && !alt.refs && !r.hw.liveCookies);
+  std::puts("PianoDpu DMA4: a DP lease on the cursor pipe refuses the plane, any other pipe does not");
+}
+
 static void testCursorLifecycle()
 {
   using Op = PianoDpuCursorOp;
@@ -2553,6 +2587,7 @@ int main(int argc, char **argv)
   testCursorGeometry();
   testCursorFrameOrder();
   testCursorRefusals();
+  testCursorDpLease();
   testCursorLifecycle();
   testCursorUnconfirmedRetirement();
   if (failures) {

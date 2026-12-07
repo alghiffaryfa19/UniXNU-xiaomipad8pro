@@ -154,7 +154,10 @@ Result plan(const Connection &c, const Occupancy &busy, const Budget &budget, Pl
 {
   out = {};
   if (!c.sink.manufacturer || !makeTiming(c, out)) return Result::mode;
-  if (!choosePipeline(busy, out)) return Result::resources;
+  // A pipe reserved to another owner (the cursor plane's) is as taken as one a CTL routes.
+  Occupancy taken = busy;
+  taken.fetch |= budget.reservedFetch;
+  if (!choosePipeline(taken, out)) return Result::resources;
   if (!makeVote(c, budget, out)) return Result::budget;
   return Result::ok;
 }
