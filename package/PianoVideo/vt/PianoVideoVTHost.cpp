@@ -160,6 +160,9 @@ struct Session {
   // The emitted picture owns only its ACK and publication credit. The next
   // picture has exclusive use of frame, Dbuf, and the existing surface lease.
   bool pipeline=false;
+  // Row 66: this client completes every frame before its dfrm reply (legacy synchronous
+  // path: async flag cleared at admission, pipeline off). See aerialsClient().
+  bool syncCompletion=false;
   struct PendingEmit {
     pianovideo::stream::Guest ack;
     uint64_t token=0, sentUs=0, waitUs=0;
@@ -201,7 +204,7 @@ struct Client {
   // Row 66: the owning process's kernel name (proc_name: p_comm, 16 characters), read once at open as the
   // transport reads its owner name. Empty when the process cannot be named.
   char name[32] = {};
-  bool aerialsRefusalLogged = false;
+  bool aerialsSyncLogged = false;
   IOLock *lock = nullptr;
   Session *session = nullptr;
   static constexpr unsigned Parked = 4;
@@ -221,12 +224,15 @@ bool webKitFallback(const Session *s) {
   return (s->selectedCodec == cc("hvc1") || s->selectedCodec == cc("vp09")) &&
          s->client->identity.kind == vtclient::Kind::WebKitGpu;
 }
-// Row 66 (REA-row66-vt-invalidate-in-emit): WallpaperAerialsExtension drops its last VTDecompressionSession reference
+// Row 66 (REA-row66-keep-hwdecode): WallpaperAerialsExtension drops its last VTDecompressionSession reference
 // without VTDecompressionSessionInvalidate while asynchronous frames are still tracked. When a tracked frame then completes,
 // Apple's paravirtualized decoder runs the client callback under its derived-storage os_unfair_lock, the duct's
 // frame-tracking cleanup finalizes the session, and ParavirtualizedVideoDecoder_Invalidate re-locks that same lock
-// (_os_unfair_lock_recursive_abort). The re-entry is in Apple's guest binary: no host ordering avoids it, so the one fix is
-// to refuse that client its decoder at +dec (kUnsupported); VideoToolbox takes its next decoder, software and in-process.
+// (_os_unfair_lock_recursive_abort). The re-entry is in Apple's guest binary. Its DecodeFrame sends the final dfrm
+// fragment sync-with-reply and blocks until we answer it, even for an async-flagged frame: so that one client runs on the
+// legacy synchronous path (Session::syncCompletion). The async flag is cleared at admission and the pipeline is off for its
+// session, so each dfrm reply follows its Demt ACK; when DecodeFrame returns the callback has run and no frame is tracked,
+// and a release on any thread after it cannot re-enter the lock. Hardware decode stays.
 // The kernel name is p_comm (MAXCOMLEN 16): the tablet consoles show "owner pid N name WallpaperAerials".
 constexpr char kAerialsName[] = "WallpaperAerials";
 bool aerialsClient(const Client *c) { return !strcmp(c->name, kAerialsName); }
@@ -1507,7 +1513,7 @@ int start(Session *s,const Header &h,const uint8_t *m,uint32_t n) {
   s->started=s->workerRunning=true;thread_deallocate(t);
   s->direct=piano_video_native_direct(s->native);
   s->pipeline=(s->selectedCodec==cc("avc1")||s->selectedCodec==cc("hvc1"))&&
-    __atomic_load_n(&piano_video_vt_pipeline,__ATOMIC_ACQUIRE);
+    __atomic_load_n(&piano_video_vt_pipeline,__ATOMIC_ACQUIRE)&&!s->syncCompletion;
   const bool haveAttributes=attributes(s);
   const bool replied=status(s->client,h,haveAttributes?0:kDecodeError);
   if (haveAttributes && replied && s->guardWide && !r.rate.den)
@@ -1520,6 +1526,12 @@ int start(Session *s,const Header &h,const uint8_t *m,uint32_t n) {
     s->native,s->config.s.width,s->config.s.height,s->config.s.profile,s->config.s.level,s->config.depth);
   else if(!s->config.isHevc())IOLog("PianoVideoVT V8: dsta native session %u bounded-format %ux%u profile %u level %u progressive8bit420\n",s->native,s->config.s.width,s->config.s.height,s->config.s.profile,s->config.s.level);
   else IOLog("PianoVideoVT V9: dsta native session %u bounded-format %ux%u codec %08x profile %u level %u depth %u\n",s->native,s->config.s.width,s->config.s.height,s->config.format(),s->config.s.profile,s->config.s.level,s->config.depth);
+  if(s->syncCompletion&&haveAttributes&&replied&&!s->client->aerialsSyncLogged){
+    // One line per process (the client churns decoders): the row 66 replacement for the +dec refusal.
+    s->client->aerialsSyncLogged=true;
+    IOLog("PianoVideoVT row66 sync-completion: dsta pid %d name %s native session %u codec %08x async-flag-cleared 1 pipeline 0 dfrm-reply-after-Demt-ACK 1 hardware-decode 1\n",
+      s->client->pid,s->client->name,s->native,s->selectedCodec);
+  }
   IOLockUnlock(s->lock);
   return replied?0:kDecodeError;
 }
@@ -1617,7 +1629,9 @@ int queue(Session *s,const uint8_t *m,uint32_t n,uint64_t request,contract::Inpu
   // A success before Demt transfers completion to the asynchronous callback
   // even for a synchronous caller. Reuse its publication, timeout, ,inf and
   // cancellation contract. A held fifth request cannot enter hardware.
-  const uint32_t flags=s->pipeline?(r.flags|1u):r.flags;
+  // Row 66: a sync-completion client's frames are synchronous originals whatever flag the
+  // guest set, so its dfrm reply waits for the Demt ACK and no frame is tracked at DecodeFrame's return.
+  const uint32_t flags=s->syncCompletion?(r.flags&~1u):(s->pipeline?(r.flags|1u):r.flags);
   auto *record=s->frames.accept(uint64_t(r.token),flags,false);
   if(!record){IOLockUnlock(s->lock);IOFree(input,cap);r.decision="credit-or-duplicate";return kBadState;}
   if(s->config.hevcHighLevel&&!(flags&1))record->phase=pianovideo::stream::Phase::Admitting;
@@ -1908,18 +1922,6 @@ static int droidvm_vthost_message_impl(void *host,const uint8_t *m,uint32_t n,co
   }
   else if(h.type==cc("+dec")){
     encoder::reapAbandoned(c);
-    if(aerialsClient(c)){
-      // Row 66: before any park, retire or Session: nothing of this client is touched and no native lease is taken.
-      // One refusal line per process (the client churns decoders); the reply line is status()'s own.
-      c->recordDecline();
-      if(!c->aerialsRefusalLogged){
-        c->aerialsRefusalLogged=true;
-        IOLog("PianoVideoVT row66: +dec pid %d name %s refused status %d: aerials release-without-invalidate re-enters Apple's paravirtualized decoder lock; software-decoder-fallback 1 native-session 0\n",
-          c->pid,c->name,kUnsupported);
-      }
-      const bool sent=status(c,h,kUnsupported);
-      IOLockUnlock(c->lock);return sent ? 0 : kDecodeError;
-    }
     int32_t codec=0;
     const bool haveCodec=paramS32(m,n,cc(",cod"),codec);
     if (haveCodec && (uint32_t(codec)==cc("hvc1") || uint32_t(codec)==cc("vp09"))) {
@@ -1952,6 +1954,8 @@ static int droidvm_vthost_message_impl(void *host,const uint8_t *m,uint32_t n,co
       if(!s||!s->lock){delete s;c->recordDecline();status(c,h,kNoMemory);}
       else{
         s->selectedCodec=uint32_t(codec);s->client=c;memcpy(s->uuid,h.uuid,16);
+        // Row 66: the one client whose every frame must complete inside its DecodeFrame call.
+        s->syncCompletion=aerialsClient(c);
         Plist *p=new Plist();
         if(!p){destroy(s);c->recordDecline();status(c,h,kNoMemory);IOLockUnlock(c->lock);return 0;}
         uint8_t b[320];const int key=p->string("VTHostBuildVersion"),value=p->string("PianoVideo native V9 bounded AVC HEVC");const int info=p->dict(&key,&value,1);
